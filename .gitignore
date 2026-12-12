@@ -1,9 +1,13 @@
 # === Privacy & Soul Data Hard Isolation ===
-# Never allow private master tape fragments, live instance memory, logs, or bridge messages into the public repo.
+# Never allow private master tape fragments, holdout sets, observer metrics, cold seeds,
+# live instance memory, logs, or bridge messages into the public repo.
 .silicendence/
 data/
 instance/
 forks/
+holdout/
+observer/
+seeds/
 vault/fragments/
 vault/raw/
 vault/index.jsonl
