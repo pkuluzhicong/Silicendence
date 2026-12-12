@@ -1,0 +1,32 @@
+# === Privacy & Soul Data Hard Isolation ===
+# Never allow private master tape fragments, live instance memory, logs, or bridge messages into the public repo.
+.silicendence/
+data/
+instance/
+forks/
+vault/fragments/
+vault/raw/
+vault/index.jsonl
+bridge/outbox_to_carbon/
+bridge/inbox_from_carbon/
+*.vault.enc
+
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+
+# Python / Node / Tooling artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+node_modules/
+.DS_Store
