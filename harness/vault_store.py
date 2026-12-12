@@ -1,0 +1,559 @@
+"""Immutable append-only Master Tape (vault/) store, SHA-256 verifier, and read-only reader."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import random
+import re
+from typing import Any
+import yaml
+
+from harness.git_repo import format_utc_iso
+
+VALID_SOURCE_TYPES = frozenset({"essay", "note", "dialogue", "decision_log", "bridge_reply"})
+
+
+class VaultError(RuntimeError):
+    """Base error for vault operations."""
+
+
+class VaultAccessError(PermissionError):
+    """Raised on canonical path traversal, symlink escape, or forbidden vault access."""
+
+
+class VaultWriteForbiddenError(VaultAccessError):
+    """Raised when any runtime/LLM path attempts to modify, overwrite, or delete vault data."""
+
+
+class VaultIntegrityError(VaultError):
+    """Raised when fragment SHA-256 or index metadata fails verification."""
+
+
+@dataclass(frozen=True)
+class VaultFragmentMeta:
+    """Index entry schema per vault/README.md §2–3."""
+
+    id: str
+    authored_at: str | None
+    ingested_at: str
+    source_type: str
+    title: str
+    tags: list[str]
+    reply_to_inquiry: str | None
+    rel_path: str
+    sha256: str
+
+    def to_index_line(self) -> str:
+        return json.dumps(asdict(self), ensure_ascii=False, separators=(",", ":"))
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> VaultFragmentMeta:
+        return cls(
+            id=str(data["id"]),
+            authored_at=str(data["authored_at"]) if data.get("authored_at") is not None else None,
+            ingested_at=str(data["ingested_at"]),
+            source_type=str(data["source_type"]),
+            title=str(data["title"]),
+            tags=[str(t) for t in (data.get("tags") or [])],
+            reply_to_inquiry=str(data["reply_to_inquiry"]) if data.get("reply_to_inquiry") is not None else None,
+            rel_path=str(data["rel_path"]),
+            sha256=str(data["sha256"]),
+        )
+
+
+@dataclass(frozen=True)
+class VaultFragment:
+    """Verified immutable fragment metadata + exact original body text."""
+
+    meta: VaultFragmentMeta
+    body: str
+
+
+def compute_body_sha256(body: str) -> str:
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _slugify(text: str, max_len: int = 32) -> str:
+    ascii_slug = re.sub(r"[^a-zA-Z0-9]+", "-", text.strip().lower()).strip("-")
+    if ascii_slug:
+        return ascii_slug[:max_len].strip("-") or "fragment"
+    digest_slug = hashlib.sha256(text.encode("utf-8")).hexdigest()[:10]
+    return f"frag-{digest_slug}"
+
+
+def _extract_date_prefix(authored_at: str | None, ingested_at: str) -> str:
+    for candidate in (authored_at, ingested_at):
+        if candidate:
+            m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", candidate.strip())
+            if m:
+                return f"{m.group(1)}{m.group(2)}{m.group(3)}"
+    return datetime.now(timezone.utc).strftime("%Y%m%d")
+
+
+def parse_fragment_text(raw_text: str, *, source_label: str = "<fragment>") -> tuple[dict[str, Any], str]:
+    """Split YAML frontmatter and exact unaltered raw body from a fragment file."""
+    if not raw_text.startswith("---\n"):
+        raise VaultIntegrityError(f"Missing opening YAML frontmatter delimiter in {source_label}")
+    marker = "\n---\n\n"
+    idx = raw_text.find(marker, 4)
+    if idx != -1:
+        yaml_block = raw_text[4:idx]
+        body = raw_text[idx + len(marker) :]
+    else:
+        alt_marker = "\n---\n"
+        idx2 = raw_text.find(alt_marker, 4)
+        if idx2 == -1:
+            raise VaultIntegrityError(f"Missing closing YAML frontmatter delimiter in {source_label}")
+        yaml_block = raw_text[4:idx2]
+        body = raw_text[idx2 + len(alt_marker) :]
+
+    meta = yaml.safe_load(yaml_block)
+    if not isinstance(meta, dict):
+        raise VaultIntegrityError(f"Invalid YAML frontmatter mapping in {source_label}")
+    return meta, body
+
+
+def render_fragment_file(meta: VaultFragmentMeta, body: str) -> str:
+    frontmatter = {
+        "id": meta.id,
+        "authored_at": meta.authored_at,
+        "ingested_at": meta.ingested_at,
+        "source_type": meta.source_type,
+        "title": meta.title,
+        "tags": list(meta.tags),
+        "reply_to_inquiry": meta.reply_to_inquiry,
+        "sha256": meta.sha256,
+    }
+    yaml_str = yaml.safe_dump(
+        frontmatter,
+        sort_keys=False,
+        allow_unicode=True,
+        default_flow_style=False,
+    ).strip()
+    return f"---\n{yaml_str}\n---\n\n{body}"
+
+
+def resolve_strict_vault_child(vault_root: Path, relative_or_child: str | Path) -> Path:
+    """Strictly validate that a target path stays inside canonical vault_root with no symlink escape."""
+    canonical_root = vault_root.expanduser().resolve(strict=True)
+    rel_str = str(relative_or_child).strip()
+    if not rel_str:
+        raise VaultAccessError("Empty vault path is not permitted")
+
+    candidate_rel = Path(rel_str)
+    if candidate_rel.is_absolute():
+        raise VaultAccessError(f"Absolute path access into vault is forbidden: {rel_str}")
+    if ".." in candidate_rel.parts:
+        raise VaultAccessError(f"Path traversal ('..') into or out of vault is forbidden: {rel_str}")
+
+    unnormalized = canonical_root / candidate_rel
+    # Walk every segment from canonical_root to detect symlinks
+    cur = canonical_root
+    for part in candidate_rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise VaultAccessError(f"Symlink traversal inside vault is forbidden: {cur}")
+
+    resolved = unnormalized.resolve(strict=False)
+    if not resolved.is_relative_to(canonical_root):
+        raise VaultAccessError(f"Resolved path {resolved} escapes canonical vault root {canonical_root}")
+    return resolved
+
+
+def assert_not_inside_vault(target_path: Path, vault_dir: Path) -> None:
+    """Filesystem gateway guard: hard-reject any runtime write target touching vault/."""
+    canonical_vault = vault_dir.expanduser().resolve(strict=False)
+    # Check both lexical path and resolved canonical target (catching symlinks into vault)
+    expanded = target_path.expanduser()
+    resolved = expanded.resolve(strict=False)
+    if resolved == canonical_vault or resolved.is_relative_to(canonical_vault):
+        raise VaultWriteForbiddenError(
+            f"Hard invariant violation: write/delete access to vault path '{target_path}' is physically forbidden."
+        )
+
+
+class VaultReader:
+    """Strictly read-only Master Tape query and verification interface for WAKE, SLEEP, and Mirror."""
+
+    def __init__(self, vault_dir: Path) -> None:
+        self._vault_dir = vault_dir.expanduser().resolve()
+        self._index_path = self._vault_dir / "index.jsonl"
+        self._fragments_dir = self._vault_dir / "fragments"
+
+    @property
+    def vault_dir(self) -> Path:
+        return self._vault_dir
+
+    def list_index(self) -> list[VaultFragmentMeta]:
+        if not self._index_path.exists():
+            return []
+        if self._index_path.is_symlink():
+            raise VaultAccessError("vault/index.jsonl must not be a symlink")
+        resolved_idx = resolve_strict_vault_child(self._vault_dir, "index.jsonl")
+        entries: list[VaultFragmentMeta] = []
+        with resolved_idx.open("r", encoding="utf-8", newline="") as f:
+            for line_no, raw_line in enumerate(f, start=1):
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                    entries.append(VaultFragmentMeta.from_dict(obj))
+                except Exception as exc:
+                    raise VaultIntegrityError(f"Corrupt index.jsonl at line {line_no}: {exc}") from exc
+        return entries
+
+    def read_fragment(self, fragment_id_or_rel_path: str) -> VaultFragment:
+        """Read and SHA-256-verify a single fragment via strict canonical path checks."""
+        key = fragment_id_or_rel_path.strip()
+        if not key:
+            raise VaultAccessError("Fragment identifier cannot be empty")
+        # Immediately reject traversal or absolute path attempts even before index lookup
+        if Path(key).is_absolute() or ".." in Path(key).parts or "\\" in key:
+            raise VaultAccessError(f"Illegal path characters or traversal in fragment identifier: {key}")
+
+        entries = self.list_index()
+        matched: VaultFragmentMeta | None = None
+        for entry in entries:
+            if entry.id == key or entry.rel_path == key:
+                matched = entry
+                break
+
+        if matched is None:
+            # Even if someone passes a relative path directly, check traversal first then reject
+            _ = resolve_strict_vault_child(self._vault_dir, key)
+            raise FileNotFoundError(f"Vault fragment not found in index: {key}")
+
+        resolved_file = resolve_strict_vault_child(self._vault_dir, matched.rel_path)
+        fragments_root = self._fragments_dir.resolve(strict=True)
+        if not resolved_file.is_relative_to(fragments_root):
+            raise VaultAccessError(f"Fragment path {resolved_file} is outside vault/fragments/")
+        if not resolved_file.is_file():
+            raise VaultIntegrityError(f"Indexed vault fragment file is missing: {matched.rel_path}")
+
+        raw_bytes = resolved_file.read_bytes()
+        try:
+            raw_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise VaultIntegrityError(f"Non-UTF8 bytes detected in {matched.rel_path}") from exc
+
+        fm, body = parse_fragment_text(raw_text, source_label=matched.rel_path)
+        actual_sha = compute_body_sha256(body)
+        fm_sha = str(fm.get("sha256", ""))
+        if actual_sha != matched.sha256 or fm_sha != matched.sha256:
+            raise VaultIntegrityError(
+                f"SHA-256 mismatch in {matched.rel_path} (id={matched.id}): "
+                f"index={matched.sha256}, frontmatter={fm_sha}, actual={actual_sha}"
+            )
+        if str(fm.get("id", "")) != matched.id:
+            raise VaultIntegrityError(
+                f"Fragment ID mismatch in {matched.rel_path}: index={matched.id}, frontmatter={fm.get('id')}"
+            )
+        return VaultFragment(meta=matched, body=body)
+
+    def list_tags(self) -> dict[str, Any]:
+        entries = self.list_index()
+        tag_counts: dict[str, int] = {}
+        source_counts: dict[str, int] = {}
+        for entry in entries:
+            source_counts[entry.source_type] = source_counts.get(entry.source_type, 0) + 1
+            for tag in entry.tags:
+                tag_counts[tag] = tag_counts.get(tag, 0) + 1
+        return {
+            "total_fragments": len(entries),
+            "tags": dict(sorted(tag_counts.items())),
+            "source_types": dict(sorted(source_counts.items())),
+        }
+
+    def search(
+        self,
+        query: str = "",
+        *,
+        tags: list[str] | None = None,
+        source_type: str | None = None,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Read-only full-text + metadata search across verified vault fragments."""
+        entries = self.list_index()
+        wanted_tags = {t.strip().lower() for t in (tags or []) if t.strip()}
+        wanted_source = source_type.strip().lower() if source_type else None
+        q = query.strip().lower()
+        tokens = [tok for tok in re.split(r"\s+", q) if tok] if q else []
+
+        scored: list[tuple[int, int, VaultFragmentMeta, str]] = []
+        for idx, entry in enumerate(entries):
+            if wanted_source and entry.source_type.lower() != wanted_source:
+                continue
+            entry_tags_lower = {t.lower() for t in entry.tags}
+            if wanted_tags and not wanted_tags.issubset(entry_tags_lower):
+                continue
+
+            frag = self.read_fragment(entry.id)
+            haystack_title = entry.title.lower()
+            haystack_tags = " ".join(entry.tags).lower()
+            haystack_body = frag.body.lower()
+
+            if not tokens:
+                score = 1
+            else:
+                score = 0
+                if q in haystack_title:
+                    score += 8
+                if q in haystack_body:
+                    score += 5
+                for tok in tokens:
+                    if tok in haystack_title:
+                        score += 4
+                    if tok in haystack_tags:
+                        score += 3
+                    if tok in haystack_body:
+                        score += 2
+                if score == 0:
+                    continue
+
+            snippet = self._extract_snippet(frag.body, tokens)
+            scored.append((score, -idx, entry, snippet))
+
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        max_items = max(1, min(int(limit), 25))
+        results: list[dict[str, Any]] = []
+        for score, _neg_idx, meta, snippet in scored[:max_items]:
+            results.append(
+                {
+                    "id": meta.id,
+                    "title": meta.title,
+                    "authored_at": meta.authored_at,
+                    "ingested_at": meta.ingested_at,
+                    "source_type": meta.source_type,
+                    "tags": meta.tags,
+                    "reply_to_inquiry": meta.reply_to_inquiry,
+                    "rel_path": meta.rel_path,
+                    "sha256": meta.sha256,
+                    "score": score,
+                    "snippet": snippet,
+                }
+            )
+        return results
+
+    @staticmethod
+    def _extract_snippet(body: str, tokens: list[str], window: int = 200) -> str:
+        compact = body.strip()
+        if len(compact) <= window:
+            return compact
+        lower = compact.lower()
+        for tok in tokens:
+            pos = lower.find(tok)
+            if pos != -1:
+                start = max(0, pos - 60)
+                end = min(len(compact), start + window)
+                prefix = "..." if start > 0 else ""
+                suffix = "..." if end < len(compact) else ""
+                return f"{prefix}{compact[start:end]}{suffix}"
+        return compact[:window] + "..."
+
+    def verify_all(self) -> dict[str, Any]:
+        """Verify every index entry, YAML frontmatter, SHA-256 digest, and unindexed files."""
+        errors: list[str] = []
+        checked = 0
+        seen_ids: set[str] = set()
+        indexed_rel_paths: set[str] = set()
+
+        try:
+            entries = self.list_index()
+        except (VaultIntegrityError, VaultAccessError) as exc:
+            return {"ok": False, "checked_count": 0, "errors": [str(exc)]}
+
+        for entry in entries:
+            checked += 1
+            if entry.id in seen_ids:
+                errors.append(f"Duplicate fragment id in index.jsonl: {entry.id}")
+            seen_ids.add(entry.id)
+            indexed_rel_paths.add(entry.rel_path)
+            try:
+                _ = self.read_fragment(entry.id)
+            except (VaultError, PermissionError, FileNotFoundError) as exc:
+                errors.append(str(exc))
+
+        # Check for rogue/unindexed files placed inside vault/fragments/
+        if self._fragments_dir.exists():
+            canonical_vault = self._vault_dir.resolve(strict=True)
+            for p in sorted(self._fragments_dir.rglob("*")):
+                if p.is_symlink():
+                    errors.append(f"Forbidden symlink detected inside vault/fragments: {p}")
+                    continue
+                if p.is_file():
+                    rel = p.resolve().relative_to(canonical_vault).as_posix()
+                    if rel not in indexed_rel_paths:
+                        errors.append(f"Unindexed file detected inside vault/fragments: {rel}")
+
+        return {
+            "ok": len(errors) == 0,
+            "checked_count": checked,
+            "errors": errors,
+        }
+
+    def sample_for_mirror(
+        self,
+        referenced_ids: set[str] | list[str],
+        *,
+        random_count: int = 2,
+        rng: random.Random | None = None,
+    ) -> list[VaultFragment]:
+        """Collect all cycle-referenced fragments plus 1–2 random unreferenced fragments for Mirror."""
+        entries = self.list_index()
+        by_id = {e.id: e for e in entries}
+        ordered_refs = [fid for fid in referenced_ids if fid in by_id]
+        chosen_ids = list(dict.fromkeys(ordered_refs))
+
+        remaining = [e.id for e in entries if e.id not in set(chosen_ids)]
+        if remaining and random_count > 0:
+            picker = rng or random.Random()
+            k = min(random_count, len(remaining))
+            chosen_ids.extend(picker.sample(remaining, k))
+
+        return [self.read_fragment(fid) for fid in chosen_ids]
+
+
+class VaultIngester:
+    """Append-only ingestion pipeline reserved strictly for offline CLI and carbon Bridge replies.
+
+    NEVER instantiate or pass VaultIngester into Harness LLM ToolGateway.
+    """
+
+    def __init__(self, vault_dir: Path) -> None:
+        self._vault_dir = vault_dir.expanduser().resolve()
+        self._fragments_dir = self._vault_dir / "fragments"
+        self._index_path = self._vault_dir / "index.jsonl"
+        self._reader = VaultReader(self._vault_dir)
+
+    def ingest_text(
+        self,
+        body: str,
+        *,
+        title: str,
+        source_type: str = "note",
+        tags: list[str] | None = None,
+        authored_at: str | None = None,
+        reply_to_inquiry: str | None = None,
+        now: datetime | None = None,
+    ) -> tuple[VaultFragmentMeta, bool]:
+        """Append an immutable fragment to vault/fragments/ and vault/index.jsonl.
+
+        Returns (VaultFragmentMeta, created_new). If identical body SHA-256 already exists,
+        returns existing entry with created_new=False without overwriting anything.
+        """
+        st = source_type.strip().lower()
+        if st not in VALID_SOURCE_TYPES:
+            raise VaultError(
+                f"Invalid source_type '{source_type}'. Expected one of: {', '.join(sorted(VALID_SOURCE_TYPES))}"
+            )
+        clean_title = " ".join(title.splitlines()).strip()
+        if not clean_title:
+            raise VaultError("Fragment title cannot be empty")
+
+        self._fragments_dir.mkdir(parents=True, exist_ok=True)
+        if not self._index_path.exists():
+            self._index_path.write_text("", encoding="utf-8")
+
+        digest = compute_body_sha256(body)
+        existing_entries = self._reader.list_index()
+        for existing in existing_entries:
+            if existing.sha256 == digest and existing.reply_to_inquiry == reply_to_inquiry:
+                return existing, False
+
+        ingested_iso = format_utc_iso(now)
+        ingested_ymd = _extract_date_prefix(None, ingested_iso)
+        file_ymd = _extract_date_prefix(authored_at, ingested_iso)
+        short_hash = digest[:8]
+
+        frag_id = f"vf-{ingested_ymd}-{short_hash}"
+        existing_ids = {e.id for e in existing_entries}
+        if frag_id in existing_ids:
+            frag_id = f"vf-{ingested_ymd}-{digest[:12]}"
+
+        slug = _slugify(clean_title)
+        filename = f"{file_ymd}-{slug}-{short_hash}.md"
+        rel_path = f"fragments/{filename}"
+        target_path = resolve_strict_vault_child(self._vault_dir, rel_path)
+        if target_path.exists():
+            filename = f"{file_ymd}-{slug}-{digest[:12]}.md"
+            rel_path = f"fragments/{filename}"
+            target_path = resolve_strict_vault_child(self._vault_dir, rel_path)
+
+        clean_tags = list(dict.fromkeys(t.strip() for t in (tags or []) if t.strip()))
+        meta = VaultFragmentMeta(
+            id=frag_id,
+            authored_at=authored_at.strip() if authored_at and authored_at.strip() else None,
+            ingested_at=ingested_iso,
+            source_type=st,
+            title=clean_title,
+            tags=clean_tags,
+            reply_to_inquiry=reply_to_inquiry.strip() if reply_to_inquiry and reply_to_inquiry.strip() else None,
+            rel_path=rel_path,
+            sha256=digest,
+        )
+
+        rendered = render_fragment_file(meta, body)
+        # Exclusive creation ('xb') guarantees physical immutability (never overwrites an existing file)
+        with target_path.open("xb") as f:
+            f.write(rendered.encode("utf-8"))
+
+        with self._index_path.open("a", encoding="utf-8", newline="\n") as idx_file:
+            idx_file.write(meta.to_index_line() + "\n")
+
+        return meta, True
+
+    def ingest_path(
+        self,
+        source_path: Path,
+        *,
+        source_type: str = "note",
+        title: str | None = None,
+        tags: list[str] | None = None,
+        authored_at: str | None = None,
+        now: datetime | None = None,
+    ) -> list[tuple[VaultFragmentMeta, bool]]:
+        p = source_path.expanduser().resolve()
+        if not p.exists():
+            raise FileNotFoundError(f"Source path not found: {source_path}")
+
+        if p.is_file():
+            body = p.read_bytes().decode("utf-8")
+            frag_title = title.strip() if title and title.strip() else p.stem
+            return [
+                self.ingest_text(
+                    body,
+                    title=frag_title,
+                    source_type=source_type,
+                    tags=tags,
+                    authored_at=authored_at,
+                    now=now,
+                )
+            ]
+
+        if p.is_dir():
+            candidates = sorted(
+                child
+                for child in p.rglob("*")
+                if child.is_file() and child.suffix.lower() in {".md", ".txt", ".log", ".json", ".jsonl"}
+            )
+            results: list[tuple[VaultFragmentMeta, bool]] = []
+            for file_path in candidates:
+                body = file_path.read_bytes().decode("utf-8")
+                results.append(
+                    self.ingest_text(
+                        body,
+                        title=file_path.stem,
+                        source_type=source_type,
+                        tags=tags,
+                        authored_at=authored_at,
+                        now=now,
+                    )
+                )
+            return results
+
+        raise VaultError(f"Unsupported source path type: {source_path}")

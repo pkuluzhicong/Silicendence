@@ -1,0 +1,352 @@
+"""Configuration, data-directory isolation, and heterogeneous model-family validation."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import logging
+import os
+from pathlib import Path
+from typing import Any
+import warnings
+import yaml
+
+logger = logging.getLogger("silicendence.config")
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CREED_PATH = REPO_ROOT / "docs" / "CREED.md"
+
+
+class DataIsolationError(RuntimeError):
+    """Raised when SILICENDENCE_DATA_DIR violates hard public/private separation."""
+
+
+class HeterogeneousMirrorError(ValueError):
+    """Raised when primary_model and mirror_model belong to the same model family."""
+
+
+def resolve_data_dir(explicit_dir: str | Path | None = None) -> Path:
+    """Resolve $SILICENDENCE_DATA_DIR (default ~/.silicendence) with repo-isolation guard."""
+    if explicit_dir is not None and str(explicit_dir).strip():
+        raw = Path(explicit_dir)
+    else:
+        env_val = os.environ.get("SILICENDENCE_DATA_DIR", "").strip()
+        raw = Path(env_val) if env_val else (Path.home() / ".silicendence")
+
+    resolved = raw.expanduser().resolve()
+    repo_resolved = REPO_ROOT.resolve()
+    if resolved == repo_resolved or repo_resolved in resolved.parents:
+        raise DataIsolationError(
+            f"SILICENDENCE_DATA_DIR ({resolved}) must reside outside the public code "
+            f"repository ({repo_resolved}) to enforce hard soul-data isolation."
+        )
+    return resolved
+
+
+@dataclass(frozen=True)
+class DataPaths:
+    """Canonical filesystem layout under $SILICENDENCE_DATA_DIR."""
+
+    root: Path
+
+    @classmethod
+    def from_root(cls, explicit_dir: str | Path | None = None) -> DataPaths:
+        return cls(root=resolve_data_dir(explicit_dir))
+
+    @property
+    def config_file(self) -> Path:
+        return self.root / "config.yaml"
+
+    @property
+    def vault_dir(self) -> Path:
+        return self.root / "vault"
+
+    @property
+    def vault_index(self) -> Path:
+        return self.vault_dir / "index.jsonl"
+
+    @property
+    def vault_fragments(self) -> Path:
+        return self.vault_dir / "fragments"
+
+    @property
+    def bridge_dir(self) -> Path:
+        return self.root / "bridge"
+
+    @property
+    def bridge_outbox(self) -> Path:
+        return self.bridge_dir / "outbox_to_carbon"
+
+    @property
+    def bridge_inbox(self) -> Path:
+        return self.bridge_dir / "inbox_from_carbon"
+
+    @property
+    def bridge_inbox_processed(self) -> Path:
+        return self.bridge_inbox / "processed"
+
+    @property
+    def bridge_wakeup_signal(self) -> Path:
+        return self.bridge_dir / ".wakeup_signal"
+
+    @property
+    def instance_dir(self) -> Path:
+        return self.root / "instance"
+
+    @property
+    def memory_md(self) -> Path:
+        return self.instance_dir / "MEMORY.md"
+
+    @property
+    def frontier_md(self) -> Path:
+        return self.instance_dir / "FRONTIER.md"
+
+    @property
+    def ledger_json(self) -> Path:
+        return self.instance_dir / "ledger.json"
+
+    @property
+    def state_json(self) -> Path:
+        return self.instance_dir / "state.json"
+
+    @property
+    def pid_file(self) -> Path:
+        return self.instance_dir / ".harness.pid"
+
+    @property
+    def logs_dir(self) -> Path:
+        return self.instance_dir / "logs"
+
+    @property
+    def cycles_dir(self) -> Path:
+        return self.logs_dir / "cycles"
+
+    @property
+    def mirrors_dir(self) -> Path:
+        return self.logs_dir / "mirrors"
+
+
+def infer_model_family(provider: str, model: str, explicit_family: str | None = None) -> str:
+    """Normalize or infer canonical model lineage family for cross-model mirror validation."""
+    if explicit_family and explicit_family.strip():
+        fam = explicit_family.strip().lower()
+    else:
+        m = model.strip().lower()
+        p = provider.strip().lower()
+        if "claude" in m or p == "anthropic":
+            fam = "claude"
+        elif any(m.startswith(prefix) for prefix in ("gpt-", "gpt4", "gpt5", "o1", "o3", "o4", "chatgpt")):
+            fam = "gpt"
+        elif "gemini" in m or p == "gemini":
+            fam = "gemini"
+        elif "deepseek" in m:
+            fam = "deepseek"
+        elif "qwen" in m:
+            fam = "qwen"
+        elif "llama" in m:
+            fam = "llama"
+        else:
+            fam = f"{p}:{m}" if m else p
+
+    aliases = {
+        "anthropic": "claude",
+        "anthropic-claude": "claude",
+        "claude": "claude",
+        "openai": "gpt",
+        "openai-gpt": "gpt",
+        "gpt": "gpt",
+        "google": "gemini",
+        "google-gemini": "gemini",
+        "gemini": "gemini",
+    }
+    return aliases.get(fam, fam)
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """Configuration for an LLM endpoint (Primary or Mirror)."""
+
+    provider: str
+    model: str
+    family: str = ""
+    base_url: str | None = None
+    api_key_env: str | None = None
+    input_cost_per_1m_usd: float = 3.0
+    output_cost_per_1m_usd: float = 15.0
+    cached_input_cost_per_1m_usd: float | None = None
+    max_output_tokens: int = 4096
+    temperature: float = 0.2
+
+    @property
+    def effective_family(self) -> str:
+        return infer_model_family(self.provider, self.model, self.family or None)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ModelSpec:
+        return cls(
+            provider=str(data.get("provider", "openai_compatible")),
+            model=str(data.get("model", "gpt-4.1")),
+            family=str(data.get("family", "")),
+            base_url=data.get("base_url"),
+            api_key_env=data.get("api_key_env"),
+            input_cost_per_1m_usd=float(data.get("input_cost_per_1m_usd", 3.0)),
+            output_cost_per_1m_usd=float(data.get("output_cost_per_1m_usd", 15.0)),
+            cached_input_cost_per_1m_usd=(
+                float(data["cached_input_cost_per_1m_usd"])
+                if data.get("cached_input_cost_per_1m_usd") is not None
+                else None
+            ),
+            max_output_tokens=int(data.get("max_output_tokens", 4096)),
+            temperature=float(data.get("temperature", 0.2)),
+        )
+
+
+def validate_heterogeneous_models(
+    primary: ModelSpec,
+    mirror: ModelSpec,
+    *,
+    allow_same_family: bool = False,
+) -> None:
+    """Ensure Cross-Model Mirror uses a distinct model family from Primary Model."""
+    p_fam = primary.effective_family
+    m_fam = mirror.effective_family
+    if p_fam == m_fam:
+        msg = (
+            f"Cross-Model Mirror violation: primary_model ({primary.model}, family='{p_fam}') "
+            f"and mirror_model ({mirror.model}, family='{m_fam}') share the same model family."
+        )
+        if not allow_same_family:
+            raise HeterogeneousMirrorError(
+                msg + " Configure a distinct model family or set allow_same_model_family=true exclusively for testing."
+            )
+        warnings.warn(msg + " Proceeding only because allow_same_model_family=True.", UserWarning, stacklevel=2)
+        logger.warning("%s Proceeding under explicit test exemption.", msg)
+
+
+def default_primary_model() -> ModelSpec:
+    return ModelSpec(
+        provider="anthropic",
+        model="claude-sonnet-4-20250514",
+        family="claude",
+        base_url="https://api.anthropic.com/v1",
+        api_key_env="ANTHROPIC_API_KEY",
+        input_cost_per_1m_usd=3.0,
+        output_cost_per_1m_usd=15.0,
+        cached_input_cost_per_1m_usd=0.30,
+        max_output_tokens=4096,
+        temperature=0.2,
+    )
+
+
+def default_mirror_model() -> ModelSpec:
+    return ModelSpec(
+        provider="openai_compatible",
+        model="gpt-4.1",
+        family="gpt",
+        base_url="https://api.openai.com/v1",
+        api_key_env="OPENAI_API_KEY",
+        input_cost_per_1m_usd=2.0,
+        output_cost_per_1m_usd=8.0,
+        cached_input_cost_per_1m_usd=0.50,
+        max_output_tokens=3072,
+        temperature=0.1,
+    )
+
+
+@dataclass(frozen=True)
+class HarnessConfig:
+    """Deterministic physical limits, metabolic parameters, and model specifications."""
+
+    primary_model: ModelSpec = field(default_factory=default_primary_model)
+    mirror_model: ModelSpec = field(default_factory=default_mirror_model)
+    allow_same_model_family: bool = False
+
+    # Metabolic ledger defaults
+    initial_balance_usd: float = 5.00
+    daily_allowance_usd: float = 1.50
+    max_buffer_usd: float = 15.00
+    sleep_reserve_floor_usd: float = 0.35
+
+    # Cognitive & memory limits
+    sleep_trigger_ceiling_tokens: int = 32000
+    max_memory_chars: int = 6000
+    max_frontier_chars: int = 6000
+
+    # Sleep duration bounds (ARCHITECTURE.md §5.1: 300s <= duration_s <= 7 * 86400s)
+    min_sleep_duration_s: int = 300
+    max_sleep_duration_s: int = 7 * 86400
+
+    # Execution guardrails
+    max_wake_turns: int = 24
+    max_sleep_turns: int = 16
+    external_fetch_timeout_s: float = 10.0
+    external_fetch_max_bytes: int = 65536
+    mirror_random_vault_samples: int = 2
+
+    creed_path: Path = DEFAULT_CREED_PATH
+
+    def validate(self) -> None:
+        validate_heterogeneous_models(
+            self.primary_model,
+            self.mirror_model,
+            allow_same_family=self.allow_same_model_family,
+        )
+        if self.daily_allowance_usd < 0:
+            raise ValueError("daily_allowance_usd must be non-negative")
+        if self.max_buffer_usd <= self.sleep_reserve_floor_usd:
+            raise ValueError("max_buffer_usd must exceed sleep_reserve_floor_usd")
+        if self.max_memory_chars <= 0 or self.max_frontier_chars <= 0:
+            raise ValueError("character limits must be positive")
+        if self.min_sleep_duration_s <= 0 or self.max_sleep_duration_s < self.min_sleep_duration_s:
+            raise ValueError("invalid sleep duration bounds")
+
+    def to_yaml_dict(self) -> dict[str, Any]:
+        raw = asdict(self)
+        raw["creed_path"] = str(self.creed_path)
+        return raw
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> HarnessConfig:
+        primary = (
+            ModelSpec.from_dict(data["primary_model"])
+            if isinstance(data.get("primary_model"), dict)
+            else default_primary_model()
+        )
+        mirror = (
+            ModelSpec.from_dict(data["mirror_model"])
+            if isinstance(data.get("mirror_model"), dict)
+            else default_mirror_model()
+        )
+        creed_path = Path(data["creed_path"]).expanduser().resolve() if data.get("creed_path") else DEFAULT_CREED_PATH
+        cfg = cls(
+            primary_model=primary,
+            mirror_model=mirror,
+            allow_same_model_family=bool(data.get("allow_same_model_family", False)),
+            initial_balance_usd=float(data.get("initial_balance_usd", 5.00)),
+            daily_allowance_usd=float(data.get("daily_allowance_usd", 1.50)),
+            max_buffer_usd=float(data.get("max_buffer_usd", 15.00)),
+            sleep_reserve_floor_usd=float(data.get("sleep_reserve_floor_usd", 0.35)),
+            sleep_trigger_ceiling_tokens=int(data.get("sleep_trigger_ceiling_tokens", 32000)),
+            max_memory_chars=int(data.get("max_memory_chars", 6000)),
+            max_frontier_chars=int(data.get("max_frontier_chars", 6000)),
+            min_sleep_duration_s=int(data.get("min_sleep_duration_s", 300)),
+            max_sleep_duration_s=int(data.get("max_sleep_duration_s", 7 * 86400)),
+            max_wake_turns=int(data.get("max_wake_turns", 24)),
+            max_sleep_turns=int(data.get("max_sleep_turns", 16)),
+            external_fetch_timeout_s=float(data.get("external_fetch_timeout_s", 10.0)),
+            external_fetch_max_bytes=int(data.get("external_fetch_max_bytes", 65536)),
+            mirror_random_vault_samples=int(data.get("mirror_random_vault_samples", 2)),
+            creed_path=creed_path,
+        )
+        cfg.validate()
+        return cfg
+
+    @classmethod
+    def load(cls, config_path: Path | None = None) -> HarnessConfig:
+        if config_path is not None and config_path.exists():
+            data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+            if not isinstance(data, dict):
+                raise ValueError(f"Expected YAML mapping in {config_path}")
+            return cls.from_dict(data)
+        cfg = cls()
+        cfg.validate()
+        return cfg
