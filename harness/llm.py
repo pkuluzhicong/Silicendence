@@ -255,7 +255,7 @@ class AnthropicMessagesAdapter(LLMAdapter):
 
     def build_payload(self, request: LLMRequest) -> dict[str, Any]:
         wire_messages: list[dict[str, Any]] = []
-        for msg in request.messages:
+        for idx, msg in enumerate(request.messages):
             if msg.role == "assistant":
                 blocks: list[dict[str, Any]] = []
                 if msg.content:
@@ -271,7 +271,10 @@ class AnthropicMessagesAdapter(LLMAdapter):
                     )
                 if not blocks:
                     blocks.append({"type": "text", "text": ""})
-                wire_messages.append({"role": "assistant", "content": blocks})
+                if wire_messages and wire_messages[-1]["role"] == "assistant":
+                    wire_messages[-1]["content"].extend(blocks)
+                else:
+                    wire_messages.append({"role": "assistant", "content": blocks})
             elif msg.role == "tool":
                 tool_block = {
                     "type": "tool_result",
@@ -287,7 +290,18 @@ class AnthropicMessagesAdapter(LLMAdapter):
                 else:
                     wire_messages.append({"role": "user", "content": [tool_block]})
             else:
-                wire_messages.append({"role": "user", "content": msg.content})
+                text_block: dict[str, Any] = {"type": "text", "text": msg.content}
+                if idx == 0:
+                    # Level-2 Prefix Cache breakpoint: byte-constant cycle bootstrap block
+                    text_block["cache_control"] = {"type": "ephemeral"}
+                if (
+                    wire_messages
+                    and wire_messages[-1]["role"] == "user"
+                    and isinstance(wire_messages[-1]["content"], list)
+                ):
+                    wire_messages[-1]["content"].append(text_block)
+                else:
+                    wire_messages.append({"role": "user", "content": [text_block]})
 
         payload: dict[str, Any] = {
             "model": self.spec.model,
@@ -417,6 +431,9 @@ class MockLLMAdapter(LLMAdapter):
         if self._default_role == "mirror":
             return LLMResponse(
                 content=(
+                    "---\n"
+                    "flags: []\n"
+                    "---\n\n"
                     "## Cross-Model Mirror Audit Report\n"
                     "1. **助手化/Cosplay 退化检查**：未发现客服讨好话术，保持了诚实的第一人称失忆守火人定位。\n"
                     "2. **自欺与言行一致性**：本周期行动与 `prior_sleep_intention` 对齐。\n"

@@ -8,6 +8,7 @@ RESERVED_ROOT_TAGS: tuple[str, ...] = (
     "somatic_state",
     "system_interrupt",
     "mirror_report",
+    "recompile_diff",
 )
 
 RESERVED_CHILD_TAGS: tuple[str, ...] = (

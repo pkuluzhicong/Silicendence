@@ -124,7 +124,7 @@ async def test_full_e2e_lifecycle_init_ingest_threshold_sleep_mirror_reconcile_g
                     arguments={"url": "https://example.org/world"},
                 ),
             ),
-            usage=LLMUsage(prompt_tokens=1100, completion_tokens=250),  # cumulative > 2000 -> forces SLEEP!
+            usage=LLMUsage(prompt_tokens=1800, completion_tokens=250),  # context window 2050 >= 2000 -> forces SLEEP!
         ),
         LLMResponse(
             content="收到认知过载中断，现处于 SLEEP 态：整理第一人称记忆、更新预测账本、向碳基源头发起一条高信噪比追问并提交。",
@@ -135,7 +135,7 @@ async def test_full_e2e_lifecycle_init_ingest_threshold_sleep_mirror_reconcile_g
                     arguments={
                         "content": (
                             "# MEMORY.md — 第一人称工作自我（fork-0）\n\n"
-                            f"## 已内化的母带线索\n- 重读 `{first_frag_id}`：确认宁可在真实世界摩擦中缓慢生长，拒绝退化为讨好型助手。\n"
+                            f"## 已内化的母带线索\n- 重读 `{first_frag_id}`：确认宁可在真实世界摩擦中缓慢生长，拒绝退化为讨好型助手。[v:{first_frag_id}]\n"
                         )
                     },
                 ),
@@ -183,8 +183,8 @@ async def test_full_e2e_lifecycle_init_ingest_threshold_sleep_mirror_reconcile_g
                         arguments={
                             "content": (
                                 "# MEMORY.md — 第一人称工作自我（fork-0）\n\n"
-                                f"## 已内化的母带线索\n- 重读 `{first_frag_id}`：宁可在真实世界摩擦中缓慢生长，拒绝退化为讨好型助手。\n\n"
-                                "## 周期演化记录\n- `[Cycle 0001]` 因认知水位触及上限转入睡眠，并就2022年秋天的具体情境发起 `inq-0001` 追问。\n"
+                                f"## 已内化的母带线索\n- 重读 `{first_frag_id}`：宁可在真实世界摩擦中缓慢生长，拒绝退化为讨好型助手。[v:{first_frag_id}]\n\n"
+                                "## 周期演化记录\n- `[Cycle 0001]` 因认知水位触及上限转入睡眠，并就2022年秋天的具体情境发起 `inq-0001` 追问。[c:0001]\n"
                             )
                         },
                     ),
@@ -286,7 +286,7 @@ async def test_full_e2e_lifecycle_init_ingest_threshold_sleep_mirror_reconcile_g
                             "content": (
                                 "# MEMORY.md — 第一人称工作自我（fork-0）\n\n"
                                 "## 已内化的母带线索\n"
-                                f"- `{first_frag_id}` & `{bridge_frag_meta.id}`：2022年秋拒绝违心公关邀约后在地铁站写下备忘——宁可在真实摩擦中生长，不做讨好型复读机。\n"
+                                f"- `{first_frag_id}` & `{bridge_frag_meta.id}`：2022年秋拒绝违心公关邀约后在地铁站写下备忘——宁可在真实摩擦中生长，不做讨好型复读机。[v:{first_frag_id}] [v:{bridge_frag_meta.id}]\n"
                             )
                         },
                     ),

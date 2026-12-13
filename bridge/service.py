@@ -311,3 +311,18 @@ class BridgeService:
                 p.replace(dest)
         if self.paths.bridge_wakeup_signal.exists() and not any(self.paths.bridge_inbox.glob("receipt-*.json")):
             self.paths.bridge_wakeup_signal.unlink(missing_ok=True)
+
+    def cleanup_uncommitted_outbox(self, committed_cycle_id: int) -> list[str]:
+        """Delete orphaned pending outbox inquiry drafts produced by an uncommitted crashed cycle."""
+        if not self.paths.bridge_outbox.exists():
+            return []
+        removed: list[str] = []
+        for p in sorted(self.paths.bridge_outbox.glob("inquiry-*.md")):
+            try:
+                inq = self._parse_inquiry_file(p)
+            except Exception:
+                continue
+            if inq.status == "pending" and inq.cycle_id > committed_cycle_id:
+                p.unlink(missing_ok=True)
+                removed.append(inq.id)
+        return removed

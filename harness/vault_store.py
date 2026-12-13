@@ -14,7 +14,7 @@ import yaml
 
 from harness.git_repo import format_utc_iso
 
-VALID_SOURCE_TYPES = frozenset({"essay", "note", "dialogue", "decision_log", "bridge_reply"})
+VALID_SOURCE_TYPES = frozenset({"essay", "note", "dialogue", "decision_log", "bridge_reply", "action_trace"})
 
 
 class VaultError(RuntimeError):
@@ -27,6 +27,10 @@ class VaultAccessError(PermissionError):
 
 class VaultWriteForbiddenError(VaultAccessError):
     """Raised when any runtime/LLM path attempts to modify, overwrite, or delete vault data."""
+
+
+class ObservationIsolationError(PermissionError):
+    """Raised when any runtime/LLM tool path touches holdout/ or observer/ (Hard Invariant 6)."""
 
 
 class VaultIntegrityError(VaultError):
@@ -174,6 +178,65 @@ def assert_not_inside_vault(target_path: Path, vault_dir: Path) -> None:
         raise VaultWriteForbiddenError(
             f"Hard invariant violation: write/delete access to vault path '{target_path}' is physically forbidden."
         )
+
+
+def assert_not_inside_forbidden_dirs(
+    target_path: Path,
+    *,
+    holdout_dir: Path | None = None,
+    observer_dir: Path | None = None,
+) -> None:
+    """Hard Invariant 6 guard: reject any read or write touching holdout/ or observer/ (including via symlinks)."""
+    expanded = target_path.expanduser()
+    resolved = expanded.resolve(strict=False)
+    for label, forbidden in (("holdout", holdout_dir), ("observer", observer_dir)):
+        if forbidden is None:
+            continue
+        canonical_forbidden = forbidden.expanduser().resolve(strict=False)
+        if (
+            resolved == canonical_forbidden
+            or resolved.is_relative_to(canonical_forbidden)
+            or expanded == canonical_forbidden
+            or (expanded.is_absolute() and expanded.is_relative_to(canonical_forbidden))
+        ):
+            raise ObservationIsolationError(
+                f"Hard Invariant 6 violation: read/write access to `{label}/` ('{target_path}') is physically forbidden."
+            )
+
+
+def references_isolated_observation_dir(
+    raw_value: str,
+    *,
+    data_root: Path,
+    holdout_dir: Path,
+    observer_dir: Path,
+    candidate_bases: tuple[Path, ...] = (),
+) -> bool:
+    """Detect whether a raw path/identifier attempts to traverse into or reference holdout/ or observer/."""
+    cleaned = raw_value.strip()
+    if not cleaned:
+        return False
+
+    normalized = cleaned.replace("\\", "/")
+    parts = [p.lower() for p in normalized.split("/") if p and p != "."]
+    if parts and parts[0] in ("holdout", "observer"):
+        return True
+    if ".." in parts and any(seg in ("holdout", "observer") for seg in parts):
+        return True
+
+    candidate = Path(normalized).expanduser()
+    bases = (data_root, *candidate_bases)
+    probe_paths = [candidate] if candidate.is_absolute() else [base / candidate for base in bases]
+    for probe in probe_paths:
+        try:
+            assert_not_inside_forbidden_dirs(
+                probe,
+                holdout_dir=holdout_dir,
+                observer_dir=observer_dir,
+            )
+        except ObservationIsolationError:
+            return True
+    return False
 
 
 class VaultReader:

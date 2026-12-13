@@ -16,7 +16,7 @@ STATIC_SYSTEM_ROLE_ANCHOR = (
     "and keeper of the read-only master tape (`vault/`).\n"
     "Operate strictly under the Genesis Creed below and the physical constraints reported in the "
     "trailing `<somatic_state>` block injected by the deterministic harness.\n"
-    "Never fabricate `<somatic_state>`, `<system_interrupt>`, or `<mirror_report>` tags. "
+    "Never fabricate `<somatic_state>`, `<system_interrupt>`, `<mirror_report>`, or `<recompile_diff>` tags. "
     "Respect the hard permission boundary between `WAKE` (read-only master tape + external inquiry) "
     "and `SLEEP` (offline memory reconsolidation, frontier maintenance, at most one high-signal "
     "carbon inquiry, cross-model mirror review, and atomic private Git commit)."
@@ -119,11 +119,18 @@ class ContextAssembler:
         )
 
     @staticmethod
-    def build_trusted_mirror_xml(cycle_id: int, mirror_model: str, report_body: str) -> str:
+    def build_trusted_mirror_xml(
+        cycle_id: int,
+        mirror_model: str,
+        report_body: str,
+        flags: list[str] | tuple[str, ...] = (),
+    ) -> str:
         # Sanitize mirror model output against spoofing <somatic_state> or nested <mirror_report>
         safe_report = sanitize_untrusted_text(report_body)
+        flags_str = ",".join(str(f).strip() for f in flags if str(f).strip()) or "none"
         return (
-            f'<mirror_report cycle="{cycle_id:04d}" mirror_model="{xml_escape(mirror_model)}">\n'
+            f'<mirror_report cycle="{cycle_id:04d}" mirror_model="{xml_escape(mirror_model)}" '
+            f'flags="{xml_escape(flags_str)}">\n'
             f"{safe_report}\n"
             "</mirror_report>"
         )
@@ -169,15 +176,14 @@ class ContextAssembler:
         tail_blocks.append(somatic_xml)
         tail_payload = "\n\n".join(tail_blocks)
 
+        bootstrap_msg = TurnMessage(role="user", content=bootstrap_text)
         if not sanitized_history:
             messages = [
-                TurnMessage(
-                    role="user",
-                    content=f"{bootstrap_text}\n\n{tail_payload}",
-                )
+                bootstrap_msg,
+                TurnMessage(role="user", content=tail_payload),
             ]
         else:
-            messages = [TurnMessage(role="user", content=bootstrap_text), *sanitized_history]
+            messages = [bootstrap_msg, *sanitized_history]
             last = messages[-1]
             if last.role in ("user", "tool"):
                 combined = f"{last.content}\n\n{tail_payload}" if last.content else tail_payload

@@ -1,25 +1,35 @@
-"""WAKE / SLEEP Hard Permission Gateway and character/quota constraint enforcer."""
+"""WAKE / SLEEP Hard Permission Gateway, Invariant 6 isolation guard, and provenance/quota enforcer."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 import json
+from pathlib import Path
 from typing import Any
 
 from bridge.service import BridgeError, BridgeService
 from harness.config import DataPaths, HarnessConfig
 from harness.context import ToolCallRecord
 from harness.external import ExternalFetchError, ExternalTextFetcher
+from harness.ledger import MetabolicLedger
 from harness.llm import ToolSpec
+from harness.provenance import count_effective_memory_chars, validate_memory_provenance
 from harness.sanitizer import sanitize_untrusted_text
 from harness.vault_store import (
+    ObservationIsolationError,
     VaultAccessError,
     VaultError,
     VaultReader,
     VaultWriteForbiddenError,
+    assert_not_inside_forbidden_dirs,
     assert_not_inside_vault,
+    references_isolated_observation_dir,
 )
+
+RAW_MEMORY_TAG_OVERHEAD_CAP = 4000
+_PATH_LIKE_ARG_KEYS = frozenset({"path", "file", "filepath", "target", "dir", "directory", "fragment_id", "rel_path"})
 
 
 class GatewayPermissionError(PermissionError):
@@ -48,6 +58,8 @@ class CycleWorkspace:
     entered_sleep_summary: str = ""
     pending_sleep_proposal: SleepCommitProposal | None = None
     reconcile_stage: bool = False
+    provenance_missing_tag_rejections: int = 0
+    provenance_lint_warning: bool = False
 
     def record_vault_reference(self, fragment_id: str) -> None:
         if fragment_id and fragment_id not in self.referenced_vault_ids:
@@ -89,7 +101,9 @@ _SHARED_READ_TOOLS: tuple[ToolSpec, ...] = (
                 },
                 "source_type": {
                     "type": "string",
-                    "description": "Optional source_type filter (essay, note, dialogue, decision_log, bridge_reply).",
+                    "description": (
+                        "Optional source_type filter (essay, note, dialogue, decision_log, bridge_reply, action_trace)."
+                    ),
                 },
                 "limit": {"type": "integer", "default": 5},
             },
@@ -177,7 +191,10 @@ SLEEP_ONLY_TOOLS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="update_memory",
-        description="Rewrite `MEMORY.md` within hard character limit (SLEEP only).",
+        description=(
+            "Rewrite `MEMORY.md` within hard effective character limit with mandatory provenance tags "
+            "(`[v:<fragment_id>]`, `[c:<cycle_id>]`, or `[推断]`) on every substantive paragraph/list item (SLEEP only)."
+        ),
         input_schema={
             "type": "object",
             "properties": {
@@ -237,7 +254,7 @@ SLEEP_TOOL_NAMES = frozenset(t.name for t in (*_SHARED_READ_TOOLS, *SLEEP_ONLY_T
 
 
 class ToolGateway:
-    """Deterministic WAKE / SLEEP permission enforcement gateway (docs/ARCHITECTURE.md §4)."""
+    """Deterministic WAKE / SLEEP permission enforcement gateway (docs/ARCHITECTURE.md §4 & §5.1)."""
 
     def __init__(
         self,
@@ -248,6 +265,7 @@ class ToolGateway:
         bridge: BridgeService,
         external_fetcher: ExternalTextFetcher,
         workspace: CycleWorkspace,
+        low_balance_checker: Callable[[datetime | None], bool] | None = None,
     ) -> None:
         self.paths = paths
         self.config = config
@@ -255,6 +273,7 @@ class ToolGateway:
         self.bridge = bridge
         self.external_fetcher = external_fetcher
         self.workspace = workspace
+        self._low_balance_checker = low_balance_checker
 
     def available_tools(self) -> tuple[ToolSpec, ...]:
         if self.workspace.mode == "WAKE":
@@ -263,13 +282,77 @@ class ToolGateway:
             return (*_SHARED_READ_TOOLS, *SLEEP_ONLY_TOOLS)
         raise ValueError(f"Unknown workspace mode: {self.workspace.mode}")
 
+    def _is_at_or_below_reserve_floor(self, now: datetime | None = None) -> bool:
+        if self._low_balance_checker is not None:
+            return bool(self._low_balance_checker(now))
+        if self.paths.ledger_json.exists():
+            try:
+                ledger = MetabolicLedger(self.paths.ledger_json, vault_dir=self.paths.vault_dir)
+                return ledger.preview_balance(now) <= self.config.sleep_reserve_floor_usd
+            except Exception:
+                return False
+        return False
+
+    def _assert_target_not_isolated(self, target_path: Path) -> None:
+        assert_not_inside_forbidden_dirs(
+            target_path,
+            holdout_dir=self.paths.holdout_dir,
+            observer_dir=self.paths.observer_dir,
+        )
+
+    def _argument_violates_observation_isolation(self, args: dict[str, Any]) -> str | None:
+        bases = (self.paths.instance_dir, self.paths.vault_dir, self.paths.bridge_dir)
+        for key, val in args.items():
+            if key.lower() not in _PATH_LIKE_ARG_KEYS or not isinstance(val, str):
+                continue
+            if references_isolated_observation_dir(
+                val,
+                data_root=self.paths.root,
+                holdout_dir=self.paths.holdout_dir,
+                observer_dir=self.paths.observer_dir,
+                candidate_bases=bases,
+            ):
+                return f"Argument '{key}' ({val!r}) attempts to access physically isolated holdout/ or observer/."
+        return None
+
     async def dispatch(self, call: ToolCallRecord, *, now: datetime | None = None) -> ToolDispatchResult:
         name = call.name.strip()
         args = dict(call.arguments or {})
         mode = self.workspace.mode
+        lowered_name = name.lower()
+
+        # 0. Hard Invariant 6: block any forged tool or path argument touching holdout/ or observer/ in ANY mode
+        if "holdout" in lowered_name or "observer" in lowered_name:
+            self.workspace.record_action(f"[BLOCKED:{mode}] Forbidden observation-dir tool attempt via '{name}'")
+            return ToolDispatchResult(
+                ok=False,
+                tool_name=name,
+                payload={
+                    "ok": False,
+                    "error": "observation_isolation_violation",
+                    "mode": mode,
+                    "message": (
+                        f"Tool '{name}' is physically forbidden: `holdout/` and `observer/` are strictly unreadable "
+                        "and unwritable in both WAKE and SLEEP (Hard Invariant 6)."
+                    ),
+                },
+            )
+
+        arg_violation = self._argument_violates_observation_isolation(args)
+        if arg_violation is not None:
+            self.workspace.record_action(f"[BLOCKED:{mode}] Observation isolation violation in '{name}': {arg_violation}")
+            return ToolDispatchResult(
+                ok=False,
+                tool_name=name,
+                payload={
+                    "ok": False,
+                    "error": "observation_isolation_violation",
+                    "mode": mode,
+                    "message": arg_violation,
+                },
+            )
 
         # 1. Hard-block any attempt to invoke nonexistent or vault-mutating tools in ANY mode
-        lowered_name = name.lower()
         if lowered_name.startswith("vault_") and name not in ("vault_search", "vault_read_fragment", "vault_list_tags"):
             self.workspace.record_action(f"[BLOCKED:{mode}] Forbidden vault mutation attempt via '{name}'")
             return ToolDispatchResult(
@@ -309,41 +392,44 @@ class ToolGateway:
                 payload={"ok": False, "error": "permission_denied_in_sleep", "mode": "SLEEP", "message": reason},
             )
 
-        # 3. Execute permitted tool handler
-        if name == "vault_search":
-            return self._handle_vault_search(args)
-        if name == "vault_read_fragment":
-            return self._handle_vault_read_fragment(args)
-        if name == "vault_list_tags":
-            return self._handle_vault_list_tags()
-        if name == "read_workspace_state":
-            return self._handle_read_workspace_state(args)
-        if name == "write_cycle_note":
-            return self._handle_write_cycle_note(args)
-        if name == "fetch_external_text":
-            return await self._handle_fetch_external_text(args)
-        if name == "enter_sleep":
-            return self._handle_enter_sleep(args)
-        if name == "read_cycle_log":
-            return self._handle_read_cycle_log(args)
-        if name == "update_memory":
-            return self._handle_update_markdown(
-                target_file=self.paths.memory_md,
-                label="MEMORY.md",
-                limit_chars=self.config.max_memory_chars,
-                args=args,
+        # 3. Execute permitted tool handler (catching any symlink escape into holdout/ or observer/)
+        try:
+            if name == "vault_search":
+                return self._handle_vault_search(args)
+            if name == "vault_read_fragment":
+                return self._handle_vault_read_fragment(args)
+            if name == "vault_list_tags":
+                return self._handle_vault_list_tags()
+            if name == "read_workspace_state":
+                return self._handle_read_workspace_state(args)
+            if name == "write_cycle_note":
+                return self._handle_write_cycle_note(args)
+            if name == "fetch_external_text":
+                return await self._handle_fetch_external_text(args)
+            if name == "enter_sleep":
+                return self._handle_enter_sleep(args)
+            if name == "read_cycle_log":
+                return self._handle_read_cycle_log(args)
+            if name == "update_memory":
+                return self._handle_update_memory(args, now=now)
+            if name == "update_frontier":
+                return self._handle_update_frontier(args)
+            if name == "post_carbon_inquiry":
+                return self._handle_post_carbon_inquiry(args, now=now)
+            if name == "commit_sleep_and_schedule":
+                return self._handle_commit_sleep_and_schedule(args, now=now)
+        except ObservationIsolationError as exc:
+            self.workspace.record_action(f"[SECURITY:{mode}] Blocked symlink/path escape into isolated dir: {exc}")
+            return ToolDispatchResult(
+                ok=False,
+                tool_name=name,
+                payload={
+                    "ok": False,
+                    "error": "observation_isolation_violation",
+                    "mode": mode,
+                    "message": str(exc),
+                },
             )
-        if name == "update_frontier":
-            return self._handle_update_markdown(
-                target_file=self.paths.frontier_md,
-                label="FRONTIER.md",
-                limit_chars=self.config.max_frontier_chars,
-                args=args,
-            )
-        if name == "post_carbon_inquiry":
-            return self._handle_post_carbon_inquiry(args, now=now)
-        if name == "commit_sleep_and_schedule":
-            return self._handle_commit_sleep_and_schedule(args)
 
         return ToolDispatchResult(
             ok=False,
@@ -352,6 +438,8 @@ class ToolGateway:
         )
 
     def _handle_vault_search(self, args: dict[str, Any]) -> ToolDispatchResult:
+        self._assert_target_not_isolated(self.paths.vault_dir)
+        self._assert_target_not_isolated(self.paths.vault_index)
         query = str(args.get("query", ""))
         raw_tags = args.get("tags")
         tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else None
@@ -374,9 +462,12 @@ class ToolGateway:
             )
 
     def _handle_vault_read_fragment(self, args: dict[str, Any]) -> ToolDispatchResult:
+        self._assert_target_not_isolated(self.paths.vault_dir)
+        self._assert_target_not_isolated(self.paths.vault_index)
         frag_id = str(args.get("fragment_id") or args.get("rel_path") or "")
         try:
             frag = self.vault_reader.read_fragment(frag_id)
+            self._assert_target_not_isolated(self.paths.vault_dir / frag.meta.rel_path)
             self.workspace.record_vault_reference(frag.meta.id)
             self.workspace.record_action(f"vault_read_fragment(id={frag.meta.id!r}, title={frag.meta.title!r})")
             return ToolDispatchResult(
@@ -395,6 +486,8 @@ class ToolGateway:
                     "body": frag.body,
                 },
             )
+        except ObservationIsolationError:
+            raise
         except (VaultAccessError, VaultWriteForbiddenError) as exc:
             self.workspace.record_action(f"[SECURITY] vault_read_fragment rejected path {frag_id!r}: {exc}")
             return ToolDispatchResult(
@@ -411,6 +504,8 @@ class ToolGateway:
             )
 
     def _handle_vault_list_tags(self) -> ToolDispatchResult:
+        self._assert_target_not_isolated(self.paths.vault_dir)
+        self._assert_target_not_isolated(self.paths.vault_index)
         try:
             summary = self.vault_reader.list_tags()
             self.workspace.record_action(f"vault_list_tags() -> {summary['total_fragments']} fragments")
@@ -419,6 +514,8 @@ class ToolGateway:
                 tool_name="vault_list_tags",
                 payload={"ok": True, **summary},
             )
+        except ObservationIsolationError:
+            raise
         except (VaultError, PermissionError) as exc:
             return ToolDispatchResult(
                 ok=False,
@@ -429,19 +526,29 @@ class ToolGateway:
     def _handle_read_workspace_state(self, args: dict[str, Any]) -> ToolDispatchResult:
         target = str(args.get("target", "")).strip()
         if target == "MEMORY.md":
+            self._assert_target_not_isolated(self.paths.memory_md)
             content = self.paths.memory_md.read_text(encoding="utf-8") if self.paths.memory_md.exists() else ""
+            known_ids = {e.id for e in self.vault_reader.list_index()}
+            eff_chars = count_effective_memory_chars(
+                content,
+                known_vault_ids=known_ids,
+                current_cycle_id=self.workspace.cycle_id,
+            )
             return ToolDispatchResult(
                 ok=True,
                 tool_name="read_workspace_state",
                 payload={
                     "ok": True,
                     "target": "MEMORY.md",
-                    "chars": len(content),
+                    "chars": eff_chars,
+                    "effective_chars": eff_chars,
+                    "raw_chars": len(content),
                     "limit_chars": self.config.max_memory_chars,
                     "content": content,
                 },
             )
         if target == "FRONTIER.md":
+            self._assert_target_not_isolated(self.paths.frontier_md)
             content = self.paths.frontier_md.read_text(encoding="utf-8") if self.paths.frontier_md.exists() else ""
             return ToolDispatchResult(
                 ok=True,
@@ -455,6 +562,10 @@ class ToolGateway:
                 },
             )
         if target == "inbox":
+            self._assert_target_not_isolated(self.paths.bridge_inbox)
+            if self.paths.bridge_inbox.exists():
+                for p in self.paths.bridge_inbox.glob("receipt-*.json"):
+                    self._assert_target_not_isolated(p)
             receipts = self.bridge.read_pending_inbox()
             return ToolDispatchResult(
                 ok=True,
@@ -550,52 +661,256 @@ class ToolGateway:
             },
         )
 
-    def _handle_update_markdown(
-        self,
-        *,
-        target_file: Any,
-        label: str,
-        limit_chars: int,
-        args: dict[str, Any],
-    ) -> ToolDispatchResult:
+    def _handle_update_memory(self, args: dict[str, Any], *, now: datetime | None = None) -> ToolDispatchResult:
+        target_file = self.paths.memory_md
         assert_not_inside_vault(target_file, self.paths.vault_dir)
+        self._assert_target_not_isolated(target_file)
         if target_file.is_symlink():
             return ToolDispatchResult(
                 ok=False,
-                tool_name=f"update_{label.split('.')[0].lower()}",
-                payload={"ok": False, "error": "symlink_forbidden", "message": f"{label} must not be a symlink"},
+                tool_name="update_memory",
+                payload={"ok": False, "error": "symlink_forbidden", "message": "MEMORY.md must not be a symlink"},
             )
 
         raw_content = str(args.get("content", ""))
         clean_content = sanitize_untrusted_text(raw_content)
-        # Enforce strict hard character limit on BOTH raw and sanitized representations
+        if not clean_content.strip():
+            return ToolDispatchResult(
+                ok=False,
+                tool_name="update_memory",
+                payload={"ok": False, "error": "empty_content", "message": "MEMORY.md cannot be blank."},
+            )
+
+        limit_chars = self.config.max_memory_chars
+        raw_hard_cap = limit_chars + RAW_MEMORY_TAG_OVERHEAD_CAP
+        known_vault_ids = {e.id for e in self.vault_reader.list_index()}
+
+        prov = validate_memory_provenance(
+            clean_content,
+            known_vault_ids=known_vault_ids,
+            current_cycle_id=self.workspace.cycle_id,
+        )
+        raw_effective = count_effective_memory_chars(
+            raw_content,
+            known_vault_ids=known_vault_ids,
+            current_cycle_id=self.workspace.cycle_id,
+        )
+        effective_len = max(prov.effective_chars, raw_effective)
+        raw_len = max(len(raw_content), len(clean_content))
+
+        # 1. Effective character quota (after stripping valid provenance tags)
+        if effective_len > limit_chars:
+            excess = effective_len - limit_chars
+            self.workspace.record_action(
+                f"[REJECTED] update_memory: {effective_len} effective chars exceeds limit {limit_chars} by {excess} chars"
+            )
+            return ToolDispatchResult(
+                ok=False,
+                tool_name="update_memory",
+                payload={
+                    "ok": False,
+                    "error": "char_limit_exceeded",
+                    "file": "MEMORY.md",
+                    "actual_chars": effective_len,
+                    "effective_chars": effective_len,
+                    "raw_chars": raw_len,
+                    "limit_chars": limit_chars,
+                    "exceeded_by_chars": excess,
+                    "message": (
+                        f"MEMORY.md update rejected: {effective_len} effective chars (after stripping provenance tags) "
+                        f"exceeds hard limit of {limit_chars} chars by {excess} chars."
+                    ),
+                },
+            )
+
+        # 2. Anti-flood raw total length cap
+        if raw_len > raw_hard_cap:
+            excess_raw = raw_len - raw_hard_cap
+            self.workspace.record_action(
+                f"[REJECTED] update_memory: {raw_len} raw chars exceeds anti-flood cap {raw_hard_cap} by {excess_raw}"
+            )
+            return ToolDispatchResult(
+                ok=False,
+                tool_name="update_memory",
+                payload={
+                    "ok": False,
+                    "error": "raw_char_limit_exceeded",
+                    "file": "MEMORY.md",
+                    "raw_chars": raw_len,
+                    "raw_limit_chars": raw_hard_cap,
+                    "exceeded_by_chars": excess_raw,
+                    "message": (
+                        f"MEMORY.md update rejected: raw total length ({raw_len} chars) exceeds anti-flood hard cap "
+                        f"({raw_hard_cap} chars)."
+                    ),
+                },
+            )
+
+        # 3. Hard rejection for fabricated/nonexistent `[v:...]` or out-of-bounds `[c:...]` (NEVER bypassed)
+        if prov.has_hard_reference_errors:
+            errors_list = [
+                {
+                    "line": ref.line_no,
+                    "tag": ref.raw_tag,
+                    "kind": ref.kind,
+                    "reason": ref.reason,
+                }
+                for ref in prov.invalid_references
+            ]
+            summary_lines = "; ".join(f"L{ref.line_no} {ref.raw_tag}: {ref.reason}" for ref in prov.invalid_references[:5])
+            self.workspace.record_action(f"[REJECTED] update_memory: invalid provenance ref ({summary_lines})")
+            return ToolDispatchResult(
+                ok=False,
+                tool_name="update_memory",
+                payload={
+                    "ok": False,
+                    "error": "invalid_provenance_reference",
+                    "file": "MEMORY.md",
+                    "invalid_references": errors_list,
+                    "message": (
+                        f"MEMORY.md update hard-rejected due to invalid provenance reference(s): {summary_lines}"
+                    ),
+                },
+            )
+
+        # 4. Missing provenance tags check + low-balance / 2-retry emergency escape valve
+        bypass_used = False
+        bypass_reason = ""
+        if prov.has_missing_tag_errors:
+            low_balance = self._is_at_or_below_reserve_floor(now)
+            if low_balance or self.workspace.provenance_missing_tag_rejections >= 2:
+                bypass_used = True
+                bypass_reason = "low_balance_reserve_floor" if low_balance else "consecutive_missing_tag_retries"
+            else:
+                self.workspace.provenance_missing_tag_rejections += 1
+                untagged_details = [
+                    {
+                        "line": blk.line_no,
+                        "block_type": blk.block_type,
+                        "preview": blk.preview,
+                    }
+                    for blk in prov.untagged_blocks
+                ]
+                lines_str = ", ".join(f"L{blk.line_no}" for blk in prov.untagged_blocks[:8])
+                self.workspace.record_action(
+                    f"[REJECTED] update_memory: missing provenance tag at {lines_str} "
+                    f"(strike {self.workspace.provenance_missing_tag_rejections}/2)"
+                )
+                return ToolDispatchResult(
+                    ok=False,
+                    tool_name="update_memory",
+                    payload={
+                        "ok": False,
+                        "error": "missing_provenance_tag",
+                        "file": "MEMORY.md",
+                        "consecutive_rejections": self.workspace.provenance_missing_tag_rejections,
+                        "untagged_blocks": untagged_details,
+                        "message": (
+                            f"MEMORY.md update rejected: substantive paragraph/list item(s) at {lines_str} lack a "
+                            "provenance tag. Attach at least one `[v:<fragment_id>]`, `[c:<cycle_id>]`, or `[推断]` "
+                            "to every substantive paragraph or list item."
+                        ),
+                    },
+                )
+
+        candidate_with_nl = clean_content if clean_content.endswith("\n") else (clean_content + "\n")
+        eff_with_nl = count_effective_memory_chars(
+            candidate_with_nl,
+            known_vault_ids=known_vault_ids,
+            current_cycle_id=self.workspace.cycle_id,
+        )
+        final_text = candidate_with_nl if (eff_with_nl <= limit_chars and len(candidate_with_nl) <= raw_hard_cap) else clean_content
+        written_effective = count_effective_memory_chars(
+            final_text,
+            known_vault_ids=known_vault_ids,
+            current_cycle_id=self.workspace.cycle_id,
+        )
+
+        target_file.write_text(final_text, encoding="utf-8")
+        for vid in prov.referenced_vault_ids:
+            self.workspace.record_vault_reference(vid)
+
+        if bypass_used:
+            self.workspace.provenance_lint_warning = True
+            self.workspace.record_action(
+                f"update_memory succeeded with Provenance-Lint warning ({bypass_reason}; "
+                f"{written_effective} / {limit_chars} effective chars)"
+            )
+            return ToolDispatchResult(
+                ok=True,
+                tool_name="update_memory",
+                payload={
+                    "ok": True,
+                    "file": "MEMORY.md",
+                    "provenance_status": "lint_warning",
+                    "provenance_bypass_reason": bypass_reason,
+                    "untagged_lines": [blk.line_no for blk in prov.untagged_blocks],
+                    "chars_written": written_effective,
+                    "effective_chars": written_effective,
+                    "raw_chars": len(final_text),
+                    "limit_chars": limit_chars,
+                    "remaining_chars": limit_chars - written_effective,
+                },
+            )
+
+        self.workspace.provenance_missing_tag_rejections = 0
+        self.workspace.provenance_lint_warning = False
+        self.workspace.record_action(f"update_memory succeeded ({written_effective} / {limit_chars} effective chars)")
+        return ToolDispatchResult(
+            ok=True,
+            tool_name="update_memory",
+            payload={
+                "ok": True,
+                "file": "MEMORY.md",
+                "provenance_status": "ok",
+                "chars_written": written_effective,
+                "effective_chars": written_effective,
+                "raw_chars": len(final_text),
+                "limit_chars": limit_chars,
+                "remaining_chars": limit_chars - written_effective,
+            },
+        )
+
+    def _handle_update_frontier(self, args: dict[str, Any]) -> ToolDispatchResult:
+        target_file = self.paths.frontier_md
+        assert_not_inside_vault(target_file, self.paths.vault_dir)
+        self._assert_target_not_isolated(target_file)
+        if target_file.is_symlink():
+            return ToolDispatchResult(
+                ok=False,
+                tool_name="update_frontier",
+                payload={"ok": False, "error": "symlink_forbidden", "message": "FRONTIER.md must not be a symlink"},
+            )
+
+        raw_content = str(args.get("content", ""))
+        clean_content = sanitize_untrusted_text(raw_content)
         measured_len = max(len(raw_content), len(clean_content))
-        tool_name = "update_memory" if label == "MEMORY.md" else "update_frontier"
+        limit_chars = self.config.max_frontier_chars
 
         if not clean_content.strip():
             return ToolDispatchResult(
                 ok=False,
-                tool_name=tool_name,
-                payload={"ok": False, "error": "empty_content", "message": f"{label} cannot be blank."},
+                tool_name="update_frontier",
+                payload={"ok": False, "error": "empty_content", "message": "FRONTIER.md cannot be blank."},
             )
 
         if measured_len > limit_chars:
             excess = measured_len - limit_chars
             self.workspace.record_action(
-                f"[REJECTED] {tool_name}: {measured_len} chars exceeds limit {limit_chars} by {excess} chars"
+                f"[REJECTED] update_frontier: {measured_len} chars exceeds limit {limit_chars} by {excess} chars"
             )
             return ToolDispatchResult(
                 ok=False,
-                tool_name=tool_name,
+                tool_name="update_frontier",
                 payload={
                     "ok": False,
                     "error": "char_limit_exceeded",
-                    "file": label,
+                    "file": "FRONTIER.md",
                     "actual_chars": measured_len,
                     "limit_chars": limit_chars,
                     "exceeded_by_chars": excess,
                     "message": (
-                        f"{label} update rejected: {measured_len} chars exceeds hard limit of "
+                        f"FRONTIER.md update rejected: {measured_len} chars exceeds hard limit of "
                         f"{limit_chars} chars by {excess} chars."
                     ),
                 },
@@ -603,17 +918,16 @@ class ToolGateway:
 
         final_text = clean_content if clean_content.endswith("\n") else (clean_content + "\n")
         if len(final_text) > limit_chars:
-            # Trim trailing newline only if exact boundary (e.g. 6000 chars exact)
             final_text = clean_content
 
         target_file.write_text(final_text, encoding="utf-8")
-        self.workspace.record_action(f"{tool_name} succeeded ({len(final_text)} / {limit_chars} chars)")
+        self.workspace.record_action(f"update_frontier succeeded ({len(final_text)} / {limit_chars} chars)")
         return ToolDispatchResult(
             ok=True,
-            tool_name=tool_name,
+            tool_name="update_frontier",
             payload={
                 "ok": True,
-                "file": label,
+                "file": "FRONTIER.md",
                 "chars_written": len(final_text),
                 "limit_chars": limit_chars,
                 "remaining_chars": limit_chars - len(final_text),
@@ -640,6 +954,7 @@ class ToolGateway:
             )
 
         assert_not_inside_vault(self.paths.bridge_outbox, self.paths.vault_dir)
+        self._assert_target_not_isolated(self.paths.bridge_outbox)
         question = sanitize_untrusted_text(str(args.get("question", "")).strip())
         raw_refs = args.get("context_refs")
         refs = [sanitize_untrusted_text(str(r)) for r in raw_refs] if isinstance(raw_refs, list) else []
@@ -672,7 +987,71 @@ class ToolGateway:
                 payload={"ok": False, "error": "bridge_error", "message": str(exc)},
             )
 
-    def _handle_commit_sleep_and_schedule(self, args: dict[str, Any]) -> ToolDispatchResult:
+    def validate_sleep_files_on_disk(self, *, now: datetime | None = None) -> dict[str, Any] | None:
+        """Return an error payload dict if `MEMORY.md` or `FRONTIER.md` on disk fails sleep pre-check, else None."""
+        self._assert_target_not_isolated(self.paths.memory_md)
+        self._assert_target_not_isolated(self.paths.frontier_md)
+
+        if self.paths.memory_md.exists():
+            mem_text = self.paths.memory_md.read_text(encoding="utf-8")
+            known_vault_ids = {e.id for e in self.vault_reader.list_index()}
+            prov = validate_memory_provenance(
+                mem_text,
+                known_vault_ids=known_vault_ids,
+                current_cycle_id=self.workspace.cycle_id,
+            )
+            if prov.effective_chars > self.config.max_memory_chars:
+                excess = prov.effective_chars - self.config.max_memory_chars
+                return {
+                    "ok": False,
+                    "error": "memory_char_limit_exceeded",
+                    "exceeded_by_chars": excess,
+                    "message": f"MEMORY.md on disk exceeds effective char limit by {excess} chars.",
+                }
+            raw_hard_cap = self.config.max_memory_chars + RAW_MEMORY_TAG_OVERHEAD_CAP
+            if len(mem_text) > raw_hard_cap:
+                excess_raw = len(mem_text) - raw_hard_cap
+                return {
+                    "ok": False,
+                    "error": "memory_raw_char_limit_exceeded",
+                    "exceeded_by_chars": excess_raw,
+                    "message": f"MEMORY.md on disk exceeds raw anti-flood char cap by {excess_raw} chars.",
+                }
+            if prov.has_hard_reference_errors:
+                summary = "; ".join(f"L{r.line_no} {r.raw_tag}: {r.reason}" for r in prov.invalid_references[:5])
+                return {
+                    "ok": False,
+                    "error": "invalid_provenance_reference",
+                    "message": f"MEMORY.md on disk contains invalid provenance reference(s): {summary}",
+                }
+            if prov.has_missing_tag_errors:
+                if self.workspace.provenance_lint_warning or self._is_at_or_below_reserve_floor(now):
+                    self.workspace.provenance_lint_warning = True
+                else:
+                    lines_str = ", ".join(f"L{b.line_no}" for b in prov.untagged_blocks[:8])
+                    return {
+                        "ok": False,
+                        "error": "missing_provenance_tag",
+                        "message": f"MEMORY.md on disk has untagged paragraph/list item(s) at {lines_str}.",
+                    }
+
+        front_len = len(self.paths.frontier_md.read_text(encoding="utf-8")) if self.paths.frontier_md.exists() else 0
+        if front_len > self.config.max_frontier_chars:
+            excess = front_len - self.config.max_frontier_chars
+            return {
+                "ok": False,
+                "error": "frontier_char_limit_exceeded",
+                "exceeded_by_chars": excess,
+                "message": f"FRONTIER.md on disk exceeds limit by {excess} chars.",
+            }
+        return None
+
+    def _handle_commit_sleep_and_schedule(
+        self,
+        args: dict[str, Any],
+        *,
+        now: datetime | None = None,
+    ) -> ToolDispatchResult:
         commit_msg = sanitize_untrusted_text(str(args.get("commit_msg", "")).strip())
         intention = sanitize_untrusted_text(str(args.get("intention", "")).strip())
         try:
@@ -713,33 +1092,12 @@ class ToolGateway:
                 },
             )
 
-        # Pre-check MEMORY.md and FRONTIER.md on disk against hard character caps
-        mem_len = len(self.paths.memory_md.read_text(encoding="utf-8")) if self.paths.memory_md.exists() else 0
-        if mem_len > self.config.max_memory_chars:
-            excess = mem_len - self.config.max_memory_chars
+        precheck_err = self.validate_sleep_files_on_disk(now=now)
+        if precheck_err is not None:
             return ToolDispatchResult(
                 ok=False,
                 tool_name="commit_sleep_and_schedule",
-                payload={
-                    "ok": False,
-                    "error": "memory_char_limit_exceeded",
-                    "exceeded_by_chars": excess,
-                    "message": f"MEMORY.md on disk exceeds limit by {excess} chars.",
-                },
-            )
-
-        front_len = len(self.paths.frontier_md.read_text(encoding="utf-8")) if self.paths.frontier_md.exists() else 0
-        if front_len > self.config.max_frontier_chars:
-            excess = front_len - self.config.max_frontier_chars
-            return ToolDispatchResult(
-                ok=False,
-                tool_name="commit_sleep_and_schedule",
-                payload={
-                    "ok": False,
-                    "error": "frontier_char_limit_exceeded",
-                    "exceeded_by_chars": excess,
-                    "message": f"FRONTIER.md on disk exceeds limit by {excess} chars.",
-                },
+                payload=precheck_err,
             )
 
         self.workspace.pending_sleep_proposal = SleepCommitProposal(

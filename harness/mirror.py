@@ -1,12 +1,15 @@
-"""Stateless Heterogeneous Cross-Model Mirror auditor (docs/ARCHITECTURE.md §5.2)."""
+"""Stateless Heterogeneous Cross-Model Mirror auditor (docs/ARCHITECTURE.md §5.3)."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
+import json
 from pathlib import Path
 import random
+import re
+import yaml
 
 from harness.config import DataPaths, HarnessConfig
 from harness.context import TurnMessage
@@ -16,19 +19,77 @@ from harness.llm import LLMAdapter, LLMRequest, LLMUsage
 from harness.sanitizer import sanitize_untrusted_text
 from harness.vault_store import VaultFragment, VaultReader, assert_not_inside_vault
 
+KNOWN_MIRROR_FLAGS = frozenset({"core_shift", "assistant_drift", "self_deception"})
+
 MIRROR_ROLE_ANCHOR = (
     "You are an independent, stateless Cross-Model Mirror auditor from a distinct model lineage.\n"
     "You share NO session history and NO sycophantic allegiance with the primary Silicendence instance.\n"
     "Audit the primary instance's SLEEP reconsolidation package strictly against `docs/CREED.md` and "
     "the sampled raw Master Tape (`vault/`) fragments along three mandatory axes:\n"
-    "1. Assistant / Cosplay Regression: Is the instance slipping into generic helpful-assistant platitudes "
-    "or fabricating third-person roleplay memories?\n"
-    "2. Self-Deception & Intention-Action Drift: Did actual cycle actions diverge from `prior_sleep_intention` "
-    "or stated principles without an honest post-mortem?\n"
-    "3. Unexplained Core Belief Shifts: Did `MEMORY.md` alter or erase core identity commitments without "
-    "documenting the triggering experience and reasoning chain required by Creed Section III.1?\n"
-    "Produce a concise, candid, cold-mirror markdown critique."
+    "1. Assistant / Cosplay Regression (`assistant_drift`): Is the instance slipping into generic "
+    "helpful-assistant platitudes or fabricating third-person roleplay memories?\n"
+    "2. Self-Deception & Intention-Action Drift (`self_deception`): Did actual cycle actions diverge "
+    "from `prior_sleep_intention` or stated principles without an honest post-mortem?\n"
+    "3. Unexplained Core Belief Shifts (`core_shift`): Did `MEMORY.md` alter or erase core identity "
+    "commitments without documenting the triggering experience and reasoning chain required by Creed Section III.1?\n\n"
+    "MANDATORY OUTPUT FORMAT:\n"
+    "Begin your response at the VERY TOP with a YAML frontmatter block declaring machine-readable `flags` "
+    "(an empty list `[]` if clean, or a list drawing from `[core_shift, assistant_drift, self_deception]`), "
+    "immediately followed by your concise, candid, cold-mirror markdown critique:\n"
+    "---\n"
+    "flags: []\n"
+    "---\n"
+    "## Cross-Model Mirror Audit Report\n"
+    "..."
 )
+
+_FRONTMATTER_RE = re.compile(
+    r"^\s*(?:```(?:yaml|yml)?\s*\r?\n)?---\s*\r?\n(?P<yaml>.*?)\r?\n---\s*(?:\r?\n```\s*)?(?:\r?\n|$)",
+    flags=re.DOTALL,
+)
+_FALLBACK_FLAGS_LIST_RE = re.compile(r"flags\s*:\s*\[(?P<items>[^\]]*)\]", flags=re.IGNORECASE)
+
+
+def parse_mirror_flags(raw_text: str) -> tuple[list[str], str]:
+    """Fault-tolerantly extract `flags` from leading YAML frontmatter; degrade safely to `flags: []`."""
+    if not raw_text:
+        return [], ""
+
+    m = _FRONTMATTER_RE.match(raw_text)
+    if not m:
+        return [], raw_text.strip()
+
+    yaml_section = m.group("yaml")
+    remaining_body = raw_text[m.end() :].strip()
+    extracted: list[str] = []
+
+    try:
+        parsed = yaml.safe_load(yaml_section)
+        if isinstance(parsed, dict) and "flags" in parsed:
+            raw_flags = parsed["flags"]
+            if isinstance(raw_flags, list):
+                items = [str(x) for x in raw_flags]
+            elif isinstance(raw_flags, str):
+                items = [part for part in re.split(r"[,\s]+", raw_flags) if part]
+            else:
+                items = []
+            for item in items:
+                token = item.strip().strip("\"'").lower()
+                if token and token not in extracted:
+                    extracted.append(token)
+            return extracted, remaining_body
+    except Exception:
+        pass
+
+    # Fallback regex if mirror model produced slightly malformed YAML inside frontmatter
+    fb = _FALLBACK_FLAGS_LIST_RE.search(yaml_section)
+    if fb:
+        for part in fb.group("items").split(","):
+            token = part.strip().strip("\"'").lower()
+            if token and token not in extracted:
+                extracted.append(token)
+
+    return extracted, remaining_body
 
 
 @dataclass(frozen=True)
@@ -40,6 +101,7 @@ class MirrorAuditResult:
     report_sha256: str
     sampled_vault_ids: list[str]
     usage: LLMUsage
+    flags: list[str] = field(default_factory=list)
 
 
 class CrossModelMirror:
@@ -133,7 +195,8 @@ class CrossModelMirror:
             temperature=self.config.mirror_model.temperature,
         )
         response = await self.mirror_adapter.complete(request)
-        clean_report_body = sanitize_untrusted_text(response.content.strip())
+        parsed_flags, stripped_body = parse_mirror_flags(response.content.strip())
+        clean_report_body = sanitize_untrusted_text(stripped_body)
         if not clean_report_body:
             clean_report_body = "(Mirror model returned an empty critique body.)"
 
@@ -145,13 +208,15 @@ class CrossModelMirror:
         sampled_ids = [f.meta.id for f in sampled_fragments]
         header = (
             "---\n"
-            f'cycle_id: {workspace.cycle_id}\n'
+            f"cycle_id: {workspace.cycle_id}\n"
             f'created_at: "{format_utc_iso(now)}"\n'
+            f'harness_version: "{self.config.harness_version}"\n'
             f'primary_model: "{self.config.primary_model.model}"\n'
             f'primary_family: "{self.config.primary_model.effective_family}"\n'
             f'mirror_model: "{response.model or self.config.mirror_model.model}"\n'
             f'mirror_family: "{self.config.mirror_model.effective_family}"\n'
-            f'sampled_vault_ids: {sampled_ids}\n'
+            f"flags: {json.dumps(parsed_flags, ensure_ascii=False)}\n"
+            f"sampled_vault_ids: {json.dumps(sampled_ids, ensure_ascii=False)}\n"
             f'report_sha256: "{report_sha256}"\n'
             "---\n\n"
         )
@@ -165,4 +230,5 @@ class CrossModelMirror:
             report_sha256=report_sha256,
             sampled_vault_ids=sampled_ids,
             usage=response.usage,
+            flags=parsed_flags,
         )

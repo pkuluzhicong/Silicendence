@@ -36,7 +36,13 @@ def _strip_html_to_text(raw: str) -> str:
 
 
 def _is_forbidden_ip(ip_str: str) -> bool:
-    addr = ipaddress.ip_address(ip_str)
+    clean_ip = ip_str.split("%", 1)[0].strip()
+    addr = ipaddress.ip_address(clean_ip)
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None and _is_forbidden_ip(str(addr.ipv4_mapped)):
+            return True
+        if addr.sixtofour is not None and _is_forbidden_ip(str(addr.sixtofour)):
+            return True
     return (
         addr.is_private
         or addr.is_loopback

@@ -69,6 +69,34 @@ class DataPaths:
         return self.vault_dir / "fragments"
 
     @property
+    def holdout_dir(self) -> Path:
+        return self.root / "holdout"
+
+    @property
+    def holdout_index(self) -> Path:
+        return self.holdout_dir / "index.jsonl"
+
+    @property
+    def holdout_items(self) -> Path:
+        return self.holdout_dir / "items"
+
+    @property
+    def observer_dir(self) -> Path:
+        return self.root / "observer"
+
+    @property
+    def observer_probes(self) -> Path:
+        return self.observer_dir / "probes"
+
+    @property
+    def observer_discrimination(self) -> Path:
+        return self.observer_dir / "discrimination.jsonl"
+
+    @property
+    def seeds_dir(self) -> Path:
+        return self.root / "seeds"
+
+    @property
     def bridge_dir(self) -> Path:
         return self.root / "bridge"
 
@@ -123,6 +151,10 @@ class DataPaths:
     @property
     def mirrors_dir(self) -> Path:
         return self.logs_dir / "mirrors"
+
+    @property
+    def recompile_dir(self) -> Path:
+        return self.logs_dir / "recompile"
 
 
 def infer_model_family(provider: str, model: str, explicit_family: str | None = None) -> str:
@@ -256,6 +288,7 @@ def default_mirror_model() -> ModelSpec:
 class HarnessConfig:
     """Deterministic physical limits, metabolic parameters, and model specifications."""
 
+    harness_version: str = "0.2.0"
     primary_model: ModelSpec = field(default_factory=default_primary_model)
     mirror_model: ModelSpec = field(default_factory=default_mirror_model)
     allow_same_model_family: bool = False
@@ -285,6 +318,8 @@ class HarnessConfig:
     creed_path: Path = DEFAULT_CREED_PATH
 
     def validate(self) -> None:
+        if not str(self.harness_version).strip():
+            raise ValueError("harness_version cannot be empty")
         validate_heterogeneous_models(
             self.primary_model,
             self.mirror_model,
@@ -318,6 +353,7 @@ class HarnessConfig:
         )
         creed_path = Path(data["creed_path"]).expanduser().resolve() if data.get("creed_path") else DEFAULT_CREED_PATH
         cfg = cls(
+            harness_version=str(data.get("harness_version", "0.2.0")).strip() or "0.2.0",
             primary_model=primary,
             mirror_model=mirror,
             allow_same_model_family=bool(data.get("allow_same_model_family", False)),

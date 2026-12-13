@@ -15,6 +15,7 @@ from harness.git_repo import InstanceGitRepo, initialize_data_dir
 from harness.ledger import MetabolicLedger
 from harness.llm import build_llm_adapter
 from harness.loop import HarnessRunner, InstanceRuntimeState
+from harness.provenance import count_effective_memory_chars
 from harness.vault_store import VALID_SOURCE_TYPES, VaultError, VaultIngester, VaultReader
 
 
@@ -40,7 +41,7 @@ def _require_initialized(paths: DataPaths) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="silicendence",
-        description="Silicendence v0.1 — Bionic harness, immutable master-tape vault, and carbon-silicon bridge.",
+        description="Silicendence v0.2 — Bionic harness, immutable master-tape vault, and carbon-silicon bridge.",
     )
     parser.add_argument(
         "--data-dir",
@@ -203,7 +204,13 @@ def collect_status(paths: DataPaths) -> dict[str, Any]:
     vault_reader = VaultReader(paths.vault_dir)
     git_repo = InstanceGitRepo(paths.instance_dir)
 
-    mem_chars = len(paths.memory_md.read_text(encoding="utf-8")) if paths.memory_md.exists() else 0
+    mem_text = paths.memory_md.read_text(encoding="utf-8") if paths.memory_md.exists() else ""
+    known_vault_ids = {e.id for e in vault_reader.list_index()}
+    mem_effective_chars = count_effective_memory_chars(
+        mem_text,
+        known_vault_ids=known_vault_ids,
+    )
+    mem_raw_chars = len(mem_text)
     front_chars = len(paths.frontier_md.read_text(encoding="utf-8")) if paths.frontier_md.exists() else 0
     pending_inquiries = bridge.list_inquiries(include_replied=False)
     unread_inbox = bridge.read_pending_inbox()
@@ -211,6 +218,7 @@ def collect_status(paths: DataPaths) -> dict[str, Any]:
 
     return {
         "data_dir": str(paths.root),
+        "harness_version": cfg.harness_version,
         "mode": state.mode,
         "cycle_id": state.cycle_id,
         "head_commit": git_repo.head_commit(),
@@ -228,12 +236,15 @@ def collect_status(paths: DataPaths) -> dict[str, Any]:
             "last_wake_trigger": state.last_wake_trigger,
         },
         "memory_usage": {
-            "memory_chars": mem_chars,
+            "memory_chars": mem_effective_chars,
+            "memory_effective_chars": mem_effective_chars,
+            "memory_raw_chars": mem_raw_chars,
             "memory_limit_chars": cfg.max_memory_chars,
+            "memory_md_usage": f"{mem_effective_chars} / {cfg.max_memory_chars} effective chars",
             "frontier_chars": front_chars,
             "frontier_limit_chars": cfg.max_frontier_chars,
         },
-        "vault_fragments": len(vault_reader.list_index()),
+        "vault_fragments": len(known_vault_ids),
         "pending_outbox_inquiries": len(pending_inquiries),
         "unread_inbox_replies": len(unread_inbox),
     }
@@ -258,7 +269,7 @@ def _cmd_status(args: argparse.Namespace, paths: DataPaths) -> int:
     print(f"  Last Sleep / Next Wake: {tm['last_sleep_at']} -> {tm['next_wakeup_at']}")
     print(f"  Prior Sleep Intention : {tm['prior_sleep_intention']}")
     print(
-        f"  MEMORY.md / FRONTIER  : {mu['memory_chars']} / {mu['memory_limit_chars']} chars | "
+        f"  MEMORY.md / FRONTIER  : {mu['memory_effective_chars']} / {mu['memory_limit_chars']} effective chars | "
         f"{mu['frontier_chars']} / {mu['frontier_limit_chars']} chars"
     )
     print(

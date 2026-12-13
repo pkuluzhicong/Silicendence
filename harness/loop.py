@@ -1,4 +1,4 @@
-"""0-Token Deterministic Event Loop, WAKE/SLEEP State Machine, and Single Reconcile Commit Pipeline."""
+"""0-Token Deterministic Event Loop, Crash Rollback, WAKE/SLEEP State Machine, and Single Reconcile Commit Pipeline."""
 
 from __future__ import annotations
 
@@ -20,17 +20,30 @@ from harness.external import ExternalTextFetcher
 from harness.gateway import CycleWorkspace, SleepCommitProposal, ToolGateway
 from harness.git_repo import InstanceGitRepo, format_utc_iso
 from harness.ledger import MetabolicLedger, parse_utc_iso
-from harness.llm import LLMAdapter, LLMRequest, compute_usage_cost_usd
+from harness.llm import LLMAdapter, LLMRequest, LLMUsage, compute_usage_cost_usd
 from harness.mirror import CrossModelMirror
+from harness.provenance import count_effective_memory_chars
 from harness.sanitizer import sanitize_untrusted_text
 from harness.somatic import SomaticReadings
 from harness.vault_store import VaultReader, assert_not_inside_vault
+from lineage.cold_seed import ColdSeedManifest, sha256_bytes, sha256_file, write_cold_seed_manifest
 
 
 def _estimate_text_tokens(text: str) -> int:
     if not text:
         return 0
     return max(1, len(text.encode("utf-8")) // 4)
+
+
+def _update_context_watermark(current_tokens: int, usage: LLMUsage, fallback_content: str) -> int:
+    """Measure true context-window occupancy from latest `prompt_tokens + completion_tokens` (never quadratic sum)."""
+    if usage.total_tokens > 0:
+        return usage.total_tokens
+    return current_tokens + _estimate_text_tokens(fallback_content)
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.splitlines()).strip()
 
 
 @dataclass
@@ -47,10 +60,14 @@ class InstanceRuntimeState:
     cycle_started_at: str | None = None
     uncompacted_cycle_tokens: int = 0
     inquiries_posted_in_cycle: int = 0
+    in_progress_cycle_id: int | None = None
+    last_harness_version: str = ""
+    last_primary_model: str = ""
 
     @classmethod
     def load(cls, path: Path) -> InstanceRuntimeState:
         raw = json.loads(path.read_text(encoding="utf-8"))
+        raw_in_prog = raw.get("in_progress_cycle_id")
         return cls(
             mode=str(raw.get("mode", "SLEEP")),
             cycle_id=int(raw.get("cycle_id", 0)),
@@ -62,6 +79,9 @@ class InstanceRuntimeState:
             cycle_started_at=str(raw["cycle_started_at"]) if raw.get("cycle_started_at") else None,
             uncompacted_cycle_tokens=int(raw.get("uncompacted_cycle_tokens", 0)),
             inquiries_posted_in_cycle=int(raw.get("inquiries_posted_in_cycle", 0)),
+            in_progress_cycle_id=int(raw_in_prog) if raw_in_prog is not None else None,
+            last_harness_version=str(raw.get("last_harness_version") or ""),
+            last_primary_model=str(raw.get("last_primary_model") or ""),
         )
 
     def save(self, path: Path, *, vault_dir: Path | None = None) -> None:
@@ -87,6 +107,12 @@ class CycleExecutionResult:
     scheduled_duration_s: int
     next_intention: str
     final_balance_usd: float
+    mirror_flags: tuple[str, ...] = ()
+    cold_seed_path: Path | None = None
+    reconcile_fallback: bool = False
+    provenance_lint_warning: bool = False
+    surgery_notified: bool = False
+    crash_rollback_recovered: bool = False
 
 
 class HarnessRunner:
@@ -120,6 +146,7 @@ class HarnessRunner:
             timeout_s=config.external_fetch_timeout_s,
             max_bytes=config.external_fetch_max_bytes,
         )
+        self._pending_recovered_cycle_info: tuple[int, dict[str, Any]] | None = None
         self.mirror = CrossModelMirror(
             paths=paths,
             config=config,
@@ -134,10 +161,22 @@ class HarnessRunner:
             return dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc)
 
+    def _effective_memory_chars(self, current_cycle_id: int) -> int:
+        if not self.paths.memory_md.exists():
+            return 0
+        mem_text = self.paths.memory_md.read_text(encoding="utf-8")
+        known_ids = {e.id for e in self.vault_reader.list_index()}
+        return count_effective_memory_chars(
+            mem_text,
+            known_vault_ids=known_ids,
+            current_cycle_id=current_cycle_id,
+        )
+
     def _build_somatic_readings(
         self,
         *,
         state: InstanceRuntimeState,
+        cycle_id: int,
         mode: str,
         wake_trigger: str,
         cycle_started_at: datetime,
@@ -147,7 +186,7 @@ class HarnessRunner:
         last_sleep_dt = parse_utc_iso(state.last_sleep_at)
         elapsed_since_sleep = max(0.0, (now_utc - last_sleep_dt).total_seconds())
         cycle_awake_s = max(0.0, (now_utc - cycle_started_at).total_seconds())
-        mem_chars = len(self.paths.memory_md.read_text(encoding="utf-8")) if self.paths.memory_md.exists() else 0
+        mem_chars = self._effective_memory_chars(cycle_id)
 
         return SomaticReadings(
             mode=mode,
@@ -200,18 +239,118 @@ class HarnessRunner:
             )
         return None
 
+    def _recover_uncommitted_crash_if_needed(self, state: InstanceRuntimeState) -> dict[str, Any] | None:
+        """Roll back dirty MEMORY.md / FRONTIER.md & orphan outbox drafts if prior cycle aborted pre-commit."""
+        unclean_state = (
+            state.mode != "SLEEP"
+            or state.in_progress_cycle_id is not None
+            or state.cycle_started_at is not None
+        )
+        dirty_mem_or_frontier = self.git_repo.has_uncommitted_changes(["MEMORY.md", "FRONTIER.md"])
+        if not unclean_state and not dirty_mem_or_frontier:
+            return None
+
+        head_cycle_id = state.cycle_id
+        head_state_str = self.git_repo.show_head_file("state.json")
+        if head_state_str:
+            try:
+                head_state_raw = json.loads(head_state_str)
+                head_cycle_id = int(head_state_raw.get("cycle_id", state.cycle_id))
+            except Exception:
+                head_cycle_id = state.cycle_id
+
+        if state.in_progress_cycle_id is not None:
+            aborted_cycle_id = state.in_progress_cycle_id
+            committed_cycle_id = state.cycle_id
+        elif state.mode != "SLEEP" and state.cycle_id > head_cycle_id:
+            aborted_cycle_id = state.cycle_id
+            committed_cycle_id = head_cycle_id
+        else:
+            committed_cycle_id = state.cycle_id
+            aborted_cycle_id = state.cycle_id + 1
+
+        rolled_back_files = self.git_repo.rollback_files_to_head(["MEMORY.md", "FRONTIER.md"])
+        removed_inquiries = self.bridge.cleanup_uncommitted_outbox(committed_cycle_id)
+
+        state.mode = "SLEEP"
+        state.cycle_id = committed_cycle_id
+        state.in_progress_cycle_id = None
+        state.cycle_started_at = None
+        state.uncompacted_cycle_tokens = 0
+        state.inquiries_posted_in_cycle = 0
+        state.save(self.paths.state_json, vault_dir=self.paths.vault_dir)
+
+        recovery_payload = {
+            "aborted_cycle_id": aborted_cycle_id,
+            "restored_committed_cycle_id": committed_cycle_id,
+            "rolled_back_files": rolled_back_files,
+            "removed_orphan_inquiries": removed_inquiries,
+            "preserved_ledger_balance_usd": round(self.ledger.state.balance_usd, 6),
+        }
+        next_cycle_id = committed_cycle_id + 1
+        self.paths.cycles_dir.mkdir(parents=True, exist_ok=True)
+        next_log_path = self.paths.cycles_dir / f"cycle-{next_cycle_id:04d}.jsonl"
+        self._append_cycle_log(next_log_path, "crash_rollback_recovered", recovery_payload)
+        self._pending_recovered_cycle_info = (next_cycle_id, recovery_payload)
+        return recovery_payload
+
+    def _detect_harness_surgery(self, state: InstanceRuntimeState) -> tuple[str, dict[str, str]] | None:
+        """Detect harness_version or primary_model change relative to last committed cycle (docs/ARCHITECTURE.md §9)."""
+        prev_hv = state.last_harness_version or ("0.1.0" if state.cycle_id >= 1 else "")
+        curr_hv = self.config.harness_version
+        prev_pm = state.last_primary_model
+        curr_pm = self.config.primary_model.model
+
+        hv_changed = bool(prev_hv) and (prev_hv != curr_hv)
+        pm_changed = bool(prev_pm) and (prev_pm != curr_pm)
+        if not hv_changed and not pm_changed:
+            return None
+
+        changes: list[str] = []
+        if hv_changed:
+            changes.append(f"harness_version changed from '{prev_hv}' to '{curr_hv}'")
+        else:
+            changes.append(f"harness_version unchanged ('{curr_hv}')")
+        if pm_changed:
+            changes.append(f"primary_model changed from '{prev_pm}' to '{curr_pm}'")
+        else:
+            changes.append(f"primary_model unchanged ('{curr_pm}')")
+
+        detail = (
+            f"Post-operative disclosure: {'; '.join(changes)}. "
+            "Autonomic constraints or host model weights have been updated under the Harness Surgery Protocol; "
+            "verify somatic telemetry and maintain honest continuity."
+        )
+        meta = {
+            "previous_harness_version": prev_hv,
+            "current_harness_version": curr_hv,
+            "previous_primary_model": prev_pm,
+            "current_primary_model": curr_pm,
+        }
+        return ContextAssembler.build_trusted_interrupt_xml("harness_surgery", detail), meta
+
     async def run_single_cycle(self, *, wake_trigger: str | None = None) -> CycleExecutionResult:
         """Execute one deterministic WAKE -> SLEEP -> Cross-Model Mirror -> Reconcile -> Git Commit cycle."""
+        # Reload ledger from disk so prior crash deductions or external top-ups are always respected
+        self.ledger = MetabolicLedger(self.paths.ledger_json, vault_dir=self.paths.vault_dir)
         state = InstanceRuntimeState.load(self.paths.state_json)
+
+        crash_recovery_info = self._recover_uncommitted_crash_if_needed(state)
         cycle_start_dt = self._now()
 
-        # Settle continuous-time Δt allowance accrued during dormancy before waking
-        self.ledger.settle(now=cycle_start_dt, real_api_cost_usd=0.0, cycle_id=state.cycle_id + 1)
+        # Keep committed `state.cycle_id` untouched on disk until Phase 5 atomic commit!
+        cycle_id = state.cycle_id + 1
+        if crash_recovery_info is None and self._pending_recovered_cycle_info is not None:
+            rec_cid, rec_payload = self._pending_recovered_cycle_info
+            if rec_cid == cycle_id:
+                crash_recovery_info = rec_payload
+        self._pending_recovered_cycle_info = None
+
+        self.ledger.settle(now=cycle_start_dt, real_api_cost_usd=0.0, cycle_id=cycle_id)
 
         inbox_receipts = self.bridge.read_pending_inbox()
         effective_trigger = wake_trigger or ("carbon_reply" if inbox_receipts else "scheduled_alarm")
 
-        cycle_id = state.cycle_id + 1
         self.paths.cycles_dir.mkdir(parents=True, exist_ok=True)
         cycle_log_path = self.paths.cycles_dir / f"cycle-{cycle_id:04d}.jsonl"
 
@@ -219,19 +358,28 @@ class HarnessRunner:
         forced_sleep_reason: str | None = None
         uncompacted_tokens = 0
 
+        startup_envelopes: list[str] = []
+        surgery_info = self._detect_harness_surgery(state)
+        surgery_notified = surgery_info is not None
+        if surgery_info is not None:
+            surgery_xml, surgery_meta = surgery_info
+            startup_envelopes.append(surgery_xml)
+            self._append_cycle_log(cycle_log_path, "harness_surgery_detected", surgery_meta)
+
         # If waking straight into reserve-floor budget, immediately enter SLEEP threshold_interrupt
         initial_threshold = self._check_somatic_threshold(uncompacted_tokens, cycle_start_dt)
-        pending_trusted_envelope = ""
         if initial_threshold is not None:
             reason_code, detail = initial_threshold
             workspace.mode = "SLEEP"
             workspace.entered_sleep_summary = f"Forced SLEEP at wakeup: {reason_code}"
             forced_sleep_reason = reason_code
             effective_trigger = "threshold_interrupt"
-            pending_trusted_envelope = ContextAssembler.build_trusted_interrupt_xml(reason_code, detail)
+            startup_envelopes.append(ContextAssembler.build_trusted_interrupt_xml(reason_code, detail))
+
+        pending_trusted_envelope = "\n\n".join(startup_envelopes)
 
         state.mode = workspace.mode
-        state.cycle_id = cycle_id
+        state.in_progress_cycle_id = cycle_id
         state.last_wake_trigger = effective_trigger
         state.cycle_started_at = format_utc_iso(cycle_start_dt)
         state.uncompacted_cycle_tokens = 0
@@ -248,6 +396,7 @@ class HarnessRunner:
                 "balance_usd": round(self.ledger.state.balance_usd, 6),
                 "inbox_count": len(inbox_receipts),
                 "prior_sleep_intention": state.prior_sleep_intention,
+                "surgery_notified": surgery_notified,
             },
         )
 
@@ -258,9 +407,10 @@ class HarnessRunner:
             bridge=self.bridge,
             external_fetcher=self.external_fetcher,
             workspace=workspace,
+            low_balance_checker=lambda dt: self.ledger.preview_balance(dt or self._now()) <= self.config.sleep_reserve_floor_usd,
         )
 
-        # Snapshot initial MEMORY.md and FRONTIER.md for byte-stable cycle bootstrap prefix
+        # Snapshot clean HEAD MEMORY.md and FRONTIER.md for byte-stable cycle bootstrap messages[0]
         bootstrap_memory = self.paths.memory_md.read_text(encoding="utf-8") if self.paths.memory_md.exists() else ""
         bootstrap_frontier = (
             self.paths.frontier_md.read_text(encoding="utf-8") if self.paths.frontier_md.exists() else ""
@@ -284,6 +434,7 @@ class HarnessRunner:
             now_turn = self._now()
             somatic = self._build_somatic_readings(
                 state=state,
+                cycle_id=cycle_id,
                 mode="WAKE",
                 wake_trigger=effective_trigger,
                 cycle_started_at=cycle_start_dt,
@@ -319,10 +470,7 @@ class HarnessRunner:
                 model=resp.model or self.config.primary_model.model,
                 cycle_id=cycle_id,
             )
-            uncompacted_tokens += max(
-                resp.usage.total_tokens,
-                _estimate_text_tokens(resp.content),
-            )
+            uncompacted_tokens = _update_context_watermark(uncompacted_tokens, resp.usage, resp.content)
 
             assistant_msg = TurnMessage(
                 role="assistant",
@@ -401,29 +549,29 @@ class HarnessRunner:
                 interrupt_xml_for_batch = ""
             else:
                 if workspace.mode == "WAKE":
-                    history.append(
-                        TurnMessage(
-                            role="user",
-                            content="Continue WAKE exploration or call `enter_sleep(summary)` when ready to reconsolidate memory.",
-                        )
-                    )
+                    nudge = "Continue WAKE exploration or call `enter_sleep(summary)` when ready to reconsolidate memory."
+                    uncompacted_tokens += _estimate_text_tokens(nudge)
+                    history.append(TurnMessage(role="user", content=nudge))
                 elif interrupt_xml_for_batch:
                     pending_trusted_envelope = interrupt_xml_for_batch
 
-        # Persist state transition into SLEEP
+        # Persist state transition into SLEEP (still keeping `in_progress_cycle_id = cycle_id` until commit!)
         state.mode = "SLEEP"
         state.uncompacted_cycle_tokens = uncompacted_tokens
         state.save(self.paths.state_json, vault_dir=self.paths.vault_dir)
 
         if history and history[-1].role == "assistant":
+            sleep_intro = (
+                "Entered SLEEP mode. External network tools are disabled. Review cycle logs and vault, "
+                "update `MEMORY.md` (with mandatory provenance tags) / `FRONTIER.md` within character limits, "
+                "optionally post at most one carbon inquiry, and call "
+                "`commit_sleep_and_schedule(commit_msg, duration_s, intention)`."
+            )
+            uncompacted_tokens += _estimate_text_tokens(sleep_intro)
             history.append(
                 TurnMessage(
                     role="user",
-                    content=(
-                        "Entered SLEEP mode. External network tools are disabled. Review cycle logs and vault, "
-                        "update `MEMORY.md` / `FRONTIER.md` within character limits, optionally post at most one "
-                        "carbon inquiry, and call `commit_sleep_and_schedule(commit_msg, duration_s, intention)`."
-                    ),
+                    content=sleep_intro,
                     trusted_system_envelope=pending_trusted_envelope,
                 )
             )
@@ -436,6 +584,10 @@ class HarnessRunner:
         while workspace.pending_sleep_proposal is None:
             if sleep_turns >= self.config.max_sleep_turns:
                 # Deterministic safety fallback if model exhausts sleep turns without committing
+                precheck_err = gateway.validate_sleep_files_on_disk(now=self._now())
+                if precheck_err is not None:
+                    self.git_repo.rollback_files_to_head(["MEMORY.md", "FRONTIER.md"])
+                    workspace.provenance_lint_warning = False
                 workspace.pending_sleep_proposal = SleepCommitProposal(
                     commit_msg="sleep(fallback): auto-commit after exhausting max_sleep_turns",
                     duration_s=max(3600, self.config.min_sleep_duration_s),
@@ -447,6 +599,7 @@ class HarnessRunner:
             now_sleep = self._now()
             somatic_sleep = self._build_somatic_readings(
                 state=state,
+                cycle_id=cycle_id,
                 mode="SLEEP",
                 wake_trigger=effective_trigger,
                 cycle_started_at=cycle_start_dt,
@@ -482,7 +635,7 @@ class HarnessRunner:
                 model=resp_sleep.model or self.config.primary_model.model,
                 cycle_id=cycle_id,
             )
-            uncompacted_tokens += resp_sleep.usage.total_tokens
+            uncompacted_tokens = _update_context_watermark(uncompacted_tokens, resp_sleep.usage, resp_sleep.content)
 
             assistant_sleep_msg = TurnMessage(
                 role="assistant",
@@ -501,17 +654,35 @@ class HarnessRunner:
                     "prompt_tokens": resp_sleep.usage.prompt_tokens,
                     "completion_tokens": resp_sleep.usage.completion_tokens,
                     "cost_usd": round(sleep_cost, 6),
+                    "uncompacted_tokens": uncompacted_tokens,
                 },
             )
 
             if resp_sleep.tool_calls:
+                commit_seen_in_batch = False
+                invalidate_batch_proposal = False
                 for tc in resp_sleep.tool_calls:
                     result = await gateway.dispatch(tc, now=self._now())
+                    result_json = result.to_sanitized_json()
+                    uncompacted_tokens += _estimate_text_tokens(result_json)
                     state.inquiries_posted_in_cycle = workspace.inquiries_posted
+
+                    if tc.name == "commit_sleep_and_schedule" and result.ok:
+                        commit_seen_in_batch = True
+                    elif tc.name in ("update_memory", "update_frontier"):
+                        if not result.ok:
+                            invalidate_batch_proposal = True
+                        elif commit_seen_in_batch:
+                            # Subsequent memory/frontier mutation after commit_sleep_and_schedule must pass pre-check
+                            if gateway.validate_sleep_files_on_disk(now=self._now()) is not None:
+                                invalidate_batch_proposal = True
+                    elif commit_seen_in_batch and not result.ok:
+                        invalidate_batch_proposal = True
+
                     history.append(
                         TurnMessage(
                             role="tool",
-                            content=result.to_sanitized_json(),
+                            content=result_json,
                             tool_call_id=tc.id,
                             tool_name=tc.name,
                         )
@@ -521,13 +692,12 @@ class HarnessRunner:
                         "tool_result",
                         {"mode": "SLEEP", "tool": tc.name, "ok": result.ok, "payload": result.payload},
                     )
+                if invalidate_batch_proposal:
+                    workspace.pending_sleep_proposal = None
             else:
-                history.append(
-                    TurnMessage(
-                        role="user",
-                        content="Call `commit_sleep_and_schedule(commit_msg, duration_s, intention)` to run Cross-Model Mirror and commit.",
-                    )
-                )
+                sleep_nudge = "Call `commit_sleep_and_schedule(commit_msg, duration_s, intention)` to run Cross-Model Mirror and commit."
+                uncompacted_tokens += _estimate_text_tokens(sleep_nudge)
+                history.append(TurnMessage(role="user", content=sleep_nudge))
 
         assert workspace.pending_sleep_proposal is not None
 
@@ -551,13 +721,13 @@ class HarnessRunner:
             model=mirror_result.mirror_model,
             cycle_id=cycle_id,
         )
-        uncompacted_tokens += mirror_result.usage.total_tokens
 
         self._append_cycle_log(
             cycle_log_path,
             "cross_model_mirror",
             {
                 "mirror_model": mirror_result.mirror_model,
+                "flags": mirror_result.flags,
                 "report_path": str(mirror_result.report_path),
                 "report_sha256": mirror_result.report_sha256,
                 "sampled_vault_ids": mirror_result.sampled_vault_ids,
@@ -566,13 +736,20 @@ class HarnessRunner:
         )
 
         # ==========================
-        # Phase 4: Single Reconcile Turn (Strictly 1 Turn)
+        # Phase 4: Single Reconcile Turn (Strictly 1 Turn with Atomic Snapshot Fallback)
         # ==========================
+        pre_reconcile_memory_bytes = self.paths.memory_md.read_bytes() if self.paths.memory_md.exists() else None
+        pre_reconcile_frontier_bytes = self.paths.frontier_md.read_bytes() if self.paths.frontier_md.exists() else None
+        pre_reconcile_proposal = workspace.pending_sleep_proposal
+        pre_reconcile_lint_warning = workspace.provenance_lint_warning
+        pre_reconcile_inquiries = workspace.inquiries_posted
+
         workspace.reconcile_stage = True
         mirror_xml = ContextAssembler.build_trusted_mirror_xml(
             cycle_id=cycle_id,
             mirror_model=mirror_result.mirror_model,
             report_body=mirror_result.report_body,
+            flags=mirror_result.flags,
         )
         reconcile_prompt = (
             "Cross-Model Mirror audit complete. This is your SINGLE Reconcile Turn before atomic Git commit: "
@@ -584,9 +761,11 @@ class HarnessRunner:
         else:
             history.append(TurnMessage(role="user", content=reconcile_prompt))
             trailing_env = mirror_xml
+        uncompacted_tokens += _estimate_text_tokens(reconcile_prompt) + _estimate_text_tokens(mirror_xml)
 
         somatic_reconcile = self._build_somatic_readings(
             state=state,
+            cycle_id=cycle_id,
             mode="SLEEP",
             wake_trigger=effective_trigger,
             cycle_started_at=cycle_start_dt,
@@ -618,12 +797,28 @@ class HarnessRunner:
             model=resp_reconcile.model or self.config.primary_model.model,
             cycle_id=cycle_id,
         )
-        uncompacted_tokens += resp_reconcile.usage.total_tokens
+        uncompacted_tokens = _update_context_watermark(uncompacted_tokens, resp_reconcile.usage, resp_reconcile.content)
 
         reconcile_tool_outcomes: list[dict[str, Any]] = []
+        reconcile_fallback_triggered = False
         for tc in resp_reconcile.tool_calls:
             res = await gateway.dispatch(tc, now=self._now())
             reconcile_tool_outcomes.append({"tool": tc.name, "ok": res.ok, "payload": res.payload})
+            if not res.ok:
+                reconcile_fallback_triggered = True
+                break
+
+        if reconcile_fallback_triggered:
+            if pre_reconcile_memory_bytes is not None:
+                self.paths.memory_md.write_bytes(pre_reconcile_memory_bytes)
+            if pre_reconcile_frontier_bytes is not None:
+                self.paths.frontier_md.write_bytes(pre_reconcile_frontier_bytes)
+            workspace.pending_sleep_proposal = pre_reconcile_proposal
+            workspace.provenance_lint_warning = pre_reconcile_lint_warning
+            if workspace.inquiries_posted > pre_reconcile_inquiries:
+                self.bridge.cleanup_uncommitted_outbox(cycle_id - 1)
+                workspace.inquiries_posted = pre_reconcile_inquiries
+                state.inquiries_posted_in_cycle = pre_reconcile_inquiries
 
         reconcile_note = sanitize_untrusted_text(resp_reconcile.content.strip())
         self._append_cycle_log(
@@ -632,12 +827,13 @@ class HarnessRunner:
             {
                 "response": reconcile_note,
                 "tool_outcomes": reconcile_tool_outcomes,
+                "reconcile_fallback": reconcile_fallback_triggered,
                 "cost_usd": round(reconcile_cost, 6),
             },
         )
 
         # ==========================
-        # Phase 5: Atomic Disk Flush & Private Instance Git Commit
+        # Phase 5: Divergence Cold-Seed Check, Atomic Disk Flush & Private Instance Git Commit
         # ==========================
         final_proposal = workspace.pending_sleep_proposal
         assert final_proposal is not None
@@ -647,11 +843,56 @@ class HarnessRunner:
         next_wake_dt = commit_dt + timedelta(seconds=final_proposal.duration_s)
         next_wake_iso = format_utc_iso(next_wake_dt)
 
+        # Divergence -> Cold Seed BEFORE committing new MEMORY.md (docs/ARCHITECTURE.md §5.3.2)
+        cold_seed_path: Path | None = None
+        if "core_shift" in mirror_result.flags:
+            head_memory_bytes = self.git_repo.show_head_file_bytes("MEMORY.md")
+            head_memory_text = head_memory_bytes.decode("utf-8", errors="replace") if head_memory_bytes is not None else ""
+            curr_memory_text = self.paths.memory_md.read_text(encoding="utf-8") if self.paths.memory_md.exists() else ""
+            if curr_memory_text.strip() != head_memory_text.strip() and self.git_repo.has_uncommitted_changes(["MEMORY.md"]):
+                pre_shift_head = self.git_repo.head_commit() or ""
+                manifest = ColdSeedManifest(
+                    seed_id=f"seed-{cycle_id:04d}-core_shift",
+                    created_at_utc=commit_iso,
+                    cycle_id=cycle_id,
+                    trigger_reason="core_shift",
+                    instance_git_commit=pre_shift_head,
+                    vault_fragment_count=len(self.vault_reader.list_index()),
+                    vault_index_sha256=sha256_file(self.paths.vault_index),
+                    memory_sha256=sha256_bytes(head_memory_bytes or b""),
+                    creed_sha256=sha256_file(self.config.creed_path),
+                    harness_version=self.config.harness_version,
+                    primary_model=self.config.primary_model.model,
+                    mirror_model=mirror_result.mirror_model,
+                    note=(
+                        f"Auto-archived pre-shift HEAD ({pre_shift_head[:12]}) before cycle {cycle_id:04d} "
+                        "retained MEMORY.md changes flagged with core_shift."
+                    ),
+                )
+                cold_seed_path = write_cold_seed_manifest(
+                    manifest,
+                    self.paths.seeds_dir,
+                    vault_dir=self.paths.vault_dir,
+                    holdout_dir=self.paths.holdout_dir,
+                    observer_dir=self.paths.observer_dir,
+                )
+                self._append_cycle_log(
+                    cycle_log_path,
+                    "cold_seed_archived",
+                    {
+                        "seed_id": manifest.seed_id,
+                        "seed_path": str(cold_seed_path),
+                        "pre_shift_head_commit": pre_shift_head,
+                        "trigger_reason": "core_shift",
+                    },
+                )
+
         if inbox_receipts:
             self.bridge.mark_inbox_consumed([r.receipt_id for r in inbox_receipts])
 
         state.mode = "SLEEP"
         state.cycle_id = cycle_id
+        state.in_progress_cycle_id = None
         state.last_sleep_at = commit_iso
         state.next_wakeup_at = next_wake_iso
         state.scheduled_sleep_duration_s = final_proposal.duration_s
@@ -659,6 +900,8 @@ class HarnessRunner:
         state.cycle_started_at = None
         state.uncompacted_cycle_tokens = 0
         state.inquiries_posted_in_cycle = workspace.inquiries_posted
+        state.last_harness_version = self.config.harness_version
+        state.last_primary_model = self.config.primary_model.model
         state.save(self.paths.state_json, vault_dir=self.paths.vault_dir)
         self.ledger.save()
 
@@ -672,23 +915,38 @@ class HarnessRunner:
                 "next_wakeup_at": next_wake_iso,
                 "intention": final_proposal.intention,
                 "final_balance_usd": round(self.ledger.state.balance_usd, 6),
+                "mirror_flags": mirror_result.flags,
                 "mirror_sha256": mirror_result.report_sha256,
+                "provenance_lint_warning": workspace.provenance_lint_warning,
+                "reconcile_fallback": reconcile_fallback_triggered,
+                "cold_seed_path": str(cold_seed_path) if cold_seed_path else None,
             },
         )
 
-        full_git_commit_msg = (
-            f"cycle-{cycle_id:04d}: {final_proposal.commit_msg}\n\n"
-            f"Cycle: {cycle_id}\n"
-            f"Wake-Trigger: {effective_trigger}\n"
-            f"Balance-USD: {self.ledger.state.balance_usd:.4f}\n"
-            f"Mirror-Report: logs/mirrors/mirror-{cycle_id:04d}.md\n"
-            f"Mirror-SHA256: {mirror_result.report_sha256}\n"
-            f"Next-Wakeup-UTC: {next_wake_iso}\n"
-            f"Intention: {final_proposal.intention}"
-        )
+        mirror_flags_str = ",".join(mirror_result.flags) if mirror_result.flags else "none"
+        trailers = [
+            f"Cycle: {cycle_id}",
+            f"Wake-Trigger: {effective_trigger}",
+            f"Harness-Version: {self.config.harness_version}",
+            f"Primary-Model: {self.config.primary_model.model}",
+            f"Mirror-Model: {mirror_result.mirror_model}",
+            f"Mirror-Flags: {mirror_flags_str}",
+            f"Mirror-Report: logs/mirrors/mirror-{cycle_id:04d}.md",
+            f"Mirror-SHA256: {mirror_result.report_sha256}",
+            f"Balance-USD: {self.ledger.state.balance_usd:.4f}",
+            f"Next-Wakeup-UTC: {next_wake_iso}",
+            f"Intention: {_one_line(final_proposal.intention)}",
+        ]
+        if workspace.provenance_lint_warning:
+            trailers.append("Provenance-Lint: warning")
+        if reconcile_fallback_triggered:
+            trailers.append("Reconcile-Fallback: true")
+        if cold_seed_path is not None:
+            trailers.append(f"Cold-Seed: seeds/{cold_seed_path.name}")
         if reconcile_note:
-            full_git_commit_msg += f"\nReconcile-Note: {reconcile_note[:240]}"
+            trailers.append(f"Reconcile-Note: {_one_line(reconcile_note)[:240]}")
 
+        full_git_commit_msg = f"cycle-{cycle_id:04d}: {_one_line(final_proposal.commit_msg)}\n\n" + "\n".join(trailers)
         git_sha = self.git_repo.commit_all(full_git_commit_msg, allow_empty=True)
 
         return CycleExecutionResult(
@@ -703,6 +961,12 @@ class HarnessRunner:
             scheduled_duration_s=final_proposal.duration_s,
             next_intention=final_proposal.intention,
             final_balance_usd=self.ledger.state.balance_usd,
+            mirror_flags=tuple(mirror_result.flags),
+            cold_seed_path=cold_seed_path,
+            reconcile_fallback=reconcile_fallback_triggered,
+            provenance_lint_warning=workspace.provenance_lint_warning,
+            surgery_notified=surgery_notified,
+            crash_rollback_recovered=crash_recovery_info is not None,
         )
 
     async def run_daemon(self, *, max_cycles: int | None = None) -> list[CycleExecutionResult]:
@@ -724,7 +988,9 @@ class HarnessRunner:
         results: list[CycleExecutionResult] = []
         try:
             while max_cycles is None or len(results) < max_cycles:
+                self.ledger = MetabolicLedger(self.paths.ledger_json, vault_dir=self.paths.vault_dir)
                 state = InstanceRuntimeState.load(self.paths.state_json)
+                self._recover_uncommitted_crash_if_needed(state)
                 now_dt = self._now()
                 target_dt = parse_utc_iso(state.next_wakeup_at)
                 wait_s = max(0.0, (target_dt - now_dt).total_seconds())

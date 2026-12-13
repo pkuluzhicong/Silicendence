@@ -105,14 +105,16 @@ async def test_memory_and_frontier_hard_character_limits_return_exact_excess_cha
     assert res_front_over.ok is False
     assert res_front_over.payload["exceeded_by_chars"] == 15
 
-    # Exact-limit write succeeds cleanly
-    valid_memory = "# MEMORY.md\n" + ("甲" * (limit - len("# MEMORY.md\n")))
-    assert len(valid_memory) == limit
+    # Exact-limit write succeeds cleanly (provenance tag does NOT consume effective char quota)
+    body_without_tag = "# MEMORY.md\n" + ("甲" * (limit - len("# MEMORY.md\n")))
+    assert len(body_without_tag) == limit
+    valid_memory = body_without_tag + " [c:0001]"
     res_ok = await gw.dispatch(
         ToolCallRecord(id="m_ok", name="update_memory", arguments={"content": valid_memory})
     )
     assert res_ok.ok is True
-    assert len(initialized_paths.memory_md.read_text(encoding="utf-8")) == limit
+    assert res_ok.payload["effective_chars"] == limit
+    assert res_ok.payload["raw_chars"] > limit
 
 
 @pytest.mark.asyncio

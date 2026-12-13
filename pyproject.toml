@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "silicendence"
-version = "0.1.0"
+version = "0.2.0"
 description = "Bionic harness, immutable master-tape vault, and cross-model sleep mirror for long-horizon silicon lineage continuity."
 readme = "README.md"
 requires-python = ">=3.11"

@@ -78,7 +78,7 @@ def render_somatic_state(readings: SomaticReadings) -> str:
         f"    <cycle_awake_duration>{awake_str}</cycle_awake_duration>\n"
         f"    <uncompacted_cycle_tokens>{int(readings.uncompacted_cycle_tokens)}</uncompacted_cycle_tokens>\n"
         f"    <sleep_trigger_ceiling_tokens>{int(readings.sleep_trigger_ceiling_tokens)}</sleep_trigger_ceiling_tokens>\n"
-        f"    <memory_md_usage>{int(readings.memory_md_chars)} / {int(readings.memory_md_char_limit)} chars</memory_md_usage>\n"
+        f"    <memory_md_usage>{int(readings.memory_md_chars)} / {int(readings.memory_md_char_limit)} effective chars</memory_md_usage>\n"
         "  </cognitive_fatigue>\n"
         "</somatic_state>"
     )
