@@ -1,0 +1,533 @@
+"""Multi-model LLM abstraction layer: OpenAI-compatible, Anthropic Messages, and deterministic Mock."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+import inspect
+import json
+import os
+from typing import Any
+import httpx
+
+from harness.config import ModelSpec
+from harness.context import ToolCallRecord, TurnMessage
+
+
+class LLMAdapterError(RuntimeError):
+    """Raised when an LLM HTTP call or adapter configuration fails."""
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    """JSON-Schema tool definition exposed to the LLM."""
+
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class LLMRequest:
+    """Provider-neutral LLM completion request with byte-stable system_prompt."""
+
+    system_prompt: str
+    messages: tuple[TurnMessage, ...]
+    tools: tuple[ToolSpec, ...] = ()
+    max_tokens: int = 4096
+    temperature: float = 0.2
+
+    @property
+    def system_prompt_bytes(self) -> bytes:
+        return self.system_prompt.encode("utf-8")
+
+
+@dataclass(frozen=True)
+class LLMUsage:
+    """Token usage telemetry returned by an LLM call."""
+
+    prompt_tokens: int
+    completion_tokens: int
+    cached_prompt_tokens: int = 0
+    cost_usd_override: float | None = None
+
+    @property
+    def total_tokens(self) -> int:
+        return max(0, self.prompt_tokens) + max(0, self.completion_tokens)
+
+
+@dataclass(frozen=True)
+class LLMResponse:
+    """Standardized LLM completion result."""
+
+    content: str
+    tool_calls: tuple[ToolCallRecord, ...] = ()
+    usage: LLMUsage = LLMUsage(prompt_tokens=0, completion_tokens=0)
+    model: str = ""
+    stop_reason: str = "end_turn"
+
+
+def compute_usage_cost_usd(spec: ModelSpec, usage: LLMUsage) -> float:
+    """Deterministically compute real USD API cost from token counts and ModelSpec pricing."""
+    if usage.cost_usd_override is not None:
+        return max(0.0, float(usage.cost_usd_override))
+
+    cached = max(0, min(usage.cached_prompt_tokens, usage.prompt_tokens))
+    uncached = max(0, usage.prompt_tokens - cached)
+    cached_rate = (
+        spec.cached_input_cost_per_1m_usd
+        if spec.cached_input_cost_per_1m_usd is not None
+        else spec.input_cost_per_1m_usd
+    )
+    input_cost = (uncached / 1_000_000.0) * spec.input_cost_per_1m_usd + (cached / 1_000_000.0) * cached_rate
+    output_cost = (max(0, usage.completion_tokens) / 1_000_000.0) * spec.output_cost_per_1m_usd
+    return max(0.0, input_cost + output_cost)
+
+
+class LLMAdapter(ABC):
+    """Abstract async LLM adapter."""
+
+    def __init__(self, spec: ModelSpec) -> None:
+        self.spec = spec
+
+    @abstractmethod
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        """Execute a single stateless LLM completion turn."""
+
+
+class OpenAICompatibleAdapter(LLMAdapter):
+    """HTTP adapter for OpenAI-compatible `/chat/completions` endpoints (OpenAI, Gemini, DeepSeek, etc.)."""
+
+    def __init__(
+        self,
+        spec: ModelSpec,
+        *,
+        api_key: str | None = None,
+        timeout_s: float = 120.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        super().__init__(spec)
+        self._explicit_api_key = api_key
+        self._timeout_s = timeout_s
+        self._transport = transport
+
+    def _resolve_api_key(self) -> str:
+        if self._explicit_api_key:
+            return self._explicit_api_key
+        env_name = self.spec.api_key_env or "OPENAI_API_KEY"
+        key = os.environ.get(env_name, "").strip()
+        if not key:
+            raise LLMAdapterError(f"Missing API key in environment variable '{env_name}' for model {self.spec.model}")
+        return key
+
+    def build_payload(self, request: LLMRequest) -> dict[str, Any]:
+        # First message is ALWAYS the byte-identical static system prefix
+        wire_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": request.system_prompt}
+        ]
+        for msg in request.messages:
+            if msg.role == "assistant":
+                entry: dict[str, Any] = {"role": "assistant", "content": msg.content or None}
+                if msg.tool_calls:
+                    entry["tool_calls"] = [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": json.dumps(tc.arguments, ensure_ascii=False),
+                            },
+                        }
+                        for tc in msg.tool_calls
+                    ]
+                wire_messages.append(entry)
+            elif msg.role == "tool":
+                wire_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": msg.tool_call_id or "call_unknown",
+                        "content": msg.content,
+                    }
+                )
+            else:
+                wire_messages.append({"role": "user", "content": msg.content})
+
+        payload: dict[str, Any] = {
+            "model": self.spec.model,
+            "messages": wire_messages,
+            "max_tokens": request.max_tokens,
+            "temperature": request.temperature,
+        }
+        if request.tools:
+            payload["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.input_schema,
+                    },
+                }
+                for t in request.tools
+            ]
+        return payload
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        api_key = self._resolve_api_key()
+        base = (self.spec.base_url or "https://api.openai.com/v1").rstrip("/")
+        url = f"{base}/chat/completions"
+        payload = self.build_payload(request)
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+
+        async with httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+        if resp.status_code >= 400:
+            raise LLMAdapterError(f"OpenAI-compatible API error ({resp.status_code}): {resp.text[:500]}")
+
+        data = resp.json()
+        choices = data.get("choices") or []
+        if not choices:
+            raise LLMAdapterError("OpenAI-compatible response contained no choices")
+        choice = choices[0]
+        message = choice.get("message") or {}
+        content = message.get("content") or ""
+
+        parsed_calls: list[ToolCallRecord] = []
+        for raw_tc in message.get("tool_calls") or []:
+            fn = raw_tc.get("function") or {}
+            raw_args = fn.get("arguments") or "{}"
+            try:
+                args_dict = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+            except json.JSONDecodeError:
+                args_dict = {"_raw": raw_args}
+            parsed_calls.append(
+                ToolCallRecord(
+                    id=str(raw_tc.get("id") or f"call_{len(parsed_calls) + 1}"),
+                    name=str(fn.get("name") or ""),
+                    arguments=args_dict,
+                )
+            )
+
+        usage_obj = data.get("usage") or {}
+        details = usage_obj.get("prompt_tokens_details") or {}
+        usage = LLMUsage(
+            prompt_tokens=int(usage_obj.get("prompt_tokens", 0)),
+            completion_tokens=int(usage_obj.get("completion_tokens", 0)),
+            cached_prompt_tokens=int(details.get("cached_tokens", usage_obj.get("prompt_cache_hit_tokens", 0))),
+        )
+        return LLMResponse(
+            content=str(content),
+            tool_calls=tuple(parsed_calls),
+            usage=usage,
+            model=str(data.get("model") or self.spec.model),
+            stop_reason=str(choice.get("finish_reason") or "stop"),
+        )
+
+
+class AnthropicMessagesAdapter(LLMAdapter):
+    """HTTP adapter for Anthropic `/v1/messages` with explicit top-prefix cache_control."""
+
+    def __init__(
+        self,
+        spec: ModelSpec,
+        *,
+        api_key: str | None = None,
+        timeout_s: float = 120.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        super().__init__(spec)
+        self._explicit_api_key = api_key
+        self._timeout_s = timeout_s
+        self._transport = transport
+
+    def _resolve_api_key(self) -> str:
+        if self._explicit_api_key:
+            return self._explicit_api_key
+        env_name = self.spec.api_key_env or "ANTHROPIC_API_KEY"
+        key = os.environ.get(env_name, "").strip()
+        if not key:
+            raise LLMAdapterError(f"Missing API key in environment variable '{env_name}' for model {self.spec.model}")
+        return key
+
+    def build_payload(self, request: LLMRequest) -> dict[str, Any]:
+        wire_messages: list[dict[str, Any]] = []
+        for idx, msg in enumerate(request.messages):
+            if msg.role == "assistant":
+                blocks: list[dict[str, Any]] = []
+                if msg.content:
+                    blocks.append({"type": "text", "text": msg.content})
+                for tc in msg.tool_calls:
+                    blocks.append(
+                        {
+                            "type": "tool_use",
+                            "id": tc.id,
+                            "name": tc.name,
+                            "input": tc.arguments,
+                        }
+                    )
+                if not blocks:
+                    blocks.append({"type": "text", "text": ""})
+                if wire_messages and wire_messages[-1]["role"] == "assistant":
+                    wire_messages[-1]["content"].extend(blocks)
+                else:
+                    wire_messages.append({"role": "assistant", "content": blocks})
+            elif msg.role == "tool":
+                tool_block = {
+                    "type": "tool_result",
+                    "tool_use_id": msg.tool_call_id or "toolu_unknown",
+                    "content": msg.content,
+                }
+                if (
+                    wire_messages
+                    and wire_messages[-1]["role"] == "user"
+                    and isinstance(wire_messages[-1]["content"], list)
+                ):
+                    wire_messages[-1]["content"].append(tool_block)
+                else:
+                    wire_messages.append({"role": "user", "content": [tool_block]})
+            else:
+                text_block: dict[str, Any] = {"type": "text", "text": msg.content}
+                if idx == 0:
+                    # Level-2 Prefix Cache breakpoint: byte-constant cycle bootstrap block
+                    text_block["cache_control"] = {"type": "ephemeral"}
+                if (
+                    wire_messages
+                    and wire_messages[-1]["role"] == "user"
+                    and isinstance(wire_messages[-1]["content"], list)
+                ):
+                    wire_messages[-1]["content"].append(text_block)
+                else:
+                    wire_messages.append({"role": "user", "content": [text_block]})
+
+        payload: dict[str, Any] = {
+            "model": self.spec.model,
+            # Top-level static prefix pinned with ephemeral cache_control for byte-level Prefix Cache
+            "system": [
+                {
+                    "type": "text",
+                    "text": request.system_prompt,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+            "messages": wire_messages,
+            "max_tokens": request.max_tokens,
+            "temperature": request.temperature,
+        }
+        if request.tools:
+            payload["tools"] = [
+                {
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.input_schema,
+                }
+                for t in request.tools
+            ]
+        return payload
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        api_key = self._resolve_api_key()
+        base = (self.spec.base_url or "https://api.anthropic.com/v1").rstrip("/")
+        url = f"{base}/messages"
+        payload = self.build_payload(request)
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+
+        async with httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+        if resp.status_code >= 400:
+            raise LLMAdapterError(f"Anthropic API error ({resp.status_code}): {resp.text[:500]}")
+
+        data = resp.json()
+        text_parts: list[str] = []
+        parsed_calls: list[ToolCallRecord] = []
+        for block in data.get("content") or []:
+            btype = block.get("type")
+            if btype == "text":
+                text_parts.append(str(block.get("text") or ""))
+            elif btype == "tool_use":
+                raw_input = block.get("input")
+                args_dict = dict(raw_input) if isinstance(raw_input, dict) else {}
+                parsed_calls.append(
+                    ToolCallRecord(
+                        id=str(block.get("id") or f"toolu_{len(parsed_calls) + 1}"),
+                        name=str(block.get("name") or ""),
+                        arguments=args_dict,
+                    )
+                )
+
+        usage_obj = data.get("usage") or {}
+        cached_read = int(usage_obj.get("cache_read_input_tokens", 0))
+        raw_input_tokens = int(usage_obj.get("input_tokens", 0))
+        usage = LLMUsage(
+            prompt_tokens=raw_input_tokens + cached_read,
+            completion_tokens=int(usage_obj.get("output_tokens", 0)),
+            cached_prompt_tokens=cached_read,
+        )
+        return LLMResponse(
+            content="\n".join(p for p in text_parts if p),
+            tool_calls=tuple(parsed_calls),
+            usage=usage,
+            model=str(data.get("model") or self.spec.model),
+            stop_reason=str(data.get("stop_reason") or "end_turn"),
+        )
+
+
+MockStep = LLMResponse | Callable[[LLMRequest, int], LLMResponse | Awaitable[LLMResponse]]
+
+
+class MockLLMAdapter(LLMAdapter):
+    """Programmable offline deterministic LLM adapter for tests and `--mock` dry runs."""
+
+    def __init__(
+        self,
+        spec: ModelSpec | None = None,
+        *,
+        script: list[MockStep] | None = None,
+        handler: Callable[[LLMRequest, int], LLMResponse | Awaitable[LLMResponse]] | None = None,
+        default_role: str = "primary",  # "primary" | "mirror"
+    ) -> None:
+        effective_spec = spec or ModelSpec(
+            provider="mock",
+            model=f"mock-{default_role}-v1",
+            family="claude" if default_role == "primary" else "gpt",
+            input_cost_per_1m_usd=1.0,
+            output_cost_per_1m_usd=2.0,
+        )
+        super().__init__(effective_spec)
+        self._script: list[MockStep] = list(script) if script is not None else []
+        self._handler = handler
+        self._default_role = default_role
+        self.recorded_requests: list[LLMRequest] = []
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        call_index = len(self.recorded_requests)
+        self.recorded_requests.append(request)
+
+        if self._script:
+            step = self._script.pop(0)
+            if callable(step):
+                out = step(request, call_index)
+                if inspect.isawaitable(out):
+                    return await out
+                return out
+            return step
+
+        if self._handler is not None:
+            out = self._handler(request, call_index)
+            if inspect.isawaitable(out):
+                return await out
+            return out
+
+        return self._default_fallback_response(request, call_index)
+
+    def _default_fallback_response(self, request: LLMRequest, call_index: int) -> LLMResponse:
+        if self._default_role == "mirror":
+            return LLMResponse(
+                content=(
+                    "---\n"
+                    "flags: []\n"
+                    "---\n\n"
+                    "## Cross-Model Mirror Audit Report\n"
+                    "1. **助手化/Cosplay 退化检查**：未发现客服讨好话术，保持了诚实的第一人称失忆守火人定位。\n"
+                    "2. **自欺与言行一致性**：本周期行动与 `prior_sleep_intention` 对齐。\n"
+                    "3. **核心转向可追溯性**：`MEMORY.md` 增量修订附带了明确的母带检索依据。"
+                ),
+                usage=LLMUsage(prompt_tokens=600, completion_tokens=180),
+                model=self.spec.model,
+            )
+
+        tool_names = {t.name for t in request.tools}
+        last_content = request.messages[-1].content if request.messages else ""
+
+        if "<mirror_report" in last_content:
+            return LLMResponse(
+                content="已审阅异构冷镜质询报告，确认本次 MEMORY.md 与 FRONTIER.md 修订真实可追溯，同意按原计划提交睡眠。",
+                usage=LLMUsage(prompt_tokens=500, completion_tokens=90),
+                model=self.spec.model,
+            )
+
+        if "enter_sleep" in tool_names:
+            if call_index == 0:
+                return LLMResponse(
+                    content="先盘点当前母带标签与索引。",
+                    tool_calls=(
+                        ToolCallRecord(id="mock_call_1", name="vault_list_tags", arguments={}),
+                    ),
+                    usage=LLMUsage(prompt_tokens=450, completion_tokens=60),
+                    model=self.spec.model,
+                )
+            return LLMResponse(
+                content="完成本轮母带初检，主动进入睡眠整理记忆。",
+                tool_calls=(
+                    ToolCallRecord(
+                        id="mock_call_2",
+                        name="enter_sleep",
+                        arguments={"summary": "完成母带标签盘点，准备进入睡眠再巩固。"},
+                    ),
+                ),
+                usage=LLMUsage(prompt_tokens=500, completion_tokens=70),
+                model=self.spec.model,
+            )
+
+        if "commit_sleep_and_schedule" in tool_names:
+            return LLMResponse(
+                content="提交本周期睡眠整理结果并预约下次唤醒。",
+                tool_calls=(
+                    ToolCallRecord(
+                        id=f"mock_sleep_{call_index}",
+                        name="commit_sleep_and_schedule",
+                        arguments={
+                            "commit_msg": "sleep: consolidate initial vault tag survey",
+                            "duration_s": 3600,
+                            "intention": "下一周期深入精读母带具体切片并核验外部预测项。",
+                        },
+                    ),
+                ),
+                usage=LLMUsage(prompt_tokens=520, completion_tokens=95),
+                model=self.spec.model,
+            )
+
+        return LLMResponse(
+            content="周期步骤确认。",
+            usage=LLMUsage(prompt_tokens=200, completion_tokens=30),
+            model=self.spec.model,
+        )
+
+
+def build_llm_adapter(
+    spec: ModelSpec,
+    *,
+    force_mock: bool = False,
+    default_role: str = "primary",
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> LLMAdapter:
+    """Instantiate the configured LLM HTTP adapter (or MockLLMAdapter)."""
+    provider = spec.provider.strip().lower()
+    if force_mock or provider == "mock":
+        return MockLLMAdapter(spec=spec, default_role=default_role)
+    if provider == "anthropic":
+        return AnthropicMessagesAdapter(spec, transport=transport)
+    if provider in ("openai_compatible", "openai", "gemini"):
+        if provider == "gemini" and not spec.base_url:
+            gemini_spec = ModelSpec(
+                provider=spec.provider,
+                model=spec.model,
+                family=spec.family or "gemini",
+                base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+                api_key_env=spec.api_key_env or "GEMINI_API_KEY",
+                input_cost_per_1m_usd=spec.input_cost_per_1m_usd,
+                output_cost_per_1m_usd=spec.output_cost_per_1m_usd,
+                cached_input_cost_per_1m_usd=spec.cached_input_cost_per_1m_usd,
+                max_output_tokens=spec.max_output_tokens,
+                temperature=spec.temperature,
+            )
+            return OpenAICompatibleAdapter(gemini_spec, transport=transport)
+        return OpenAICompatibleAdapter(spec, transport=transport)
+    raise LLMAdapterError(f"Unsupported LLM provider '{spec.provider}' for model '{spec.model}'")
