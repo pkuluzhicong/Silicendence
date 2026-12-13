@@ -1,9 +1,10 @@
-"""Command-line interface (`silicendence`) for init, vault, bridge, status, and harness run."""
+"""Command-line interface (`silicendence`) for init, vault, holdout, probe, recompile, migrate, bridge, status, and run."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import json
 from pathlib import Path
 import sys
@@ -12,11 +13,21 @@ from typing import Any
 from bridge.service import BridgeError, BridgeService
 from harness.config import DataIsolationError, DataPaths, HarnessConfig, HeterogeneousMirrorError
 from harness.git_repo import InstanceGitRepo, initialize_data_dir
+from harness.holdout import VALID_HOLDOUT_CATEGORIES, HoldoutError, HoldoutStore
 from harness.ledger import MetabolicLedger
-from harness.llm import build_llm_adapter
+from harness.llm import build_llm_adapter, compute_usage_cost_usd
 from harness.loop import HarnessRunner, InstanceRuntimeState
+from harness.probe import (
+    HoldoutProbeRunner,
+    ProbeError,
+    format_probe_history_table,
+    list_probe_history,
+    score_probe_ballot,
+)
 from harness.provenance import count_effective_memory_chars
+from harness.recompile import StatelessRecompiler
 from harness.vault_store import VALID_SOURCE_TYPES, VaultError, VaultIngester, VaultReader
+from lineage.migration import MigrationError, run_shadow_sleep, run_spare_drill
 
 
 def _parse_tags(raw_tags: list[str] | None) -> list[str]:
@@ -38,10 +49,20 @@ def _require_initialized(paths: DataPaths) -> None:
         )
 
 
+def _run_async(coro: Any) -> Any:
+    """Execute an async CLI command cleanly whether or not a caller already holds a running event loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="silicendence",
-        description="Silicendence v0.2 — Bionic harness, immutable master-tape vault, and carbon-silicon bridge.",
+        description="Silicendence v0.2 — Bionic harness, master-tape vault, holdout observatory, and model migration CLI.",
     )
     parser.add_argument(
         "--data-dir",
@@ -76,11 +97,98 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated or repeated tags (e.g. --tags career,turning-point).",
     )
     ingest_p.add_argument("--authored-at", default=None, help="Original historical timestamp (ISO-8601).")
+    ingest_p.add_argument(
+        "--no-holdout-split",
+        action="store_true",
+        help="Disable automatic holdout routing even when vault size >= holdout_auto_split_min_vault.",
+    )
 
     vault_sub.add_parser("verify", help="Verify SHA-256 integrity of all vault fragments against index.jsonl.")
     vault_sub.add_parser("list", help="List indexed vault fragments and tag summary.")
 
-    # 3. silicendence bridge {list,reply}
+    # 3. silicendence holdout {add,import,list,verify}
+    holdout_parser = sub.add_parser(
+        "holdout",
+        help="Pre-registered physically isolated Holdout Set (`holdout/`) management (§8.1).",
+    )
+    holdout_sub = holdout_parser.add_subparsers(dest="holdout_cmd", required=True)
+
+    hadd_p = holdout_sub.add_parser("add", help="Add a single pre-registered dilemma card to holdout/.")
+    hadd_p.add_argument("--title", required=True, help="Concise dilemma card title.")
+    hadd_p.add_argument("--prompt", required=True, help="Dilemma situation & constraints (without outcome spoilers).")
+    hadd_p.add_argument("--sealed-answer", required=True, help="Sealed authentic carbon decision and trade-off rationale.")
+    hadd_p.add_argument(
+        "--category",
+        default="historical_decision",
+        choices=sorted(VALID_HOLDOUT_CATEGORIES),
+        help="Dilemma card category.",
+    )
+    hadd_p.add_argument("--tags", action="append", default=[], help="Comma-separated or repeated tags.")
+
+    himp_p = holdout_sub.add_parser("import", help="Batch-import dilemma cards from a YAML, JSON, or JSONL file.")
+    himp_p.add_argument("file", help="Path to YAML/JSON/JSONL file containing 20–30+ dilemma cards.")
+    himp_p.add_argument(
+        "--category",
+        default="historical_decision",
+        choices=sorted(VALID_HOLDOUT_CATEGORIES),
+        help="Default category when omitted in individual card entries.",
+    )
+
+    holdout_sub.add_parser("list", help="List indexed holdout dilemma cards (metadata only).")
+    holdout_sub.add_parser("verify", help="Verify SHA-256 integrity of all holdout items against index.jsonl.")
+
+    # 4. silicendence probe {run,score,history}
+    probe_parser = sub.add_parser(
+        "probe",
+        help="Zero-side-effect stateless holdout snapshot probes, C0/C1 controls, and blind ballot scoring (§8.2–8.4).",
+    )
+    probe_sub = probe_parser.add_subparsers(dest="probe_cmd", required=True)
+
+    prun_p = probe_sub.add_parser("run", help="Run stateless single-turn probe and export double-blind ballot.md.")
+    prun_p.add_argument("--label", default=None, help="Checkpoint label (e.g. cycle-0005).")
+    prun_p.add_argument("--c1-data-dir", default=None, help="Optional empty-vault C1 control data directory.")
+    prun_p.add_argument("--limit", type=int, default=None, help="Optional limit on number of holdout items.")
+    prun_p.add_argument("--mock", action="store_true", help="Use deterministic offline MockLLMAdapter.")
+
+    pscore_p = probe_sub.add_parser("score", help="Unblind filled ballot.md and compute exact binomial p-value.")
+    pscore_p.add_argument("probe_id", help="Probe ID (e.g. probe-cycle-0005 or cycle-0005).")
+    pscore_p.add_argument("--ballot-file", default=None, help="Optional path to filled ballot.md.")
+    pscore_p.add_argument("--c1-ballot-file", default=None, help="Optional path to filled C1 ballot_c1.md.")
+
+    probe_sub.add_parser("history", help="Display longitudinal blind-evaluation trend table across scored probes.")
+
+    # 5. silicendence recompile
+    rec_p = sub.add_parser(
+        "recompile",
+        help="Run stateless from-source `MEMORY′` recompilation bypassing current MEMORY.md (§5.2).",
+    )
+    rec_p.add_argument("--mock", action="store_true", help="Use deterministic offline MockLLMAdapter.")
+
+    # 6. silicendence migrate {shadow-sleep,spare-drill}
+    mig_parser = sub.add_parser(
+        "migrate",
+        help="Base-model migration Shadow Sleep simulator and Open-Weight Spare wakeup drill (§10).",
+    )
+    mig_sub = mig_parser.add_subparsers(dest="migrate_cmd", required=True)
+
+    mshadow_p = mig_sub.add_parser(
+        "shadow-sleep",
+        help="Run candidate primary model on an isolated temporary copy of a cycle's SLEEP without touching instance/.",
+    )
+    mshadow_p.add_argument("--candidate-config", required=True, help="Path to candidate model YAML config.")
+    mshadow_p.add_argument("--cycle", type=int, default=None, help="Cycle ID to replay (defaults to latest committed).")
+    mshadow_p.add_argument("--mock", action="store_true", help="Use deterministic offline MockLLMAdapter.")
+
+    mspare_p = mig_sub.add_parser(
+        "spare-drill",
+        help="Verify open-weight spare model wakeup on committed MEMORY.md and emit spare_drill cold seed.",
+    )
+    mspare_p.add_argument("--spare-config", required=True, help="Path to open-weight spare model YAML config.")
+    mspare_p.add_argument("--weights-sha256", default=None, help="SHA-256 hex digest of open-weight model checkpoint.")
+    mspare_p.add_argument("--limit", type=int, default=5, help="Max holdout items to test during spare drill (default: 5).")
+    mspare_p.add_argument("--mock", action="store_true", help="Use deterministic offline MockLLMAdapter.")
+
+    # 7. silicendence bridge {list,reply}
     bridge_parser = sub.add_parser("bridge", help="Carbon-silicon low-frequency anamnesis bridge.")
     bridge_sub = bridge_parser.add_subparsers(dest="bridge_cmd", required=True)
 
@@ -97,11 +205,11 @@ def build_parser() -> argparse.ArgumentParser:
     reply_src.add_argument("--message", dest="reply_message", help="Inline carbon reply text.")
     breply_p.add_argument("--authored-at", default=None, help="Optional historical authored_at timestamp.")
 
-    # 4. silicendence status
+    # 8. silicendence status
     status_p = sub.add_parser("status", help="Display state machine mode, metabolic runway, memory usage, and bridge queue.")
     status_p.add_argument("--json", action="store_true", dest="as_json", help="Emit status as JSON.")
 
-    # 5. silicendence run
+    # 9. silicendence run
     run_p = sub.add_parser("run", help="Run the 0-token bionic harness event loop.")
     run_p.add_argument("--once", action="store_true", help="Execute a single WAKE -> SLEEP -> Commit cycle and exit.")
     run_p.add_argument("--mock", action="store_true", help="Use built-in deterministic MockLLMAdapter (0 API cost).")
@@ -124,19 +232,34 @@ def _cmd_init(paths: DataPaths) -> int:
 
 def _cmd_vault(args: argparse.Namespace, paths: DataPaths) -> int:
     if args.vault_cmd == "ingest":
+        cfg = HarnessConfig.load(paths.config_file if paths.config_file.exists() else None)
         paths.vault_fragments.mkdir(parents=True, exist_ok=True)
-        ingester = VaultIngester(paths.vault_dir)
+        holdout_store = HoldoutStore(
+            paths.holdout_dir,
+            vault_dir=paths.vault_dir,
+            instance_dir=paths.instance_dir,
+        )
+        ingester = VaultIngester(
+            paths.vault_dir,
+            holdout_store=holdout_store,
+            holdout_auto_split_min_vault=cfg.holdout_auto_split_min_vault,
+            holdout_auto_split_ratio=cfg.holdout_auto_split_ratio,
+        )
         tags = _parse_tags(args.tags)
-        results = ingester.ingest_path(
+        outcomes = ingester.ingest_routed_path(
             Path(args.source),
             source_type=args.source_type,
             title=args.title,
             tags=tags,
             authored_at=args.authored_at,
+            no_holdout_split=bool(args.no_holdout_split),
         )
-        for meta, created in results:
-            state_str = "INGESTED" if created else "SKIPPED_DUPLICATE"
-            print(f"[{state_str}] {meta.id} -> {meta.rel_path} (sha256={meta.sha256[:16]}...)")
+        for out in outcomes:
+            if out.destination == "holdout":
+                state_str = "ROUTED_HOLDOUT" if out.created else "SKIPPED_DUPLICATE_HOLDOUT"
+            else:
+                state_str = "INGESTED" if out.created else "SKIPPED_DUPLICATE"
+            print(f"[{state_str}] {out.item_id} -> {out.destination}/{out.rel_path} (sha256={out.sha256[:16]}...)")
         return 0
 
     reader = VaultReader(paths.vault_dir)
@@ -156,6 +279,181 @@ def _cmd_vault(args: argparse.Namespace, paths: DataPaths) -> int:
         print(f"Total fragments: {summary['total_fragments']} | Tags: {summary['tags']}")
         for e in entries:
             print(f"  {e.id}  [{e.source_type}]  {e.title}  ({e.rel_path})")
+        return 0
+
+    return 1
+
+
+def _cmd_holdout(args: argparse.Namespace, paths: DataPaths) -> int:
+    store = HoldoutStore(
+        paths.holdout_dir,
+        vault_dir=paths.vault_dir,
+        instance_dir=paths.instance_dir,
+    )
+    if args.holdout_cmd == "add":
+        tags = _parse_tags(args.tags)
+        item, created = store.add_item(
+            title=args.title,
+            prompt=args.prompt,
+            sealed_answer=args.sealed_answer,
+            category=args.category,
+            tags=tags,
+        )
+        state_str = "ADDED" if created else "SKIPPED_DUPLICATE"
+        print(f"[{state_str}] {item.id} [{item.category}] {item.title} (sha256={item.sha256[:16]}...)")
+        return 0
+
+    if args.holdout_cmd == "import":
+        imported = store.import_file(Path(args.file), default_category=args.category)
+        added_count = sum(1 for _, created in imported if created)
+        skipped_count = len(imported) - added_count
+        print(f"Holdout import complete: {added_count} added, {skipped_count} duplicate(s) skipped (total={len(imported)}).")
+        return 0
+
+    if args.holdout_cmd == "list":
+        entries = store.list_index()
+        print(f"Total holdout dilemma cards: {len(entries)}")
+        for e in entries:
+            print(f"  {e.id}  [{e.category}]  {e.title}  tags={e.tags}  ({e.rel_path})")
+        return 0
+
+    if args.holdout_cmd == "verify":
+        report = store.verify_all()
+        if report["ok"]:
+            print(f"Holdout integrity OK: verified {report['checked_count']} item(s).")
+            return 0
+        print(f"Holdout integrity FAILED ({len(report['errors'])} error(s)):", file=sys.stderr)
+        for err in report["errors"]:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    return 1
+
+
+def _cmd_probe(args: argparse.Namespace, paths: DataPaths) -> int:
+    if args.probe_cmd == "history":
+        reports = list_probe_history(paths)
+        print(format_probe_history_table(reports))
+        return 0
+
+    if args.probe_cmd == "score":
+        report, report_path = score_probe_ballot(
+            paths,
+            args.probe_id,
+            ballot_file=args.ballot_file,
+            c1_ballot_file=args.c1_ballot_file,
+        )
+        print(
+            f"Scored probe {report.probe_id}: {report.instance_wins}/{report.total_questions} wins "
+            f"(win_rate={report.win_rate:.1%}, one_sided_p={report.one_sided_p_value:.5f}, "
+            f"significant_0.05={report.significant_at_0_05})"
+        )
+        print(f"Saved external score report: {report_path}")
+        return 0
+
+    if args.probe_cmd == "run":
+        _require_initialized(paths)
+        cfg = HarnessConfig.load(paths.config_file if paths.config_file.exists() else None)
+        primary = build_llm_adapter(cfg.primary_model, force_mock=bool(args.mock), default_role="primary")
+        runner = HoldoutProbeRunner(paths=paths, config=cfg, primary_adapter=primary)
+        outcome = _run_async(
+            runner.run_probe(
+                label=args.label,
+                c1_data_dir=args.c1_data_dir,
+                limit=args.limit,
+            )
+        )
+        print(f"Completed stateless snapshot probe: {outcome.probe_id} ({outcome.item_count} item(s))")
+        print(f"  Double-blind ballot : {outcome.ballot_path}")
+        if outcome.c1_ballot_path is not None:
+            print(f"  C1 control ballot   : {outcome.c1_ballot_path}")
+        print(f"  Observer cost (USD) : ${outcome.observer_cost_usd:.4f} (instance ledger untouched)")
+        return 0
+
+    return 1
+
+
+def _cmd_recompile(args: argparse.Namespace, paths: DataPaths) -> int:
+    _require_initialized(paths)
+    cfg = HarnessConfig.load(paths.config_file if paths.config_file.exists() else None)
+    state = InstanceRuntimeState.load(paths.state_json)
+    ledger = MetabolicLedger(paths.ledger_json, vault_dir=paths.vault_dir)
+
+    if ledger.preview_balance() <= cfg.sleep_reserve_floor_usd:
+        state.deferred_recompile_due = True
+        state.save(paths.state_json, vault_dir=paths.vault_dir)
+        print(
+            f"Deferred stateless recompilation: available balance (${ledger.preview_balance():.4f}) "
+            f"is at or below sleep_reserve_floor_usd (${cfg.sleep_reserve_floor_usd:.2f})."
+        )
+        return 0
+
+    primary = build_llm_adapter(cfg.primary_model, force_mock=bool(args.mock), default_role="primary")
+    recompiler = StatelessRecompiler(
+        paths=paths,
+        config=cfg,
+        primary_adapter=primary,
+        vault_reader=VaultReader(paths.vault_dir),
+    )
+    res = _run_async(recompiler.run_recompile(cycle_id=state.cycle_id))
+    cost_usd = compute_usage_cost_usd(cfg.primary_model, res.usage)
+    ledger.settle(
+        real_api_cost_usd=cost_usd,
+        prompt_tokens=res.usage.prompt_tokens,
+        completion_tokens=res.usage.completion_tokens,
+        model=cfg.primary_model.model,
+        cycle_id=state.cycle_id,
+    )
+    state.pending_recompile_path = res.rel_path_from_instance
+    state.pending_recompile_cycle_id = state.cycle_id
+    state.deferred_recompile_due = False
+    state.save(paths.state_json, vault_dir=paths.vault_dir)
+    print(
+        f"Stateless recompilation saved to {res.report_path} "
+        f"(vault={res.covered_vault_count}/{res.total_vault_count}, "
+        f"cycles={len(res.covered_cycle_ids)}/{res.total_cycle_count}, queued for next SLEEP)."
+    )
+    return 0
+
+
+def _cmd_migrate(args: argparse.Namespace, paths: DataPaths) -> int:
+    _require_initialized(paths)
+    cfg = HarnessConfig.load(paths.config_file if paths.config_file.exists() else None)
+
+    if args.migrate_cmd == "shadow-sleep":
+        outcome = _run_async(
+            run_shadow_sleep(
+                paths=paths,
+                baseline_config=cfg,
+                candidate_yaml_path=Path(args.candidate_config),
+                cycle_id=args.cycle,
+                force_mock=bool(args.mock),
+            )
+        )
+        print(
+            f"Shadow SLEEP completed for cycle {outcome.target_cycle_id:04d} "
+            f"({outcome.old_primary_model} -> {outcome.candidate_primary_model})"
+        )
+        print(f"  Diff report: {outcome.report_path}")
+        return 0
+
+    if args.migrate_cmd == "spare-drill":
+        outcome = _run_async(
+            run_spare_drill(
+                paths=paths,
+                baseline_config=cfg,
+                spare_yaml_path=Path(args.spare_config),
+                weights_sha256=args.weights_sha256,
+                limit=args.limit,
+                force_mock=bool(args.mock),
+            )
+        )
+        print(
+            f"Open-weight spare drill complete: model={outcome.spare_model}, "
+            f"wakeup_ok={outcome.wakeup_ok}, tested={outcome.tested_count} ({outcome.evaluation_source})"
+        )
+        print(f"  Availability report: {outcome.report_path}")
+        print(f"  Cold seed manifest : {outcome.cold_seed_path}")
         return 0
 
     return 1
@@ -292,14 +590,14 @@ def _cmd_run(args: argparse.Namespace, paths: DataPaths) -> int:
         mirror_adapter=mirror,
     )
     if args.once:
-        res = asyncio.run(runner.run_single_cycle(wake_trigger=args.wake_trigger))
+        res = _run_async(runner.run_single_cycle(wake_trigger=args.wake_trigger))
         print(
             f"Completed cycle {res.cycle_id:04d} (commit={res.git_commit[:12]}, "
             f"balance=${res.final_balance_usd:.2f}, next_wakeup={res.next_wakeup_at})"
         )
         return 0
 
-    asyncio.run(runner.run_daemon())
+    _run_async(runner.run_daemon())
     return 0
 
 
@@ -312,6 +610,14 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_init(paths)
         if args.command == "vault":
             return _cmd_vault(args, paths)
+        if args.command == "holdout":
+            return _cmd_holdout(args, paths)
+        if args.command == "probe":
+            return _cmd_probe(args, paths)
+        if args.command == "recompile":
+            return _cmd_recompile(args, paths)
+        if args.command == "migrate":
+            return _cmd_migrate(args, paths)
         if args.command == "bridge":
             return _cmd_bridge(args, paths)
         if args.command == "status":
@@ -319,7 +625,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "run":
             return _cmd_run(args, paths)
         return 1
-    except (DataIsolationError, HeterogeneousMirrorError, VaultError, BridgeError, RuntimeError, FileNotFoundError) as exc:
+    except (
+        DataIsolationError,
+        HeterogeneousMirrorError,
+        VaultError,
+        HoldoutError,
+        ProbeError,
+        MigrationError,
+        BridgeError,
+        ValueError,
+        RuntimeError,
+        FileNotFoundError,
+    ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

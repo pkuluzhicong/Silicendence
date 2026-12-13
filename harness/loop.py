@@ -23,9 +23,10 @@ from harness.ledger import MetabolicLedger, parse_utc_iso
 from harness.llm import LLMAdapter, LLMRequest, LLMUsage, compute_usage_cost_usd
 from harness.mirror import CrossModelMirror
 from harness.provenance import count_effective_memory_chars
+from harness.recompile import StatelessRecompiler
 from harness.sanitizer import sanitize_untrusted_text
 from harness.somatic import SomaticReadings
-from harness.vault_store import VaultReader, assert_not_inside_vault
+from harness.vault_store import VaultReader, assert_not_inside_forbidden_dirs, assert_not_inside_vault
 from lineage.cold_seed import ColdSeedManifest, sha256_bytes, sha256_file, write_cold_seed_manifest
 
 
@@ -63,11 +64,15 @@ class InstanceRuntimeState:
     in_progress_cycle_id: int | None = None
     last_harness_version: str = ""
     last_primary_model: str = ""
+    pending_recompile_path: str | None = None
+    pending_recompile_cycle_id: int | None = None
+    deferred_recompile_due: bool = False
 
     @classmethod
     def load(cls, path: Path) -> InstanceRuntimeState:
         raw = json.loads(path.read_text(encoding="utf-8"))
         raw_in_prog = raw.get("in_progress_cycle_id")
+        raw_rec_cid = raw.get("pending_recompile_cycle_id")
         return cls(
             mode=str(raw.get("mode", "SLEEP")),
             cycle_id=int(raw.get("cycle_id", 0)),
@@ -82,6 +87,9 @@ class InstanceRuntimeState:
             in_progress_cycle_id=int(raw_in_prog) if raw_in_prog is not None else None,
             last_harness_version=str(raw.get("last_harness_version") or ""),
             last_primary_model=str(raw.get("last_primary_model") or ""),
+            pending_recompile_path=str(raw["pending_recompile_path"]) if raw.get("pending_recompile_path") else None,
+            pending_recompile_cycle_id=int(raw_rec_cid) if raw_rec_cid is not None else None,
+            deferred_recompile_due=bool(raw.get("deferred_recompile_due", False)),
         )
 
     def save(self, path: Path, *, vault_dir: Path | None = None) -> None:
@@ -113,6 +121,9 @@ class CycleExecutionResult:
     provenance_lint_warning: bool = False
     surgery_notified: bool = False
     crash_rollback_recovered: bool = False
+    recompile_report_path: Path | None = None
+    recompile_injected_cycle_id: int | None = None
+    recompile_deferred_low_balance: bool = False
 
 
 class HarnessRunner:
@@ -153,6 +164,12 @@ class HarnessRunner:
             mirror_adapter=mirror_adapter,
             vault_reader=self.vault_reader,
             git_repo=self.git_repo,
+        )
+        self.recompiler = StatelessRecompiler(
+            paths=paths,
+            config=config,
+            primary_adapter=primary_adapter,
+            vault_reader=self.vault_reader,
         )
 
     def _now(self) -> datetime:
@@ -577,6 +594,64 @@ class HarnessRunner:
             )
             pending_trusted_envelope = ""
 
+        # Inject pending `<recompile_diff>` on the FIRST turn of SLEEP (docs/ARCHITECTURE.md §5.2)
+        consumed_recompile_cycle_id: int | None = None
+        if state.pending_recompile_path:
+            inst_root = self.paths.instance_dir.resolve()
+            candidate_rec = (inst_root / state.pending_recompile_path).resolve()
+            if candidate_rec.is_relative_to(inst_root):
+                assert_not_inside_forbidden_dirs(
+                    candidate_rec,
+                    holdout_dir=self.paths.holdout_dir,
+                    observer_dir=self.paths.observer_dir,
+                )
+                if candidate_rec.is_file():
+                    rec_text = candidate_rec.read_text(encoding="utf-8")
+                    src_cid = (
+                        state.pending_recompile_cycle_id
+                        if state.pending_recompile_cycle_id is not None
+                        else state.cycle_id
+                    )
+                    rec_xml = ContextAssembler.build_trusted_recompile_xml(
+                        cycle_id=src_cid,
+                        report_body=rec_text,
+                    )
+                    if history and history[-1].role in ("tool", "user"):
+                        last_msg = history[-1]
+                        merged_env = (
+                            f"{last_msg.trusted_system_envelope}\n\n{rec_xml}"
+                            if last_msg.trusted_system_envelope
+                            else rec_xml
+                        )
+                        history[-1] = TurnMessage(
+                            role=last_msg.role,
+                            content=last_msg.content,
+                            tool_calls=last_msg.tool_calls,
+                            tool_call_id=last_msg.tool_call_id,
+                            tool_name=last_msg.tool_name,
+                            trusted_system_envelope=merged_env,
+                        )
+                    else:
+                        pending_trusted_envelope = (
+                            f"{pending_trusted_envelope}\n\n{rec_xml}"
+                            if pending_trusted_envelope
+                            else rec_xml
+                        )
+                    uncompacted_tokens += _estimate_text_tokens(rec_xml)
+                    consumed_recompile_cycle_id = src_cid
+                    self._append_cycle_log(
+                        cycle_log_path,
+                        "recompile_diff_injected",
+                        {
+                            "source_cycle_id": src_cid,
+                            "report_path": state.pending_recompile_path,
+                        },
+                    )
+                else:
+                    consumed_recompile_cycle_id = state.pending_recompile_cycle_id or 0
+            else:
+                consumed_recompile_cycle_id = state.pending_recompile_cycle_id or 0
+
         # ==========================
         # Phase 2: SLEEP Reconsolidation Loop
         # ==========================
@@ -890,6 +965,64 @@ class HarnessRunner:
         if inbox_receipts:
             self.bridge.mark_inbox_consumed([r.receipt_id for r in inbox_receipts])
 
+        # Clear any `<recompile_diff>` consumed during this SLEEP before evaluating end-of-cycle K-interval trigger
+        if consumed_recompile_cycle_id is not None or state.pending_recompile_path:
+            state.pending_recompile_path = None
+            state.pending_recompile_cycle_id = None
+
+        recompile_report_path: Path | None = None
+        recompile_deferred_low_balance = False
+        recompile_due = (
+            self.config.recompile_interval_k > 0 and cycle_id % self.config.recompile_interval_k == 0
+        ) or state.deferred_recompile_due
+        if recompile_due:
+            if self.ledger.preview_balance(self._now()) <= self.config.sleep_reserve_floor_usd:
+                state.deferred_recompile_due = True
+                recompile_deferred_low_balance = True
+                self._append_cycle_log(
+                    cycle_log_path,
+                    "stateless_recompile_deferred",
+                    {
+                        "cycle_id": cycle_id,
+                        "reason": "below_or_at_sleep_reserve_floor",
+                    },
+                )
+            else:
+                curr_mem_for_diff = (
+                    self.paths.memory_md.read_text(encoding="utf-8") if self.paths.memory_md.exists() else ""
+                )
+                rec_res = await self.recompiler.run_recompile(
+                    cycle_id=cycle_id,
+                    current_memory_override=curr_mem_for_diff,
+                    now=self._now(),
+                )
+                rec_cost = compute_usage_cost_usd(self.config.primary_model, rec_res.usage)
+                self.ledger.settle(
+                    now=self._now(),
+                    real_api_cost_usd=rec_cost,
+                    prompt_tokens=rec_res.usage.prompt_tokens,
+                    completion_tokens=rec_res.usage.completion_tokens,
+                    model=self.config.primary_model.model,
+                    cycle_id=cycle_id,
+                )
+                state.pending_recompile_path = rec_res.rel_path_from_instance
+                state.pending_recompile_cycle_id = cycle_id
+                state.deferred_recompile_due = False
+                recompile_report_path = rec_res.report_path
+                self._append_cycle_log(
+                    cycle_log_path,
+                    "stateless_recompile_completed",
+                    {
+                        "cycle_id": cycle_id,
+                        "report_path": rec_res.rel_path_from_instance,
+                        "covered_vault_count": rec_res.covered_vault_count,
+                        "total_vault_count": rec_res.total_vault_count,
+                        "covered_cycles": list(rec_res.covered_cycle_ids),
+                        "truncated": rec_res.truncated,
+                        "cost_usd": round(rec_cost, 6),
+                    },
+                )
+
         state.mode = "SLEEP"
         state.cycle_id = cycle_id
         state.in_progress_cycle_id = None
@@ -949,6 +1082,25 @@ class HarnessRunner:
         full_git_commit_msg = f"cycle-{cycle_id:04d}: {_one_line(final_proposal.commit_msg)}\n\n" + "\n".join(trailers)
         git_sha = self.git_repo.commit_all(full_git_commit_msg, allow_empty=True)
 
+        # Every N cycles, execute strictly external blind discrimination AFTER instance Git commit
+        # (Hard Invariant 6: zero ledger deduction, zero instance logs/commits, writes ONLY to observer/discrimination.jsonl)
+        if (
+            self.config.discrimination_interval_n > 0
+            and cycle_id % self.config.discrimination_interval_n == 0
+        ):
+            committed_memory_now = (
+                self.paths.memory_md.read_text(encoding="utf-8") if self.paths.memory_md.exists() else ""
+            )
+            await self.mirror.run_blind_discrimination(
+                cycle_id=cycle_id,
+                workspace=workspace,
+                primary_adapter=self.primary_adapter,
+                previous_memory=bootstrap_memory,
+                current_memory=committed_memory_now,
+                now=self._now(),
+                rng=self.rng,
+            )
+
         return CycleExecutionResult(
             cycle_id=cycle_id,
             wake_trigger=effective_trigger,
@@ -967,6 +1119,9 @@ class HarnessRunner:
             provenance_lint_warning=workspace.provenance_lint_warning,
             surgery_notified=surgery_notified,
             crash_rollback_recovered=crash_recovery_info is not None,
+            recompile_report_path=recompile_report_path,
+            recompile_injected_cycle_id=consumed_recompile_cycle_id,
+            recompile_deferred_low_balance=recompile_deferred_low_balance,
         )
 
     async def run_daemon(self, *, max_cycles: int | None = None) -> list[CycleExecutionResult]:

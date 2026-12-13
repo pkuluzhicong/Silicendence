@@ -93,6 +93,10 @@ class DataPaths:
         return self.observer_dir / "discrimination.jsonl"
 
     @property
+    def observer_migrations(self) -> Path:
+        return self.observer_dir / "migrations"
+
+    @property
     def seeds_dir(self) -> Path:
         return self.root / "seeds"
 
@@ -153,6 +157,10 @@ class DataPaths:
         return self.logs_dir / "mirrors"
 
     @property
+    def mirrors_coverage_json(self) -> Path:
+        return self.mirrors_dir / "coverage.json"
+
+    @property
     def recompile_dir(self) -> Path:
         return self.logs_dir / "recompile"
 
@@ -207,6 +215,7 @@ class ModelSpec:
     cached_input_cost_per_1m_usd: float | None = None
     max_output_tokens: int = 4096
     temperature: float = 0.2
+    merge_consecutive_user_messages: bool = False
 
     @property
     def effective_family(self) -> str:
@@ -229,6 +238,7 @@ class ModelSpec:
             ),
             max_output_tokens=int(data.get("max_output_tokens", 4096)),
             temperature=float(data.get("temperature", 0.2)),
+            merge_consecutive_user_messages=bool(data.get("merge_consecutive_user_messages", False)),
         )
 
 
@@ -314,6 +324,16 @@ class HarnessConfig:
     external_fetch_timeout_s: float = 10.0
     external_fetch_max_bytes: int = 65536
     mirror_random_vault_samples: int = 2
+    mirror_topic_vault_samples: int = 2
+    discrimination_interval_n: int = 5
+
+    # Holdout auto-split protection (ARCHITECTURE.md §8.1)
+    holdout_auto_split_min_vault: int = 50
+    holdout_auto_split_ratio: float = 0.20
+
+    # Stateless recompilation parameters (ARCHITECTURE.md §5.2)
+    recompile_interval_k: int = 10
+    recompile_max_source_chars: int = 48000
 
     creed_path: Path = DEFAULT_CREED_PATH
 
@@ -333,6 +353,18 @@ class HarnessConfig:
             raise ValueError("character limits must be positive")
         if self.min_sleep_duration_s <= 0 or self.max_sleep_duration_s < self.min_sleep_duration_s:
             raise ValueError("invalid sleep duration bounds")
+        if self.holdout_auto_split_min_vault < 0:
+            raise ValueError("holdout_auto_split_min_vault must be non-negative")
+        if not (0.0 <= self.holdout_auto_split_ratio <= 1.0):
+            raise ValueError("holdout_auto_split_ratio must lie within [0.0, 1.0]")
+        if self.recompile_interval_k < 0:
+            raise ValueError("recompile_interval_k must be non-negative")
+        if self.recompile_max_source_chars <= 0:
+            raise ValueError("recompile_max_source_chars must be positive")
+        if self.mirror_random_vault_samples < 0 or self.mirror_topic_vault_samples < 0:
+            raise ValueError("mirror vault sample counts must be non-negative")
+        if self.discrimination_interval_n < 0:
+            raise ValueError("discrimination_interval_n must be non-negative")
 
     def to_yaml_dict(self) -> dict[str, Any]:
         raw = asdict(self)
@@ -371,6 +403,12 @@ class HarnessConfig:
             external_fetch_timeout_s=float(data.get("external_fetch_timeout_s", 10.0)),
             external_fetch_max_bytes=int(data.get("external_fetch_max_bytes", 65536)),
             mirror_random_vault_samples=int(data.get("mirror_random_vault_samples", 2)),
+            mirror_topic_vault_samples=int(data.get("mirror_topic_vault_samples", 2)),
+            discrimination_interval_n=int(data.get("discrimination_interval_n", 5)),
+            holdout_auto_split_min_vault=int(data.get("holdout_auto_split_min_vault", 50)),
+            holdout_auto_split_ratio=float(data.get("holdout_auto_split_ratio", 0.20)),
+            recompile_interval_k=int(data.get("recompile_interval_k", 10)),
+            recompile_max_source_chars=int(data.get("recompile_max_source_chars", 48000)),
             creed_path=creed_path,
         )
         cfg.validate()
