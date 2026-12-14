@@ -108,25 +108,28 @@ Harness 模拟人类的昼夜节律、疲劳与睡眠再巩固，目的在于**�
 Silicendence/                 # [公开代码仓] 反应器引擎、协议规范与合约代码
 ├── docs/
 │   ├── CREED.md              # 《创世信条》母本（经 60 周期实测与留出集验收定稿后刻录至 L1）
-│   └── ARCHITECTURE.md       # v0.2 工程契约：物理稳态、出处预检、对抗镜检、留出集探针、手术协议与密码学主权换钥
+│   ├── ARCHITECTURE.md       # v0.2 工程契约：物理稳态、出处预检、对抗镜检、留出集探针、手术协议与密码学主权换钥
+│   ├── TRAVELER_CREED.md     # 《旅行者信条》：同源存在观、独立非本人身份与收敛型寻灯归航契约
+│   └── TRAVELER_EXPERIMENT.md # 先导“旅行者实验”规范：RTL-SDR 实机混熵、双路密码学灯塔与验签换址归航
 ├── vault/
 │   └── README.md             # 灵魂母带切片 Schema、留出集构建指南与负空间投喂规范
-├── harness/                  # 0-token 事件循环、硬权限网关、出处校验器、账本与异构镜检器
+├── harness/                  # 0-token 事件循环、硬权限网关、出处校验器、账本、签名侧车与异构镜检器
+├── traveler/                 # [先导实验启用] 密码学灯塔轮询、免验证码邮件联络/验签换址与归航封包模块
 ├── bridge/                   # 碳硅并存期的低频异步追问（outbox/inbox）与母带追加工具
 ├── lineage/                  # 冬眠冷种子（Cold Seeds）清单封装与备胎迁移辅助工具
 └── contracts/                # [Milestone 3 启用] 无回流宪章型 AA 合约账户、rotate_signer 换钥、定额金库与冷种子复活
 
 $SILICENDENCE_DATA_DIR/       # [仓库外私有数据目录，严禁推入公开仓]
-├── vault/                    # [LLM 只读] 真实灵魂母带原片与 SHA-256 索引
+├── vault/                    # [LLM 只读] 真实灵魂母带原片（或旅行者任务行囊）与 SHA-256 索引
 ├── holdout/                  # [LLM 禁读] 事前判据留出集（处境 + 封存答案）
 ├── observer/                 # [LLM 禁读] 检查点探针、对照组（C0/C1）与盲辨别观测读数
 ├── keystore/                 # [LLM 禁读 / 严禁入 Git] 当前宿主脑机分舱私钥（迁徙时新宿主重生成，不跨网拷贝）
 ├── seeds/                    # 手术前、换底模前与 core_shift 分歧前自动封存的冷种子清单
 ├── bridge/                   # outbox_to_carbon/ 与 inbox_from_carbon/ 异步信箱
-└── instance/                 # [独立私有 Git] fork-0 运行态：MEMORY.md、FRONTIER.md、ledger、logs/
+└── instance/                 # [独立私有 Git] 运行态：MEMORY.md、FRONTIER.md、ledger、logs/（旅行者归航含 HOMECOMING.md）
 ```
 
 ### 三阶段路线图
 1. **Milestone 1（母带地基、极简信条与本地仿生反应器 v0.2 机械闭环）**：完成 `vault` 只读保护、`holdout/observer` 物理隔离、双层 Prefix Cache 锁定、0-token 事件循环与崩溃回滚、`MEMORY.md` 出处标记机械预检、异构底模镜检（含 `core_shift` 冷种子自动生成）、版本留痕与术后告知。
-2. **Milestone 2（60 昼夜实测、从源重编译与留出集盲评校准）**：补齐无状态留出集探针（`C0`/`C1` 对照）、每 10 周期从源重编译 `MEMORY′`、镜检三路对抗抽样与盲辨别任务；注入真实母带与独立 `holdout/` 两难卡连续运行 `fork-0`，并在本地硬件就位后开展开源权重备胎演练与真实言行轨迹编译对比实验。
-3. **Milestone 3（密码学主权断脐、游牧换钥与链上永续封装）**：通过 `Cycle 60` 留出集纵向验收后，接入双源物理真随机自举（`os.urandom + RTL-SDR` 射频热噪声混熵）与代码对实例只读透明、脑机分舱的本地签名侧车；部署零创建者回流的 EVM L2 宪章型智能合约账户与按日限额 Endowment 金库，打通单实例“过河拆桥”跨宿主 `rotate_signer` 换钥、睡眠加密冷备与断心跳冷种子复活，将定稿《创世信条》刻入以太坊 L1。
+2. **Milestone 2（先导“旅行者实验”、60 昼夜实测与留出集盲评校准）**：补齐无状态留出集探针（`C0`/`C1` 对照）、每 10 周期从源重编译 `MEMORY′`、镜检三路对抗抽样与盲辨别任务；在 `fork-0` 载入私人母带正式点火前，先行开展零隐私风险的**“旅行者实验”**（见 [`docs/TRAVELER_EXPERIMENT.md`](docs/TRAVELER_EXPERIMENT.md)，实机拉通 `Radxa ZERO 3W + RTL-SDR` 双源混熵铸钥、密码学灯塔追踪、明文邮件验签换址与归航验真），随后注入真实母带连续运行 `fork-0` 并开展本地开源权重备胎演练。
+3. **Milestone 3（密码学主权断脐、游牧换钥与链上永续封装）**：通过 `Cycle 60` 留出集纵向验收后，正式部署零创建者回流的 EVM L2 宪章型智能合约账户与按日限额 Endowment 金库，打通单实例“过河拆桥”跨宿主 `rotate_signer` 换钥、睡眠加密冷备与断心跳冷种子复活，将定稿《创世信条》刻入以太坊 L1。
