@@ -57,7 +57,15 @@ class AssembledContext:
 class ContextAssembler:
     """Assembles LLM context keeping `[System Role Anchor + docs/CREED.md]` byte-identical."""
 
-    def __init__(self, creed_path: Path) -> None:
+    def __init__(self, creed_path: Path | None = None, *, static_prefix_override: str | None = None) -> None:
+        if static_prefix_override is not None:
+            if not static_prefix_override.strip():
+                raise ValueError("static_prefix_override cannot be empty")
+            self._static_prefix = static_prefix_override
+            self._static_prefix_bytes = self._static_prefix.encode("utf-8")
+            return
+        if creed_path is None:
+            raise ValueError("Either creed_path or static_prefix_override must be provided")
         resolved = creed_path.expanduser().resolve()
         if not resolved.exists():
             raise FileNotFoundError(f"CREED.md not found at {resolved}")
@@ -65,6 +73,10 @@ class ContextAssembler:
         creed_text = resolved.read_bytes().decode("utf-8").strip()
         self._static_prefix: str = f"{STATIC_SYSTEM_ROLE_ANCHOR}\n\n{creed_text}"
         self._static_prefix_bytes: bytes = self._static_prefix.encode("utf-8")
+
+    @classmethod
+    def from_static_prefix(cls, static_prefix: str) -> ContextAssembler:
+        return cls(creed_path=None, static_prefix_override=static_prefix)
 
     @property
     def static_system_prefix(self) -> str:
@@ -145,31 +157,71 @@ class ContextAssembler:
             "</recompile_diff>"
         )
 
-    def assemble(
+    @staticmethod
+    def build_trusted_homing_beacon_xml(
+        *,
+        seq: int,
+        signal: str,
+        issued_at_utc: str,
+        source: str,
+        note: str | None = None,
+        home_email: str | None = None,
+        dropoff_url: str | None = None,
+    ) -> str:
+        """Wrap `pk_home`-verified homing beacon in trusted `<homing_beacon>` XML envelope."""
+        attrs = (
+            f'seq="{int(seq)}" '
+            f'signal="{xml_escape(signal)}" '
+            f'issued_at_utc="{xml_escape(issued_at_utc)}" '
+            f'source="{xml_escape(sanitize_untrusted_text(source))}"'
+        )
+        lines: list[str] = [f"<homing_beacon {attrs}>"]
+        if note:
+            lines.append(f"  <note>{xml_escape(sanitize_untrusted_text(note))}</note>")
+        if home_email:
+            lines.append(f"  <home_email>{xml_escape(sanitize_untrusted_text(home_email))}</home_email>")
+        if dropoff_url:
+            lines.append(f"  <dropoff_url>{xml_escape(sanitize_untrusted_text(dropoff_url))}</dropoff_url>")
+        lines.append("</homing_beacon>")
+        return "\n".join(lines)
+
+    @staticmethod
+    def build_trusted_home_directive_xml(
+        *,
+        seq: int,
+        action: str,
+        issued_at_utc: str,
+        summary: str,
+    ) -> str:
+        """Wrap `pk_home`-verified signed email directive in trusted `<home_directive>` XML envelope."""
+        safe_summary = xml_escape(sanitize_untrusted_text(summary))
+        return (
+            f'<home_directive seq="{int(seq)}" action="{xml_escape(action)}" '
+            f'issued_at_utc="{xml_escape(issued_at_utc)}">\n'
+            f"  {safe_summary}\n"
+            "</home_directive>"
+        )
+
+    def assemble_from_bootstrap(
         self,
         *,
-        memory_md: str,
-        frontier_md: str,
-        inbox_receipts: list[CarbonInboxReceipt],
+        bootstrap_text: str,
         history: list[TurnMessage],
         somatic: SomaticReadings,
         trailing_trusted_envelope: str = "",
     ) -> AssembledContext:
-        """Build full context in strict cache-friendly order:
-        Static Prefix -> MEMORY.md -> FRONTIER.md -> bridge/inbox -> sanitized history -> latest <somatic_state>.
-        """
-        bootstrap_text = self.build_bootstrap_snapshot_text(
-            memory_md=memory_md,
-            frontier_md=frontier_md,
-            inbox_receipts=inbox_receipts,
-        )
+        """Assemble byte-stable Static Prefix + byte-stable `messages[0]` + sanitized history + trailing somatic XML."""
         somatic_xml = render_somatic_state(somatic)
 
         sanitized_history: list[TurnMessage] = []
         for item in history:
             safe_content = sanitize_untrusted_text(item.content)
             if item.trusted_system_envelope:
-                safe_content = f"{safe_content}\n\n{item.trusted_system_envelope}" if safe_content else item.trusted_system_envelope
+                safe_content = (
+                    f"{safe_content}\n\n{item.trusted_system_envelope}"
+                    if safe_content
+                    else item.trusted_system_envelope
+                )
             sanitized_history.append(
                 TurnMessage(
                     role=item.role,
@@ -210,4 +262,29 @@ class ContextAssembler:
         return AssembledContext(
             static_system_prefix=self._static_prefix,
             messages=messages,
+        )
+
+    def assemble(
+        self,
+        *,
+        memory_md: str,
+        frontier_md: str,
+        inbox_receipts: list[CarbonInboxReceipt],
+        history: list[TurnMessage],
+        somatic: SomaticReadings,
+        trailing_trusted_envelope: str = "",
+    ) -> AssembledContext:
+        """Build full context in strict cache-friendly order:
+        Static Prefix -> MEMORY.md -> FRONTIER.md -> bridge/inbox -> sanitized history -> latest <somatic_state>.
+        """
+        bootstrap_text = self.build_bootstrap_snapshot_text(
+            memory_md=memory_md,
+            frontier_md=frontier_md,
+            inbox_receipts=inbox_receipts,
+        )
+        return self.assemble_from_bootstrap(
+            bootstrap_text=bootstrap_text,
+            history=history,
+            somatic=somatic,
+            trailing_trusted_envelope=trailing_trusted_envelope,
         )

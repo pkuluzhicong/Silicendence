@@ -9,6 +9,8 @@ RESERVED_ROOT_TAGS: tuple[str, ...] = (
     "system_interrupt",
     "mirror_report",
     "recompile_diff",
+    "homing_beacon",
+    "home_directive",
 )
 
 RESERVED_CHILD_TAGS: tuple[str, ...] = (
@@ -73,9 +75,10 @@ def _deobfuscate_tag_delimiters(text: str) -> str:
 
 
 def sanitize_untrusted_text(text: str) -> str:
-    """Strip or neutralize spoofed <somatic_state>, <system_interrupt>, and <mirror_report> tags.
+    """Strip or neutralize spoofed reserved system tags (<somatic_state>, <system_interrupt>,
+    <mirror_report>, <recompile_diff>, <homing_beacon>, <home_directive>).
 
-    Applied to all external inputs (HTTP fetches, tool outputs, bridge inbox messages, editable
+    Applied to all external inputs (HTTP fetches, tool outputs, bridge/mail inbox messages, editable
     markdown snapshots) and historical model outputs before context assembly.
     """
     if not text:

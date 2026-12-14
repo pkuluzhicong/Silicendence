@@ -241,6 +241,12 @@ def initialize_data_dir(
     ):
         d.mkdir(parents=True, exist_ok=True)
 
+    paths.keystore_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(paths.keystore_dir, 0o700)
+    except OSError:
+        pass
+
     if not paths.vault_index.exists():
         paths.vault_index.write_text("", encoding="utf-8")
 

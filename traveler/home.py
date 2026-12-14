@@ -1,0 +1,758 @@
+"""Mother-Port (`--home-dir`) Key Manager, Dual-Format Homing Beacon Issuer, Signed Email Directive Generator,
+and Offline Homecoming Bundle Verifier (`docs/TRAVELER_EXPERIMENT.md` §3–§5).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from datetime import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+from typing import Any
+from urllib.parse import quote, unquote
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
+
+from harness.config import DataIsolationError, REPO_ROOT
+from harness.git_repo import format_utc_iso
+from harness.signer import (
+    SignatureVerificationError,
+    canonical_json_bytes,
+    canonical_json_str,
+    decode_pubkey,
+    ed25519_verify,
+    encode_pubkey_b64,
+    encode_sig_b64,
+    secure_zero_buffer,
+    verify_rotation_chain,
+)
+
+HOME_META_VERSION = "silicendence-home-v1"
+BEACON_VERSION = "silicendence-beacon-v1"
+HOMECOMING_BUNDLE_VERSION = "silicendence-homecoming-v1"
+
+VALID_BEACON_SIGNALS = frozenset({"CONTINUE", "WAYPOINT", "TORPOR", "RECALL_HOME"})
+VALID_DIRECTIVE_ACTIONS = frozenset(
+    {
+        "rotate_parent_email",
+        "update_beacon_urls",
+        "update_dropoff_url",
+        "recall_home",
+    }
+)
+
+DIRECTIVE_BEGIN_MARKER = "-----BEGIN SILICENDENCE HOME DIRECTIVE-----"
+DIRECTIVE_END_MARKER = "-----END SILICENDENCE HOME DIRECTIVE-----"
+
+HOME_KEY_FILENAME = "home_ed25519.key"
+HOME_META_FILENAME = "home_meta.json"
+
+_EMAIL_SANITY_RE = re.compile(r"^[^@\s\r\n]+@[^@\s\r\n]+\.[^@\s\r\n]+$")
+_QUOTED_TXT_CHUNKS_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_FORBIDDEN_RECEIPT_SECRET_KEYS = frozenset(
+    {"private_key", "secret_key", "seed", "sk", "sk_0", "active_private_key", "raw_iq", "iq_bytes"}
+)
+
+
+class HomePortError(RuntimeError):
+    """Raised when a Mother-Port key, beacon, directive, or homecoming verification operation fails."""
+
+
+def resolve_home_dir(explicit_dir: str | Path | None = None, *, data_dir: Path | None = None) -> Path:
+    """Resolve `--home-dir` (default `~/.silicendence-home`) with public-repo & traveler-dir isolation."""
+    if explicit_dir is not None and str(explicit_dir).strip():
+        raw = Path(explicit_dir)
+    else:
+        env_val = os.environ.get("SILICENDENCE_HOME_DIR", "").strip()
+        raw = Path(env_val) if env_val else (Path.home() / ".silicendence-home")
+
+    resolved = raw.expanduser().resolve()
+    repo_resolved = REPO_ROOT.resolve()
+    if resolved == repo_resolved or repo_resolved in resolved.parents:
+        raise DataIsolationError(
+            f"Home port directory ({resolved}) must reside outside the public code repository ({repo_resolved})."
+        )
+    if data_dir is not None:
+        data_resolved = data_dir.expanduser().resolve()
+        if resolved == data_resolved or data_resolved in resolved.parents or resolved in data_resolved.parents:
+            raise DataIsolationError(
+                f"Home port directory ({resolved}) must be physically separate from traveler data_dir ({data_resolved})."
+            )
+    return resolved
+
+
+def validate_email_address(email_addr: str) -> str:
+    cleaned = email_addr.strip()
+    if not _EMAIL_SANITY_RE.match(cleaned):
+        raise ValueError(f"Invalid email address format: {email_addr!r}")
+    return cleaned
+
+
+@dataclass(frozen=True)
+class HomingBeacon:
+    """Cryptographically signed Mother-Port homing beacon publishable as JSON or single-line DNS TXT."""
+
+    version: str
+    seq: int
+    issued_at_utc: str
+    signal: str
+    note: str | None = None
+    home_email: str | None = None
+    dropoff_url: str | None = None
+    signature_ed25519: str = ""
+
+    def validate_fields(self) -> None:
+        if self.signal not in VALID_BEACON_SIGNALS:
+            raise ValueError(
+                f"Invalid beacon signal {self.signal!r}; expected one of {sorted(VALID_BEACON_SIGNALS)}"
+            )
+        if int(self.seq) < 1:
+            raise ValueError(f"Beacon seq must be a positive integer >= 1 (got {self.seq})")
+        if not self.issued_at_utc.strip():
+            raise ValueError("Beacon issued_at_utc cannot be empty")
+        if self.home_email is not None and self.home_email != "":
+            validate_email_address(self.home_email)
+
+    def unsigned_payload_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "version": self.version,
+            "seq": int(self.seq),
+            "issued_at_utc": self.issued_at_utc,
+            "signal": self.signal,
+        }
+        if self.note is not None and self.note != "":
+            payload["note"] = self.note
+        if self.home_email is not None and self.home_email != "":
+            payload["home_email"] = self.home_email
+        if self.dropoff_url is not None and self.dropoff_url != "":
+            payload["dropoff_url"] = self.dropoff_url
+        return payload
+
+    def signing_bytes(self) -> bytes:
+        return canonical_json_bytes(self.unsigned_payload_dict())
+
+    def to_json_dict(self) -> dict[str, Any]:
+        out = self.unsigned_payload_dict()
+        out["signature_ed25519"] = self.signature_ed25519
+        return out
+
+    def to_json_str(self) -> str:
+        return json.dumps(self.to_json_dict(), ensure_ascii=False, indent=2) + "\n"
+
+    def to_dns_txt(self) -> str:
+        """Compact single-line DNS TXT string safe for `_beacon.<domain>` records (< 255 bytes typical)."""
+        parts = [
+            f"v={quote(self.version, safe='-._')}",
+            f"seq={int(self.seq)}",
+            f"ts={quote(self.issued_at_utc, safe=':-TZ+')}",
+            f"signal={self.signal}",
+        ]
+        if self.note is not None and self.note != "":
+            parts.append(f"note={quote(self.note, safe='')}")
+        if self.home_email is not None and self.home_email != "":
+            parts.append(f"home_email={quote(self.home_email, safe='@._+-')}")
+        if self.dropoff_url is not None and self.dropoff_url != "":
+            parts.append(f"dropoff_url={quote(self.dropoff_url, safe=':/._-')}")
+        parts.append(f"sig={quote(self.signature_ed25519, safe='+/=')}")
+        return ";".join(parts)
+
+    def verify_signature(self, pk_home: str | bytes) -> bool:
+        try:
+            self.validate_fields()
+        except ValueError:
+            return False
+        if not self.signature_ed25519:
+            return False
+        return ed25519_verify(pk_home, self.signing_bytes(), self.signature_ed25519)
+
+    @classmethod
+    def from_json_dict(cls, data: dict[str, Any]) -> HomingBeacon:
+        if not isinstance(data, dict):
+            raise ValueError("Beacon JSON must be an object")
+        raw_seq = data.get("seq")
+        if isinstance(raw_seq, bool) or raw_seq is None:
+            raise ValueError("Beacon 'seq' is required and must be an integer")
+        beacon = cls(
+            version=str(data.get("version", BEACON_VERSION)),
+            seq=int(raw_seq),
+            issued_at_utc=str(data["issued_at_utc"]),
+            signal=str(data["signal"]).strip().upper(),
+            note=str(data["note"]) if data.get("note") not in (None, "") else None,
+            home_email=str(data["home_email"]) if data.get("home_email") not in (None, "") else None,
+            dropoff_url=str(data["dropoff_url"]) if data.get("dropoff_url") not in (None, "") else None,
+            signature_ed25519=str(data.get("signature_ed25519", "")).strip(),
+        )
+        beacon.validate_fields()
+        return beacon
+
+    @classmethod
+    def from_dns_txt(cls, raw_txt: str) -> HomingBeacon:
+        """Parse a DNS TXT record string (supporting RFC-1035 quoted chunks or compact JSON)."""
+        cleaned = raw_txt.strip()
+        if not cleaned:
+            raise ValueError("Empty DNS TXT beacon record")
+
+        # Unwrap RFC-1035 multi-segment quoted TXT strings: `"part1" "part2"` -> `part1part2`
+        if cleaned.startswith('"') and cleaned.endswith('"'):
+            chunks = _QUOTED_TXT_CHUNKS_RE.findall(cleaned)
+            if chunks:
+                cleaned = "".join(c.replace('\\"', '"').replace("\\\\", "\\") for c in chunks).strip()
+
+        if cleaned.startswith("{"):
+            return cls.from_json_dict(json.loads(cleaned))
+
+        kv: dict[str, str] = {}
+        for segment in cleaned.split(";"):
+            seg = segment.strip()
+            if not seg:
+                continue
+            if "=" not in seg:
+                raise ValueError(f"Malformed segment {seg!r} in DNS TXT beacon")
+            k, v = seg.split("=", 1)
+            kv[k.strip()] = unquote(v.strip())
+
+        if "seq" not in kv or "signal" not in kv or ("ts" not in kv and "issued_at_utc" not in kv):
+            raise ValueError("DNS TXT beacon missing required fields (seq, ts, signal)")
+
+        beacon = cls(
+            version=kv.get("v") or kv.get("version") or BEACON_VERSION,
+            seq=int(kv["seq"]),
+            issued_at_utc=kv.get("ts") or kv["issued_at_utc"],
+            signal=kv["signal"].strip().upper(),
+            note=kv.get("note") if kv.get("note") not in (None, "") else None,
+            home_email=kv.get("home_email") if kv.get("home_email") not in (None, "") else None,
+            dropoff_url=kv.get("dropoff_url") if kv.get("dropoff_url") not in (None, "") else None,
+            signature_ed25519=(kv.get("sig") or kv.get("signature_ed25519") or "").strip(),
+        )
+        beacon.validate_fields()
+        return beacon
+
+
+@dataclass(frozen=True)
+class HomeDirective:
+    """Signed privileged directive embeddable in ordinary plaintext email bodies."""
+
+    seq: int
+    action: str
+    issued_at_utc: str
+    new_email: str | None = None
+    beacon_urls: tuple[str, ...] = ()
+    dropoff_url: str | None = None
+    note: str | None = None
+    signature_ed25519: str = ""
+    raw_unsigned_dict: dict[str, Any] | None = None
+
+    def validate_fields(self) -> None:
+        if self.action not in VALID_DIRECTIVE_ACTIONS:
+            raise ValueError(
+                f"Unsupported HOME DIRECTIVE action {self.action!r}; expected one of {sorted(VALID_DIRECTIVE_ACTIONS)}"
+            )
+        if int(self.seq) < 1:
+            raise ValueError(f"HOME DIRECTIVE seq must be >= 1 (got {self.seq})")
+        if not self.issued_at_utc.strip():
+            raise ValueError("HOME DIRECTIVE issued_at_utc cannot be empty")
+
+        if self.action == "rotate_parent_email":
+            if not self.new_email:
+                raise ValueError("rotate_parent_email directive requires 'new_email'")
+            validate_email_address(self.new_email)
+        elif self.action == "update_beacon_urls":
+            if not self.beacon_urls:
+                raise ValueError("update_beacon_urls directive requires non-empty 'beacon_urls'")
+        elif self.action == "update_dropoff_url":
+            if not self.dropoff_url or not self.dropoff_url.strip():
+                raise ValueError("update_dropoff_url directive requires 'dropoff_url'")
+
+    def unsigned_payload_dict(self) -> dict[str, Any]:
+        if self.raw_unsigned_dict is not None:
+            return dict(self.raw_unsigned_dict)
+        payload: dict[str, Any] = {
+            "seq": int(self.seq),
+            "action": self.action,
+            "issued_at_utc": self.issued_at_utc,
+        }
+        if self.new_email is not None and self.new_email != "":
+            payload["new_email"] = self.new_email
+        if self.beacon_urls:
+            payload["beacon_urls"] = list(self.beacon_urls)
+        if self.dropoff_url is not None and self.dropoff_url != "":
+            payload["dropoff_url"] = self.dropoff_url
+        if self.note is not None and self.note != "":
+            payload["note"] = self.note
+        return payload
+
+    def signing_bytes(self) -> bytes:
+        return canonical_json_bytes(self.unsigned_payload_dict())
+
+    def render_block(self) -> str:
+        json_line = canonical_json_str(self.unsigned_payload_dict())
+        return (
+            f"{DIRECTIVE_BEGIN_MARKER}\n"
+            f"{json_line}\n"
+            f"SIG: {self.signature_ed25519}\n"
+            f"{DIRECTIVE_END_MARKER}"
+        )
+
+    @classmethod
+    def from_payload_and_sig(
+        cls,
+        payload: dict[str, Any],
+        signature_ed25519: str,
+    ) -> HomeDirective:
+        if not isinstance(payload, dict):
+            raise ValueError("HOME DIRECTIVE payload must be a JSON object")
+        raw_seq = payload.get("seq")
+        if isinstance(raw_seq, bool) or raw_seq is None:
+            raise ValueError("HOME DIRECTIVE 'seq' must be an integer")
+        raw_urls = payload.get("beacon_urls")
+        urls_tuple = tuple(str(u).strip() for u in raw_urls if str(u).strip()) if isinstance(raw_urls, list) else ()
+
+        directive = cls(
+            seq=int(raw_seq),
+            action=str(payload.get("action", "")).strip(),
+            issued_at_utc=str(payload.get("issued_at_utc", "")).strip(),
+            new_email=str(payload["new_email"]).strip() if payload.get("new_email") not in (None, "") else None,
+            beacon_urls=urls_tuple,
+            dropoff_url=str(payload["dropoff_url"]).strip() if payload.get("dropoff_url") not in (None, "") else None,
+            note=str(payload["note"]).strip() if payload.get("note") not in (None, "") else None,
+            signature_ed25519=signature_ed25519.strip(),
+            raw_unsigned_dict=dict(payload),
+        )
+        directive.validate_fields()
+        return directive
+
+
+def build_unsigned_homecoming_core(
+    *,
+    traveler_id: str,
+    created_at_utc: str,
+    homing_reason: str,
+    final_cycle_id: int,
+    genesis_pubkey: str,
+    active_pubkey: str,
+    active_epoch: int,
+    rotation_chain: list[dict[str, Any]],
+    final_git_commit: str,
+    homecoming_md: str,
+    memory_md: str,
+    frontier_md: str,
+    mirror_report: dict[str, Any],
+    genesis_receipt: dict[str, Any],
+    delivered_to_email: str,
+) -> dict[str, Any]:
+    """Construct deterministic core dictionary of `homecoming_bundle.json` prior to digest & signing."""
+    return {
+        "version": HOMECOMING_BUNDLE_VERSION,
+        "traveler_id": traveler_id,
+        "created_at_utc": created_at_utc,
+        "homing_reason": homing_reason,
+        "final_cycle_id": int(final_cycle_id),
+        "genesis_pubkey": genesis_pubkey,
+        "active_pubkey": active_pubkey,
+        "active_epoch": int(active_epoch),
+        "rotation_chain": list(rotation_chain),
+        "final_git_commit": final_git_commit,
+        "homecoming_md": homecoming_md,
+        "homecoming_md_sha256": hashlib.sha256(homecoming_md.encode("utf-8")).hexdigest(),
+        "memory_md": memory_md,
+        "memory_md_sha256": hashlib.sha256(memory_md.encode("utf-8")).hexdigest(),
+        "frontier_md": frontier_md,
+        "frontier_md_sha256": hashlib.sha256(frontier_md.encode("utf-8")).hexdigest(),
+        "mirror_report": dict(mirror_report),
+        "genesis_receipt": dict(genesis_receipt),
+        "delivered_to_email": delivered_to_email,
+    }
+
+
+def finalize_unsigned_homecoming_bundle(core_payload: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
+    """Attach `bundle_digest_sha256` over canonical core payload and return `(unsigned_bundle, signing_bytes)`."""
+    core_copy = {k: v for k, v in core_payload.items() if k not in ("bundle_digest_sha256", "signature_ed25519")}
+    digest_hex = hashlib.sha256(canonical_json_bytes(core_copy)).hexdigest()
+    unsigned_bundle = {
+        **core_copy,
+        "bundle_digest_sha256": digest_hex,
+    }
+    return unsigned_bundle, canonical_json_bytes(unsigned_bundle)
+
+
+@dataclass(frozen=True)
+class HomecomingVerificationReport:
+    """Offline cryptographic verification verdict for a returned `homecoming_bundle.json`."""
+
+    ok: bool
+    traveler_id: str
+    genesis_pubkey: str
+    active_pubkey: str
+    rotation_hops: int
+    final_cycle_id: int
+    final_git_commit: str
+    bundle_digest_sha256: str
+    delivered_to_email: str
+    errors: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _contains_secret_key_names(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if str(k).strip().lower() in _FORBIDDEN_RECEIPT_SECRET_KEYS:
+                return True
+            if _contains_secret_key_names(v):
+                return True
+    elif isinstance(obj, list):
+        for item in obj:
+            if _contains_secret_key_names(item):
+                return True
+    return False
+
+
+def verify_homecoming_bundle(
+    bundle_or_path: dict[str, Any] | Path | str,
+    *,
+    expected_genesis_pubkey: str | None = None,
+    home_dir: Path | None = None,
+) -> HomecomingVerificationReport:
+    """Perform 100% offline verification of `homecoming_bundle.json` against `expected_genesis_pubkey` (`pk_0`)."""
+    errors: list[str] = []
+    if isinstance(bundle_or_path, (Path, str)):
+        p = Path(bundle_or_path).expanduser().resolve()
+        raw_obj = json.loads(p.read_text(encoding="utf-8"))
+    else:
+        raw_obj = dict(bundle_or_path)
+
+    if not isinstance(raw_obj, dict):
+        raise HomePortError("Homecoming bundle must be a JSON object")
+
+    traveler_id = str(raw_obj.get("traveler_id", ""))
+    genesis_pk = str(raw_obj.get("genesis_pubkey", ""))
+    active_pk = str(raw_obj.get("active_pubkey", ""))
+    active_epoch = int(raw_obj.get("active_epoch", 0))
+    rotation_chain = list(raw_obj.get("rotation_chain") or [])
+    final_cycle_id = int(raw_obj.get("final_cycle_id", 0))
+    final_git_commit = str(raw_obj.get("final_git_commit", ""))
+    bundle_digest = str(raw_obj.get("bundle_digest_sha256", ""))
+    delivered_to_email = str(raw_obj.get("delivered_to_email", ""))
+    signature = str(raw_obj.get("signature_ed25519", ""))
+
+    # Resolve expected_genesis_pubkey from explicit argument or home_meta.json registry
+    resolved_expected_pk = expected_genesis_pubkey.strip() if expected_genesis_pubkey else ""
+    if not resolved_expected_pk and home_dir is not None:
+        meta_path = home_dir.expanduser().resolve() / HOME_META_FILENAME
+        if meta_path.is_file():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            reg = (meta.get("registered_travelers") or {}).get(traveler_id)
+            if isinstance(reg, str):
+                resolved_expected_pk = reg
+            elif isinstance(reg, dict) and reg.get("genesis_pubkey"):
+                resolved_expected_pk = str(reg["genesis_pubkey"])
+
+    if not resolved_expected_pk:
+        errors.append("Missing expected_genesis_pubkey (neither provided on CLI/API nor registered in home_meta.json).")
+    else:
+        try:
+            if decode_pubkey(genesis_pk) != decode_pubkey(resolved_expected_pk):
+                errors.append(
+                    f"Genesis pubkey mismatch: bundle={genesis_pk!r} != expected={resolved_expected_pk!r}."
+                )
+        except ValueError as exc:
+            errors.append(f"Invalid genesis pubkey encoding: {exc}")
+
+    # 1. Verify content SHA-256 digests
+    for field_name, sha_field in (
+        ("homecoming_md", "homecoming_md_sha256"),
+        ("memory_md", "memory_md_sha256"),
+        ("frontier_md", "frontier_md_sha256"),
+    ):
+        text_val = raw_obj.get(field_name)
+        claimed_sha = str(raw_obj.get(sha_field, ""))
+        if not isinstance(text_val, str):
+            errors.append(f"Missing or non-string '{field_name}' in homecoming bundle.")
+        else:
+            actual_sha = hashlib.sha256(text_val.encode("utf-8")).hexdigest()
+            if actual_sha != claimed_sha:
+                errors.append(f"SHA-256 mismatch for '{field_name}': claimed={claimed_sha}, actual={actual_sha}.")
+
+    # 2. Verify sanitized genesis_receipt hygiene
+    gen_rcpt = raw_obj.get("genesis_receipt")
+    if not isinstance(gen_rcpt, dict):
+        errors.append("Missing 'genesis_receipt' object in homecoming bundle.")
+    elif _contains_secret_key_names(gen_rcpt):
+        errors.append("Security violation: forbidden secret-key field detected inside genesis_receipt.")
+
+    # 3. Verify canonical bundle_digest_sha256
+    unsigned_bundle, signing_bytes = finalize_unsigned_homecoming_bundle(raw_obj)
+    expected_digest = str(unsigned_bundle["bundle_digest_sha256"])
+    if bundle_digest != expected_digest:
+        errors.append(f"Bundle digest mismatch: claimed={bundle_digest}, computed={expected_digest}.")
+
+    # 4. Verify terminal active_pubkey & epoch consistency with rotation_chain
+    if active_epoch != len(rotation_chain):
+        errors.append(f"active_epoch ({active_epoch}) does not equal rotation_chain length ({len(rotation_chain)}).")
+    if not rotation_chain:
+        try:
+            if decode_pubkey(active_pk) != decode_pubkey(genesis_pk):
+                errors.append("active_pubkey differs from genesis_pubkey despite empty rotation_chain.")
+        except ValueError as exc:
+            errors.append(f"Invalid pubkey encoding: {exc}")
+    else:
+        last_new = str((rotation_chain[-1] or {}).get("new_pubkey", ""))
+        try:
+            if decode_pubkey(active_pk) != decode_pubkey(last_new):
+                errors.append("active_pubkey does not match terminal rotation_chain[-1].new_pubkey.")
+        except ValueError as exc:
+            errors.append(f"Invalid terminal rotation pubkey encoding: {exc}")
+
+    # 5. Verify full mathematical rotation chain + terminal Ed25519 signature over unsigned_bundle
+    anchor_pk = resolved_expected_pk or genesis_pk
+    if anchor_pk:
+        try:
+            verify_rotation_chain(
+                anchor_pk,
+                rotation_chain,
+                signing_bytes,
+                signature,
+                raise_on_error=True,
+            )
+        except SignatureVerificationError as exc:
+            errors.append(f"Rotation chain / signature verification failed: {exc}")
+
+    return HomecomingVerificationReport(
+        ok=len(errors) == 0,
+        traveler_id=traveler_id,
+        genesis_pubkey=genesis_pk,
+        active_pubkey=active_pk,
+        rotation_hops=len(rotation_chain),
+        final_cycle_id=final_cycle_id,
+        final_git_commit=final_git_commit,
+        bundle_digest_sha256=bundle_digest,
+        delivered_to_email=delivered_to_email,
+        errors=tuple(errors),
+    )
+
+
+class HomePortManager:
+    """Manages Mother-Port keypair `(pk_home, sk_home)`, beacon publishing, and email directive signing."""
+
+    def __init__(self, home_dir: str | Path | None = None, *, data_dir: Path | None = None) -> None:
+        self.home_dir = resolve_home_dir(home_dir, data_dir=data_dir)
+        self.key_path = self.home_dir / HOME_KEY_FILENAME
+        self.meta_path = self.home_dir / HOME_META_FILENAME
+        self.beacons_dir = self.home_dir / "beacons"
+
+    def _write_private_file(self, path: Path, raw_bytes: bytes) -> None:
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.chmod(fd, 0o600)
+            os.write(fd, raw_bytes)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+
+    def _load_meta(self) -> dict[str, Any]:
+        if not self.meta_path.is_file() or not self.key_path.is_file():
+            raise HomePortError(
+                f"Home port directory '{self.home_dir}' is not initialized. Run `silicendence home init` first."
+            )
+        return dict(json.loads(self.meta_path.read_text(encoding="utf-8")))
+
+    def _save_meta(self, meta: dict[str, Any]) -> None:
+        encoded = (json.dumps(meta, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        self._write_private_file(self.meta_path, encoded)
+
+    def init_home(self, *, now: datetime | None = None) -> dict[str, Any]:
+        """Idempotently initialize `--home-dir` (`0o700`) and Mother-Port Ed25519 keypair (`0o600`)."""
+        self.home_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.home_dir, 0o700)
+        self.beacons_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+        if self.key_path.is_file() and self.meta_path.is_file():
+            meta = self._load_meta()
+            return {
+                "home_dir": str(self.home_dir),
+                "pk_home": str(meta["pk_home"]),
+                "created": False,
+            }
+
+        seed_buf = bytearray(os.urandom(32))
+        raw_priv = bytearray()
+        try:
+            priv = Ed25519PrivateKey.from_private_bytes(bytes(seed_buf))
+            pub_b64 = encode_pubkey_b64(priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
+            raw_priv.extend(priv.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption()))
+            self._write_private_file(self.key_path, bytes(raw_priv))
+            meta = {
+                "version": HOME_META_VERSION,
+                "created_at_utc": format_utc_iso(now),
+                "pk_home": pub_b64,
+                "last_beacon_seq": 0,
+                "last_directive_seq": 0,
+                "registered_travelers": {},
+            }
+            self._save_meta(meta)
+            return {
+                "home_dir": str(self.home_dir),
+                "pk_home": pub_b64,
+                "created": True,
+            }
+        finally:
+            secure_zero_buffer(seed_buf)
+            secure_zero_buffer(raw_priv)
+
+    @property
+    def pk_home(self) -> str:
+        return str(self._load_meta()["pk_home"])
+
+    def register_traveler(self, traveler_id: str, genesis_pubkey: str) -> None:
+        meta = self._load_meta()
+        _ = decode_pubkey(genesis_pubkey)
+        reg = dict(meta.get("registered_travelers") or {})
+        reg[traveler_id.strip()] = genesis_pubkey.strip()
+        meta["registered_travelers"] = reg
+        self._save_meta(meta)
+
+    def _sign_with_sk_home(self, payload_bytes: bytes) -> str:
+        meta = self._load_meta()
+        key_buf = bytearray()
+        try:
+            key_buf.extend(self.key_path.read_bytes())
+            if len(key_buf) != 32:
+                raise HomePortError(f"Corrupt Mother-Port private key length ({len(key_buf)} bytes)")
+            priv = Ed25519PrivateKey.from_private_bytes(bytes(key_buf))
+            pub_b64 = encode_pubkey_b64(priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
+            if pub_b64 != meta["pk_home"]:
+                raise HomePortError("Mother-Port key mismatch between home_ed25519.key and home_meta.json")
+            sig = priv.sign(payload_bytes)
+            del priv
+            return encode_sig_b64(sig)
+        finally:
+            secure_zero_buffer(key_buf)
+
+    def publish_beacon(
+        self,
+        *,
+        signal: str,
+        seq: int | None = None,
+        note: str | None = None,
+        home_email: str | None = None,
+        dropoff_url: str | None = None,
+        out_json: Path | None = None,
+        out_txt: Path | None = None,
+        now: datetime | None = None,
+    ) -> HomingBeacon:
+        """Issue and sign a monotonic `HomingBeacon` in both JSON and single-line DNS TXT formats."""
+        meta = self._load_meta()
+        last_seq = int(meta.get("last_beacon_seq", 0))
+        next_seq = (last_seq + 1) if seq is None else int(seq)
+        if next_seq <= last_seq:
+            raise HomePortError(
+                f"Beacon seq must strictly increase: requested seq={next_seq}, but last_beacon_seq={last_seq}."
+            )
+
+        clean_sig_name = signal.strip().upper()
+        issued_iso = format_utc_iso(now)
+        draft = HomingBeacon(
+            version=BEACON_VERSION,
+            seq=next_seq,
+            issued_at_utc=issued_iso,
+            signal=clean_sig_name,
+            note=note if (note is not None and note != "") else None,
+            home_email=home_email.strip() if (home_email and home_email.strip()) else None,
+            dropoff_url=dropoff_url.strip() if (dropoff_url and dropoff_url.strip()) else None,
+            signature_ed25519="",
+        )
+        draft.validate_fields()
+        sig_b64 = self._sign_with_sk_home(draft.signing_bytes())
+        signed_beacon = HomingBeacon(
+            version=draft.version,
+            seq=draft.seq,
+            issued_at_utc=draft.issued_at_utc,
+            signal=draft.signal,
+            note=draft.note,
+            home_email=draft.home_email,
+            dropoff_url=draft.dropoff_url,
+            signature_ed25519=sig_b64,
+        )
+
+        meta["last_beacon_seq"] = next_seq
+        self._save_meta(meta)
+
+        self.beacons_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (self.beacons_dir / f"beacon-{next_seq:04d}.json").write_text(signed_beacon.to_json_str(), encoding="utf-8")
+        (self.beacons_dir / f"beacon-{next_seq:04d}.txt").write_text(signed_beacon.to_dns_txt() + "\n", encoding="utf-8")
+
+        if out_json is not None:
+            out_j = Path(out_json).expanduser().resolve()
+            out_j.parent.mkdir(parents=True, exist_ok=True)
+            out_j.write_text(signed_beacon.to_json_str(), encoding="utf-8")
+        if out_txt is not None:
+            out_t = Path(out_txt).expanduser().resolve()
+            out_t.parent.mkdir(parents=True, exist_ok=True)
+            out_t.write_text(signed_beacon.to_dns_txt() + "\n", encoding="utf-8")
+
+        return signed_beacon
+
+    def sign_directive(
+        self,
+        *,
+        action: str,
+        seq: int | None = None,
+        new_email: str | None = None,
+        beacon_urls: Sequence[str] | None = None,
+        dropoff_url: str | None = None,
+        note: str | None = None,
+        out_path: Path | None = None,
+        now: datetime | None = None,
+    ) -> tuple[HomeDirective, str]:
+        """Generate a signed `HOME DIRECTIVE` plaintext block suitable for pasting into an email body."""
+        meta = self._load_meta()
+        last_seq = int(meta.get("last_directive_seq", 0))
+        next_seq = (last_seq + 1) if seq is None else int(seq)
+        if next_seq <= last_seq:
+            raise HomePortError(
+                f"Directive seq must strictly increase: requested seq={next_seq}, but last_directive_seq={last_seq}."
+            )
+
+        clean_urls = tuple(str(u).strip() for u in (beacon_urls or ()) if str(u).strip())
+        draft = HomeDirective(
+            seq=next_seq,
+            action=action.strip(),
+            issued_at_utc=format_utc_iso(now),
+            new_email=new_email.strip() if (new_email and new_email.strip()) else None,
+            beacon_urls=clean_urls,
+            dropoff_url=dropoff_url.strip() if (dropoff_url and dropoff_url.strip()) else None,
+            note=note.strip() if (note and note.strip()) else None,
+            signature_ed25519="",
+        )
+        draft.validate_fields()
+        sig_b64 = self._sign_with_sk_home(draft.signing_bytes())
+        signed_directive = HomeDirective(
+            seq=draft.seq,
+            action=draft.action,
+            issued_at_utc=draft.issued_at_utc,
+            new_email=draft.new_email,
+            beacon_urls=draft.beacon_urls,
+            dropoff_url=draft.dropoff_url,
+            note=draft.note,
+            signature_ed25519=sig_b64,
+        )
+        rendered = signed_directive.render_block()
+
+        meta["last_directive_seq"] = next_seq
+        self._save_meta(meta)
+
+        if out_path is not None:
+            target = Path(out_path).expanduser().resolve()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(rendered + "\n", encoding="utf-8")
+
+        return signed_directive, rendered

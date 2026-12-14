@@ -49,7 +49,7 @@ class SomaticReadings:
 
 def render_somatic_state(readings: SomaticReadings) -> str:
     """Render deterministic <somatic_state> XML matching docs/ARCHITECTURE.md §3.2."""
-    if readings.mode not in ("WAKE", "SLEEP"):
+    if readings.mode not in ("WAKE", "SLEEP", "TORPOR", "HOMING"):
         raise ValueError(f"Invalid somatic mode: {readings.mode}")
 
     now_iso = format_utc_iso(readings.now_utc.astimezone(timezone.utc))
