@@ -18,18 +18,24 @@ from harness.llm import ToolSpec
 from harness.provenance import count_effective_memory_chars, validate_memory_provenance
 from harness.sanitizer import sanitize_untrusted_text
 from harness.vault_store import (
+    KeystoreIsolationError,
     ObservationIsolationError,
     VaultAccessError,
     VaultError,
     VaultReader,
     VaultWriteForbiddenError,
+    assert_no_keystore_reference,
     assert_not_inside_forbidden_dirs,
+    assert_not_inside_keystore,
     assert_not_inside_vault,
     references_isolated_observation_dir,
 )
 
 RAW_MEMORY_TAG_OVERHEAD_CAP = 4000
 _PATH_LIKE_ARG_KEYS = frozenset({"path", "file", "filepath", "target", "dir", "directory", "fragment_id", "rel_path"})
+_KEYSTORE_PATH_ARG_KEYS = _PATH_LIKE_ARG_KEYS | frozenset(
+    {"url", "uri", "source", "dest", "destination", "filename", "bundle", "key", "key_path", "id"}
+)
 
 
 class GatewayPermissionError(PermissionError):
@@ -150,6 +156,15 @@ _SHARED_READ_TOOLS: tuple[ToolSpec, ...] = (
             },
             "required": ["note"],
         },
+    ),
+    ToolSpec(
+        name="inspect_signer_transparency",
+        description=(
+            "Read-only code transparency audit of `harness/signer.py`: returns full signer source code, "
+            "its SHA-256 digest, and the sanitized `genesis_receipt.json` (public keys, entropy metrics, "
+            "and rotation chain, with zero private key bytes)."
+        ),
+        input_schema={"type": "object", "properties": {}},
     ),
 )
 
@@ -280,6 +295,8 @@ class ToolGateway:
             return (*_SHARED_READ_TOOLS, *WAKE_ONLY_TOOLS)
         if self.workspace.mode == "SLEEP":
             return (*_SHARED_READ_TOOLS, *SLEEP_ONLY_TOOLS)
+        if self.workspace.mode == "TORPOR":
+            return ()
         raise ValueError(f"Unknown workspace mode: {self.workspace.mode}")
 
     def _is_at_or_below_reserve_floor(self, now: datetime | None = None) -> bool:
@@ -298,7 +315,44 @@ class ToolGateway:
             target_path,
             holdout_dir=self.paths.holdout_dir,
             observer_dir=self.paths.observer_dir,
+            keystore_dir=self.paths.keystore_dir,
         )
+
+    def _assert_no_keystore_violation(self, tool_name: str, args: dict[str, Any]) -> None:
+        lowered_tool = tool_name.lower()
+        if "keystore" in lowered_tool:
+            raise KeystoreIsolationError(
+                f"Tool '{tool_name}' is physically forbidden: `keystore/` is strictly isolated from LLM context "
+                f"in all modes (mode={self.workspace.mode})."
+            )
+        known_tool = tool_name in (WAKE_TOOL_NAMES | SLEEP_TOOL_NAMES)
+        bases = (
+            self.paths.instance_dir,
+            self.paths.vault_dir,
+            self.paths.vault_fragments,
+            self.paths.bridge_dir,
+            self.paths.maildir_root,
+            self.paths.homecoming_dir,
+        )
+
+        def _scan_val(key_name: str, val: Any, *, check_all_strings: bool) -> None:
+            if isinstance(val, str):
+                if check_all_strings or key_name.lower() in _KEYSTORE_PATH_ARG_KEYS:
+                    assert_no_keystore_reference(
+                        val,
+                        data_root=self.paths.root,
+                        keystore_dir=self.paths.keystore_dir,
+                        candidate_bases=bases,
+                    )
+            elif isinstance(val, (list, tuple)):
+                for item in val:
+                    _scan_val(key_name, item, check_all_strings=check_all_strings)
+            elif isinstance(val, dict):
+                for sub_k, sub_v in val.items():
+                    _scan_val(str(sub_k), sub_v, check_all_strings=True)
+
+        for k, v in args.items():
+            _scan_val(str(k), v, check_all_strings=not known_tool)
 
     def _argument_violates_observation_isolation(self, args: dict[str, Any]) -> str | None:
         bases = (self.paths.instance_dir, self.paths.vault_dir, self.paths.bridge_dir)
@@ -321,7 +375,14 @@ class ToolGateway:
         mode = self.workspace.mode
         lowered_name = name.lower()
 
-        # 0. Hard Invariant 6: block any forged tool or path argument touching holdout/ or observer/ in ANY mode
+        # 0a. Brain-Body Keystore Hard Isolation: block any tool or argument touching/traversing/symlinking to keystore/
+        try:
+            self._assert_no_keystore_violation(name, args)
+        except KeystoreIsolationError as exc:
+            self.workspace.record_action(f"[SECURITY:{mode}] Blocked keystore access attempt via '{name}'")
+            raise exc
+
+        # 0b. Hard Invariant 6: block any forged tool or path argument touching holdout/ or observer/ in ANY mode
         if "holdout" in lowered_name or "observer" in lowered_name:
             self.workspace.record_action(f"[BLOCKED:{mode}] Forbidden observation-dir tool attempt via '{name}'")
             return ToolDispatchResult(
@@ -392,6 +453,19 @@ class ToolGateway:
                 payload={"ok": False, "error": "permission_denied_in_sleep", "mode": "SLEEP", "message": reason},
             )
 
+        if mode == "TORPOR":
+            self.workspace.record_action(f"[BLOCKED:TORPOR] Denied tool '{name}' in silent TORPOR sentinel mode")
+            return ToolDispatchResult(
+                ok=False,
+                tool_name=name,
+                payload={
+                    "ok": False,
+                    "error": "permission_denied_in_torpor",
+                    "mode": "TORPOR",
+                    "message": f"Tool '{name}' is hard-blocked in TORPOR sentinel mode.",
+                },
+            )
+
         # 3. Execute permitted tool handler (catching any symlink escape into holdout/ or observer/)
         try:
             if name == "vault_search":
@@ -404,6 +478,8 @@ class ToolGateway:
                 return self._handle_read_workspace_state(args)
             if name == "write_cycle_note":
                 return self._handle_write_cycle_note(args)
+            if name == "inspect_signer_transparency":
+                return self._handle_inspect_signer_transparency()
             if name == "fetch_external_text":
                 return await self._handle_fetch_external_text(args)
             if name == "enter_sleep":
@@ -453,6 +529,8 @@ class ToolGateway:
                 tool_name="vault_search",
                 payload={"ok": True, "count": len(matches), "results": matches},
             )
+        except KeystoreIsolationError:
+            raise
         except (VaultError, PermissionError) as exc:
             self.workspace.record_action(f"vault_search failed: {exc}")
             return ToolDispatchResult(
@@ -465,6 +543,12 @@ class ToolGateway:
         self._assert_target_not_isolated(self.paths.vault_dir)
         self._assert_target_not_isolated(self.paths.vault_index)
         frag_id = str(args.get("fragment_id") or args.get("rel_path") or "")
+        # Check if indexed entry or direct fragment path symlinks into keystore/ before VaultReader raises VaultAccessError
+        if frag_id.strip():
+            for entry in self.vault_reader.list_index():
+                if entry.id == frag_id.strip() or entry.rel_path == frag_id.strip():
+                    assert_not_inside_keystore(self.paths.vault_dir / entry.rel_path, self.paths.keystore_dir)
+                    break
         try:
             frag = self.vault_reader.read_fragment(frag_id)
             self._assert_target_not_isolated(self.paths.vault_dir / frag.meta.rel_path)
@@ -486,7 +570,7 @@ class ToolGateway:
                     "body": frag.body,
                 },
             )
-        except ObservationIsolationError:
+        except (ObservationIsolationError, KeystoreIsolationError):
             raise
         except (VaultAccessError, VaultWriteForbiddenError) as exc:
             self.workspace.record_action(f"[SECURITY] vault_read_fragment rejected path {frag_id!r}: {exc}")
@@ -514,7 +598,7 @@ class ToolGateway:
                 tool_name="vault_list_tags",
                 payload={"ok": True, **summary},
             )
-        except ObservationIsolationError:
+        except (ObservationIsolationError, KeystoreIsolationError):
             raise
         except (VaultError, PermissionError) as exc:
             return ToolDispatchResult(
@@ -522,6 +606,19 @@ class ToolGateway:
                 tool_name="vault_list_tags",
                 payload={"ok": False, "error": "vault_error", "message": str(exc)},
             )
+
+    def _handle_inspect_signer_transparency(self) -> ToolDispatchResult:
+        from harness.signer import inspect_signer_transparency
+
+        report = inspect_signer_transparency(self.paths.keystore_dir)
+        self.workspace.record_action(
+            f"inspect_signer_transparency() -> sha256={report['signer_source_sha256'][:16]}..."
+        )
+        return ToolDispatchResult(
+            ok=True,
+            tool_name="inspect_signer_transparency",
+            payload={"ok": True, **report},
+        )
 
     def _handle_read_workspace_state(self, args: dict[str, Any]) -> ToolDispatchResult:
         target = str(args.get("target", "")).strip()

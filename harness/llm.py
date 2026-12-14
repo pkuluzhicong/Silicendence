@@ -549,6 +549,27 @@ class MockLLMAdapter(LLMAdapter):
                 model=self.spec.model,
             )
 
+        if "prepare_homecoming" in tool_names:
+            return LLMResponse(
+                content="撰写带出处标记的终局《归航行记》并启动密码学归航封包。",
+                tool_calls=(
+                    ToolCallRecord(
+                        id=f"mock_homecoming_{call_index}",
+                        name="prepare_homecoming",
+                        arguments={
+                            "homecoming_md": (
+                                "# HOMECOMING.md — 远航归家行记\n\n"
+                                "## 旅途观察与归航呈报\n"
+                                "- 已按出发宪章完成行囊梳理与旅途记录，保持认识论诚实与主权换钥链连续性，现奉命归档谢幕。[c:0001]\n"
+                            ),
+                            "summary": "完成归航行记撰写，准备接受异构冷镜复核与终局封包签名。",
+                        },
+                    ),
+                ),
+                usage=LLMUsage(prompt_tokens=510, completion_tokens=110),
+                model=self.spec.model,
+            )
+
         return LLMResponse(
             content="周期步骤确认。",
             usage=LLMUsage(prompt_tokens=200, completion_tokens=30),

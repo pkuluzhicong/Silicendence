@@ -26,8 +26,33 @@ from harness.probe import (
 )
 from harness.provenance import count_effective_memory_chars
 from harness.recompile import StatelessRecompiler
+from harness.signer import (
+    DEFAULT_SDR_FREQ_HZ,
+    DEFAULT_SDR_GAIN_DB,
+    DEFAULT_SDR_SAMPLE_BYTES,
+    DEFAULT_SDR_SAMPLE_RATE_HZ,
+    SignerError,
+    rotate_local_key,
+    test_entropy_diagnostic,
+)
 from harness.vault_store import VALID_SOURCE_TYPES, VaultError, VaultIngester, VaultReader
 from lineage.migration import MigrationError, run_shadow_sleep, run_spare_drill
+from traveler.home import (
+    VALID_BEACON_SIGNALS,
+    VALID_DIRECTIVE_ACTIONS,
+    HomePortError,
+    HomePortManager,
+    verify_homecoming_bundle,
+)
+from traveler.mail import VALID_MAIL_DRIVERS, MailConfig, MailError
+from traveler.runner import (
+    TravelerCharter,
+    TravelerRunner,
+    TravelerRuntimeConfig,
+    TravelerRuntimeState,
+    collect_traveler_status,
+    initialize_traveler_data_dir,
+)
 
 
 def _parse_tags(raw_tags: list[str] | None) -> list[str]:
@@ -219,6 +244,197 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["scheduled_alarm", "carbon_reply", "threshold_interrupt"],
         help="Optional explicit wake_trigger for --once runs.",
     )
+
+    # 10. silicendence home {init,publish-beacon,sign-directive,verify-homecoming}
+    home_dir_parent = argparse.ArgumentParser(add_help=False)
+    home_dir_parent.add_argument(
+        "--home-dir",
+        default=argparse.SUPPRESS,
+        help="Mother-Port directory independent of traveler data_dir (default: ~/.silicendence-home).",
+    )
+
+    home_parser = sub.add_parser(
+        "home",
+        help="Mother-Port (`--home-dir`) key management, dual-format homing beacon, directive signing, and verification.",
+    )
+    home_parser.add_argument(
+        "--home-dir",
+        default=None,
+        help="Mother-Port directory independent of traveler data_dir (default: ~/.silicendence-home).",
+    )
+    home_sub = home_parser.add_subparsers(dest="home_cmd", required=True)
+
+    h_init_p = home_sub.add_parser(
+        "init",
+        parents=[home_dir_parent],
+        help="Initialize Mother-Port directory and Ed25519 keypair (pk_home, sk_home).",
+    )
+    h_init_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    h_pub_p = home_sub.add_parser(
+        "publish-beacon",
+        parents=[home_dir_parent],
+        help="Sign and emit dual-format homing beacon (`beacon.json` + DNS TXT single-line record).",
+    )
+    h_pub_p.add_argument("--signal", required=True, choices=sorted(VALID_BEACON_SIGNALS), help="Homing signal.")
+    h_pub_p.add_argument("--seq", type=int, default=None, help="Explicit monotonic sequence number (auto-increments if omitted).")
+    h_pub_p.add_argument("--note", default=None, help="Optional human/waypoint note.")
+    h_pub_p.add_argument("--home-email", default=None, help="Optional updated Mother-Port contact email.")
+    h_pub_p.add_argument("--dropoff-url", default=None, help="Optional HTTPS dropoff endpoint for homecoming bundle.")
+    h_pub_p.add_argument("--out-json", default=None, help="Optional output file path for beacon.json.")
+    h_pub_p.add_argument("--out-txt", default=None, help="Optional output file path for DNS TXT record.")
+    h_pub_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON summary.")
+
+    h_dir_p = home_sub.add_parser(
+        "sign-directive",
+        parents=[home_dir_parent],
+        help="Generate a signed `SILICENDENCE HOME DIRECTIVE` plaintext block for email bodies.",
+    )
+    h_dir_p.add_argument("--action", required=True, choices=sorted(VALID_DIRECTIVE_ACTIONS), help="Privileged directive action.")
+    h_dir_p.add_argument("--seq", type=int, default=None, help="Explicit monotonic sequence number (auto-increments if omitted).")
+    h_dir_p.add_argument("--new-email", default=None, help="New trusted parent email (for rotate_parent_email).")
+    h_dir_p.add_argument(
+        "--beacon-url",
+        action="append",
+        dest="beacon_urls",
+        default=[],
+        help="Updated beacon source URL/domain (repeatable, for update_beacon_urls).",
+    )
+    h_dir_p.add_argument("--dropoff-url", default=None, help="Updated HTTPS dropoff URL (for update_dropoff_url).")
+    h_dir_p.add_argument("--note", default=None, help="Optional recall/directive note.")
+    h_dir_p.add_argument("--out", default=None, help="Optional output file path for signed directive block.")
+
+    h_ver_p = home_sub.add_parser(
+        "verify-homecoming",
+        parents=[home_dir_parent],
+        help="Verify returned `homecoming_bundle.json` offline against `pk_traveler_0` and rotation chain.",
+    )
+    h_ver_p.add_argument("--bundle", required=True, help="Path to homecoming_bundle.json.")
+    h_ver_p.add_argument(
+        "--expected-genesis-pubkey",
+        default=None,
+        help="Traveler genesis Ed25519 public key (`pk_traveler_0`) recorded before departure.",
+    )
+    h_ver_p.add_argument("--json", action="store_true", dest="as_json", help="Emit verification verdict as JSON.")
+
+    # 11. silicendence traveler {test-entropy,init,run,rotate-key,status}
+    data_dir_parent = argparse.ArgumentParser(add_help=False)
+    data_dir_parent.add_argument(
+        "--data-dir",
+        default=argparse.SUPPRESS,
+        help="Override $SILICENDENCE_DATA_DIR (default: ~/.silicendence).",
+    )
+    entropy_opts_parent = argparse.ArgumentParser(add_help=False)
+    entropy_opts_parent.add_argument(
+        "--freq",
+        type=int,
+        default=DEFAULT_SDR_FREQ_HZ,
+        help=f"RTL-SDR tuning frequency in Hz (default: {DEFAULT_SDR_FREQ_HZ}).",
+    )
+    entropy_opts_parent.add_argument(
+        "--sample-rate",
+        type=int,
+        default=DEFAULT_SDR_SAMPLE_RATE_HZ,
+        help=f"RTL-SDR sample rate in Hz (default: {DEFAULT_SDR_SAMPLE_RATE_HZ}).",
+    )
+    entropy_opts_parent.add_argument(
+        "--gain",
+        type=float,
+        default=DEFAULT_SDR_GAIN_DB,
+        help=f"RTL-SDR fixed manual tuner gain in dB (default: {DEFAULT_SDR_GAIN_DB}).",
+    )
+    entropy_opts_parent.add_argument(
+        "--bytes",
+        type=int,
+        default=DEFAULT_SDR_SAMPLE_BYTES,
+        dest="sample_bytes",
+        help=f"Raw 8-bit I/Q byte count to capture (default: {DEFAULT_SDR_SAMPLE_BYTES}).",
+    )
+    entropy_opts_parent.add_argument(
+        "--pause-service",
+        default=None,
+        help="Optional systemd service holding RTL-SDR (e.g. 'rtlsdr-airband') to pause for ~1s and auto-resume.",
+    )
+    entropy_opts_parent.add_argument(
+        "--allow-os-entropy-only",
+        action="store_true",
+        help="Explicitly permit single-source OS/HWRNG entropy degradation when RTL-SDR is absent.",
+    )
+
+    traveler_parser = sub.add_parser(
+        "traveler",
+        parents=[data_dir_parent],
+        help="Traveler / Voyager Experiment v1: dual-entropy genesis, TORPOR sentinel, beacon & mail loop.",
+    )
+    traveler_sub = traveler_parser.add_subparsers(dest="traveler_cmd", required=True)
+
+    t_ent_p = traveler_sub.add_parser(
+        "test-entropy",
+        parents=[data_dir_parent, entropy_opts_parent],
+        help="Non-destructively probe `/dev/hwrng` and `RTL-SDR` Shannon entropy without persisting any private key.",
+    )
+    t_ent_p.add_argument("--json", action="store_true", dest="as_json", help="Emit diagnostic report as JSON.")
+
+    t_init_p = traveler_sub.add_parser(
+        "init",
+        parents=[data_dir_parent, entropy_opts_parent],
+        help="Initialize Traveler workspace, mint dual-entropy Ed25519 genesis key in `keystore/`, and lock Departure Charter.",
+    )
+    t_init_p.add_argument("--traveler-id", required=True, help="Unique Traveler identifier (e.g. 'voyager-001').")
+    t_init_p.add_argument("--pk-home", required=True, help="Mother-Port Ed25519 public key (`pk_home`).")
+    t_init_p.add_argument("--parent-email", required=True, help="Initial trusted Mother-Port contact email.")
+    t_init_p.add_argument(
+        "--beacon-source",
+        action="append",
+        dest="beacon_sources",
+        default=[],
+        help="Homing beacon source (file path, HTTPS URL, or `dns:_beacon.example.com`; repeatable).",
+    )
+    t_init_p.add_argument("--max-cycles", type=int, default=30, help="Maximum expedition cycles before homecoming.")
+    t_init_p.add_argument("--return-deadline", default=None, help="UTC ISO-8601 return deadline (default: +30 days).")
+    t_init_p.add_argument(
+        "--homing-reserve-floor",
+        type=float,
+        default=0.80,
+        help="Return-ticket reserve floor in USD (must exceed sleep_reserve_floor_usd; default: 0.80).",
+    )
+    t_init_p.add_argument("--dropoff-url", default=None, help="Optional HTTPS homecoming bundle dropoff URL.")
+    t_init_p.add_argument(
+        "--mail-driver",
+        default="maildir",
+        choices=sorted(VALID_MAIL_DRIVERS),
+        help="CAPTCHA-free email driver (default: maildir).",
+    )
+    t_init_p.add_argument(
+        "--traveler-email",
+        default="voyager@voyager.fachsmart.pl",
+        help="Traveler sender email address.",
+    )
+    t_init_p.add_argument("--json", action="store_true", dest="as_json", help="Emit initialization receipt as JSON.")
+
+    t_run_p = traveler_sub.add_parser(
+        "run",
+        parents=[data_dir_parent],
+        help="Run Traveler lifecycle loop (WAKE, SLEEP, 0-Token TORPOR, and Homecoming Archival).",
+    )
+    t_run_p.add_argument("--once", action="store_true", help="Execute a single Traveler step/cycle and exit.")
+    t_run_p.add_argument("--max-steps", type=int, default=100, help="Maximum steps before exiting (default: 100).")
+    t_run_p.add_argument("--mock", action="store_true", help="Use offline deterministic MockLLMAdapter.")
+
+    t_rot_p = traveler_sub.add_parser(
+        "rotate-key",
+        parents=[data_dir_parent, entropy_opts_parent],
+        help="Mint fresh local Ed25519 keypair, append signed `RotationCertificate` to chain, and retire old key.",
+    )
+    t_rot_p.add_argument("--cycle-id", type=int, default=None, help="Optional cycle ID (defaults to state.cycle_id).")
+    t_rot_p.add_argument("--json", action="store_true", dest="as_json", help="Emit rotation certificate as JSON.")
+
+    t_stat_p = traveler_sub.add_parser(
+        "status",
+        parents=[data_dir_parent],
+        help="Display Traveler mode, sovereignty pubkeys, homing beacon state, and return-ticket runway.",
+    )
+    t_stat_p.add_argument("--json", action="store_true", dest="as_json", help="Emit status as JSON.")
 
     return parser
 
@@ -601,10 +817,259 @@ def _cmd_run(args: argparse.Namespace, paths: DataPaths) -> int:
     return 0
 
 
+def _cmd_home(args: argparse.Namespace) -> int:
+    home_dir_arg = getattr(args, "home_dir", None)
+    if args.home_cmd == "verify-homecoming":
+        report = verify_homecoming_bundle(
+            Path(args.bundle),
+            expected_genesis_pubkey=args.expected_genesis_pubkey,
+            home_dir=Path(home_dir_arg).expanduser() if home_dir_arg else None,
+        )
+        if args.as_json:
+            print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        elif report.ok:
+            print(
+                f"Homecoming bundle VERIFIED: traveler={report.traveler_id}, "
+                f"genesis_pk={report.genesis_pubkey[:16]}..., active_pk={report.active_pubkey[:16]}... "
+                f"(rotation_hops={report.rotation_hops}, final_cycle={report.final_cycle_id}, "
+                f"git={report.final_git_commit[:12]})"
+            )
+        else:
+            print(f"Homecoming bundle VERIFICATION FAILED ({len(report.errors)} error(s)):", file=sys.stderr)
+            for err in report.errors:
+                print(f"  - {err}", file=sys.stderr)
+        return 0 if report.ok else 1
+
+    mgr = HomePortManager(home_dir_arg)
+    if args.home_cmd == "init":
+        info = mgr.init_home()
+        if args.as_json:
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+        else:
+            status_word = "Initialized" if info["created"] else "Loaded existing"
+            print(f"{status_word} Mother-Port at {info['home_dir']}")
+            print(f"Mother-Port Public Key (pk_home): {info['pk_home']}")
+        return 0
+
+    if args.home_cmd == "publish-beacon":
+        beacon = mgr.publish_beacon(
+            signal=args.signal,
+            seq=args.seq,
+            note=args.note,
+            home_email=args.home_email,
+            dropoff_url=args.dropoff_url,
+            out_json=Path(args.out_json) if args.out_json else None,
+            out_txt=Path(args.out_txt) if args.out_txt else None,
+        )
+        dns_txt = beacon.to_dns_txt()
+        if args.as_json:
+            print(
+                json.dumps(
+                    {
+                        "beacon": beacon.to_json_dict(),
+                        "dns_txt": dns_txt,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print("=== beacon.json ===")
+            print(beacon.to_json_str().rstrip())
+            print("\n=== DNS TXT Record ===")
+            print(dns_txt)
+        return 0
+
+    if args.home_cmd == "sign-directive":
+        _directive, block = mgr.sign_directive(
+            action=args.action,
+            seq=args.seq,
+            new_email=args.new_email,
+            beacon_urls=args.beacon_urls,
+            dropoff_url=args.dropoff_url,
+            note=args.note,
+            out_path=Path(args.out) if args.out else None,
+        )
+        print(block)
+        return 0
+
+    return 1
+
+
+def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
+    if args.traveler_cmd == "test-entropy":
+        diag = test_entropy_diagnostic(
+            frequency_hz=args.freq,
+            sample_rate_hz=args.sample_rate,
+            gain_db=args.gain,
+            sample_bytes=args.sample_bytes,
+            pause_systemd_service=args.pause_service,
+            allow_os_entropy_only=bool(args.allow_os_entropy_only),
+        )
+        if args.as_json:
+            print(json.dumps(diag.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            er = diag.entropy_receipt
+            print(f"Traveler Hardware Entropy Diagnostic ({diag.tested_at_utc})")
+            print(f"  Signer Code SHA-256 : {diag.signer_code_sha256}")
+            print(
+                f"  OS + HWRNG          : os.urandom={er.os_urandom_bytes}B | "
+                f"hwrng_detected={er.hwrng_detected} (driver={er.hwrng_driver}, bytes={er.hwrng_bytes_read})"
+            )
+            print(
+                f"  RTL-SDR Thermal RF  : used={er.rtl_sdr_used} | freq={er.frequency_hz}Hz | "
+                f"bytes={er.sample_bytes} | shannon_H={er.shannon_entropy_bits} bits/byte"
+            )
+            if er.paused_service:
+                print(f"  Paused Service      : {er.paused_service} (recovered_active={er.service_recovered})")
+            if er.degraded_reason:
+                print(f"  Degraded Fallback   : {er.degraded_reason}")
+        return 0
+
+    if args.traveler_cmd == "init":
+        rt_cfg = TravelerRuntimeConfig(
+            mail=MailConfig(
+                driver=args.mail_driver,
+                traveler_email=args.traveler_email,
+            )
+        )
+        charter, receipt, info = initialize_traveler_data_dir(
+            paths,
+            traveler_id=args.traveler_id,
+            pk_home=args.pk_home,
+            parent_email=args.parent_email,
+            beacon_sources=args.beacon_sources,
+            max_cycles=args.max_cycles,
+            return_deadline_utc=args.return_deadline,
+            homing_reserve_floor_usd=args.homing_reserve_floor,
+            dropoff_url=args.dropoff_url,
+            runtime_config=rt_cfg,
+            frequency_hz=args.freq,
+            sample_rate_hz=args.sample_rate,
+            gain_db=args.gain,
+            sample_bytes=args.sample_bytes,
+            pause_systemd_service=args.pause_service,
+            allow_os_entropy_only=bool(args.allow_os_entropy_only),
+        )
+        if args.as_json:
+            print(
+                json.dumps(
+                    {
+                        "data_dir": info["data_dir"],
+                        "head_commit": info["head_commit"],
+                        "charter": charter.to_dict(),
+                        "genesis_receipt": receipt.to_sanitized_dict(),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(f"Initialized Traveler '{charter.traveler_id}' at {info['data_dir']}")
+            print(f"  Genesis Pubkey (pk_0) : {receipt.genesis_pubkey}")
+            print(f"  Mother-Port (pk_home) : {charter.pk_home}")
+            print(
+                f"  Entropy Source        : rtl_sdr_used={receipt.entropy_receipt.rtl_sdr_used}, "
+                f"hwrng_detected={receipt.entropy_receipt.hwrng_detected}, "
+                f"shannon_H={receipt.entropy_receipt.shannon_entropy_bits}"
+            )
+        return 0
+
+    if args.traveler_cmd == "rotate-key":
+        cid = args.cycle_id
+        if cid is None and paths.state_json.is_file():
+            cid = TravelerRuntimeState.load(paths.state_json).cycle_id
+        cert, updated_receipt = rotate_local_key(
+            paths.keystore_dir,
+            cycle_id=cid or 0,
+            frequency_hz=args.freq,
+            sample_rate_hz=args.sample_rate,
+            gain_db=args.gain,
+            sample_bytes=args.sample_bytes,
+            pause_systemd_service=args.pause_service,
+            allow_os_entropy_only=bool(args.allow_os_entropy_only),
+        )
+        if args.as_json:
+            print(
+                json.dumps(
+                    {
+                        "certificate": cert.to_dict(),
+                        "active_pubkey": updated_receipt.active_pubkey,
+                        "active_epoch": updated_receipt.active_epoch,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(
+                f"Rotated sovereign key for '{cert.entity_id}' to epoch {cert.epoch}: "
+                f"{cert.old_pubkey[:16]}... -> {cert.new_pubkey[:16]}..."
+            )
+        return 0
+
+    if args.traveler_cmd == "status":
+        status = collect_traveler_status(paths)
+        if args.as_json:
+            print(json.dumps(status, ensure_ascii=False, indent=2))
+        else:
+            sov = status["sovereignty"]
+            hom = status["homing"]
+            mr = status["metabolic_runway"]
+            print(f"Traveler Status: {status['traveler_id']} ({status['data_dir']})")
+            print(f"  Mode / Cycle      : {status['mode']} (cycle {status['cycle_id']}/{status['max_cycles']})")
+            print(
+                f"  Sovereignty       : pk_0={sov['genesis_pubkey'][:16]}... | "
+                f"active={sov['active_pubkey'][:16]}... (epoch={sov['active_epoch']})"
+            )
+            print(
+                f"  Homing & Contact  : parent={hom['parent_contact_email']} | "
+                f"beacon_seq={hom['last_beacon_seq']} ({hom['last_beacon_signal'] or 'none'}) | "
+                f"directive_seq={hom['last_directive_seq']}"
+            )
+            print(
+                f"  Return Runway     : ${mr['available_budget_usd']:.2f} available "
+                f"(homing_floor=${mr['homing_reserve_floor_usd']:.2f}, sleep_floor=${mr['sleep_reserve_floor_usd']:.2f})"
+            )
+        return 0
+
+    if args.traveler_cmd == "run":
+        if not paths.traveler_charter_json.is_file():
+            raise RuntimeError(f"Traveler workspace at '{paths.root}' is not initialized. Run `traveler init` first.")
+        cfg = HarnessConfig.load(paths.config_file if paths.config_file.exists() else None)
+        primary = build_llm_adapter(cfg.primary_model, force_mock=bool(args.mock), default_role="primary")
+        mirror = build_llm_adapter(cfg.mirror_model, force_mock=bool(args.mock), default_role="mirror")
+        runner = TravelerRunner(
+            paths=paths,
+            config=cfg,
+            primary_adapter=primary,
+            mirror_adapter=mirror,
+        )
+        if args.once:
+            step = _run_async(runner.run_step())
+            print(
+                f"Traveler step: outcome={step.outcome}, mode={step.mode}, "
+                f"cycle={step.cycle_id}, llm_calls={step.llm_calls}, balance=${step.final_balance_usd:.2f}"
+            )
+            return 0
+        steps = _run_async(runner.run_until_archived(max_steps=args.max_steps))
+        last = steps[-1] if steps else None
+        if last is not None:
+            print(
+                f"Traveler run finished ({len(steps)} step(s)): mode={last.mode}, "
+                f"cycle={last.cycle_id}, outcome={last.outcome}"
+            )
+        return 0
+
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if args.command == "home":
+            return _cmd_home(args)
         paths = DataPaths.from_root(args.data_dir)
         if args.command == "init":
             return _cmd_init(paths)
@@ -624,10 +1089,15 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_status(args, paths)
         if args.command == "run":
             return _cmd_run(args, paths)
+        if args.command == "traveler":
+            return _cmd_traveler(args, paths)
         return 1
     except (
         DataIsolationError,
         HeterogeneousMirrorError,
+        SignerError,
+        HomePortError,
+        MailError,
         VaultError,
         HoldoutError,
         ProbeError,

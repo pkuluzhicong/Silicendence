@@ -14,6 +14,7 @@ logger = logging.getLogger("silicendence.config")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CREED_PATH = REPO_ROOT / "docs" / "CREED.md"
+DEFAULT_TRAVELER_CREED_PATH = REPO_ROOT / "docs" / "TRAVELER_CREED.md"
 
 
 class DataIsolationError(RuntimeError):
@@ -97,6 +98,38 @@ class DataPaths:
         return self.observer_dir / "migrations"
 
     @property
+    def keystore_dir(self) -> Path:
+        return self.root / "keystore"
+
+    @property
+    def keystore_active_key(self) -> Path:
+        return self.keystore_dir / "active_ed25519.key"
+
+    @property
+    def keystore_genesis_receipt(self) -> Path:
+        return self.keystore_dir / "genesis_receipt.json"
+
+    @property
+    def traveler_charter_json(self) -> Path:
+        return self.root / "traveler_charter.json"
+
+    @property
+    def traveler_config_file(self) -> Path:
+        return self.root / "traveler.yaml"
+
+    @property
+    def homecoming_dir(self) -> Path:
+        return self.root / "homecoming"
+
+    @property
+    def homecoming_bundle_json(self) -> Path:
+        return self.homecoming_dir / "homecoming_bundle.json"
+
+    @property
+    def maildir_root(self) -> Path:
+        return self.root / "maildir"
+
+    @property
     def seeds_dir(self) -> Path:
         return self.root / "seeds"
 
@@ -131,6 +164,10 @@ class DataPaths:
     @property
     def frontier_md(self) -> Path:
         return self.instance_dir / "FRONTIER.md"
+
+    @property
+    def homecoming_md(self) -> Path:
+        return self.instance_dir / "HOMECOMING.md"
 
     @property
     def ledger_json(self) -> Path:

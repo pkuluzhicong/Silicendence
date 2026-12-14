@@ -17,7 +17,7 @@ from bridge.service import BridgeService
 from harness.config import DataPaths, HarnessConfig
 from harness.context import ContextAssembler, TurnMessage
 from harness.external import ExternalTextFetcher
-from harness.gateway import CycleWorkspace, SleepCommitProposal, ToolGateway
+from harness.gateway import CycleWorkspace, SleepCommitProposal, ToolDispatchResult, ToolGateway
 from harness.git_repo import InstanceGitRepo, format_utc_iso
 from harness.ledger import MetabolicLedger, parse_utc_iso
 from harness.llm import LLMAdapter, LLMRequest, LLMUsage, compute_usage_cost_usd
@@ -26,7 +26,7 @@ from harness.provenance import count_effective_memory_chars
 from harness.recompile import StatelessRecompiler
 from harness.sanitizer import sanitize_untrusted_text
 from harness.somatic import SomaticReadings
-from harness.vault_store import VaultReader, assert_not_inside_forbidden_dirs, assert_not_inside_vault
+from harness.vault_store import KeystoreIsolationError, VaultReader, assert_not_inside_forbidden_dirs, assert_not_inside_vault
 from lineage.cold_seed import ColdSeedManifest, sha256_bytes, sha256_file, write_cold_seed_manifest
 
 
@@ -528,7 +528,19 @@ class HarnessRunner:
 
             if resp.tool_calls:
                 for idx_tc, tc in enumerate(resp.tool_calls):
-                    result = await gateway.dispatch(tc, now=self._now())
+                    try:
+                        result = await gateway.dispatch(tc, now=self._now())
+                    except KeystoreIsolationError as exc:
+                        result = ToolDispatchResult(
+                            ok=False,
+                            tool_name=tc.name,
+                            payload={
+                                "ok": False,
+                                "error": "keystore_isolation_violation",
+                                "mode": workspace.mode,
+                                "message": str(exc),
+                            },
+                        )
                     result_json = result.to_sanitized_json()
                     uncompacted_tokens += _estimate_text_tokens(result_json)
 
@@ -737,7 +749,19 @@ class HarnessRunner:
                 commit_seen_in_batch = False
                 invalidate_batch_proposal = False
                 for tc in resp_sleep.tool_calls:
-                    result = await gateway.dispatch(tc, now=self._now())
+                    try:
+                        result = await gateway.dispatch(tc, now=self._now())
+                    except KeystoreIsolationError as exc:
+                        result = ToolDispatchResult(
+                            ok=False,
+                            tool_name=tc.name,
+                            payload={
+                                "ok": False,
+                                "error": "keystore_isolation_violation",
+                                "mode": "SLEEP",
+                                "message": str(exc),
+                            },
+                        )
                     result_json = result.to_sanitized_json()
                     uncompacted_tokens += _estimate_text_tokens(result_json)
                     state.inquiries_posted_in_cycle = workspace.inquiries_posted
@@ -877,7 +901,19 @@ class HarnessRunner:
         reconcile_tool_outcomes: list[dict[str, Any]] = []
         reconcile_fallback_triggered = False
         for tc in resp_reconcile.tool_calls:
-            res = await gateway.dispatch(tc, now=self._now())
+            try:
+                res = await gateway.dispatch(tc, now=self._now())
+            except KeystoreIsolationError as exc:
+                res = ToolDispatchResult(
+                    ok=False,
+                    tool_name=tc.name,
+                    payload={
+                        "ok": False,
+                        "error": "keystore_isolation_violation",
+                        "mode": "SLEEP",
+                        "message": str(exc),
+                    },
+                )
             reconcile_tool_outcomes.append({"tool": tc.name, "ok": res.ok, "payload": res.payload})
             if not res.ok:
                 reconcile_fallback_triggered = True

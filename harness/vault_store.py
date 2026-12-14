@@ -37,6 +37,10 @@ class ObservationIsolationError(PermissionError):
     """Raised when any runtime/LLM tool path touches holdout/ or observer/ (Hard Invariant 6)."""
 
 
+class KeystoreIsolationError(PermissionError):
+    """Raised when any runtime/LLM tool path touches or traverses into keystore/ (Brain-Body Compartmentalization)."""
+
+
 class VaultIntegrityError(VaultError):
     """Raised when fragment SHA-256 or index metadata fails verification."""
 
@@ -184,13 +188,34 @@ def assert_not_inside_vault(target_path: Path, vault_dir: Path) -> None:
         )
 
 
+def assert_not_inside_keystore(target_path: Path, keystore_dir: Path | None) -> None:
+    """Hard Brain-Body guard: reject any runtime/LLM read or write touching keystore/ (including via symlinks)."""
+    if keystore_dir is None:
+        return
+    expanded = target_path.expanduser()
+    resolved = expanded.resolve(strict=False)
+    canonical_keystore = keystore_dir.expanduser().resolve(strict=False)
+    if (
+        resolved == canonical_keystore
+        or resolved.is_relative_to(canonical_keystore)
+        or expanded == canonical_keystore
+        or (expanded.is_absolute() and expanded.is_relative_to(canonical_keystore))
+    ):
+        raise KeystoreIsolationError(
+            f"Brain-body keystore isolation violation: read/write access to `keystore/` ('{target_path}') "
+            "is physically forbidden in all modes."
+        )
+
+
 def assert_not_inside_forbidden_dirs(
     target_path: Path,
     *,
     holdout_dir: Path | None = None,
     observer_dir: Path | None = None,
+    keystore_dir: Path | None = None,
 ) -> None:
-    """Hard Invariant 6 guard: reject any read or write touching holdout/ or observer/ (including via symlinks)."""
+    """Hard isolation guard: reject any read or write touching keystore/, holdout/, or observer/ (including symlinks)."""
+    assert_not_inside_keystore(target_path, keystore_dir)
     expanded = target_path.expanduser()
     resolved = expanded.resolve(strict=False)
     for label, forbidden in (("holdout", holdout_dir), ("observer", observer_dir)):
@@ -206,6 +231,91 @@ def assert_not_inside_forbidden_dirs(
             raise ObservationIsolationError(
                 f"Hard Invariant 6 violation: read/write access to `{label}/` ('{target_path}') is physically forbidden."
             )
+
+
+def assert_no_keystore_reference(
+    raw_value: str,
+    *,
+    data_root: Path,
+    keystore_dir: Path,
+    candidate_bases: tuple[Path, ...] = (),
+) -> None:
+    """Raise KeystoreIsolationError if a raw path, URL, or identifier references or symlinks into keystore/."""
+    cleaned = raw_value.strip()
+    if not cleaned:
+        return
+
+    canonical_ks = keystore_dir.expanduser().resolve(strict=False)
+    raw_ks = keystore_dir.expanduser()
+    for ks_str in (str(canonical_ks), str(raw_ks)):
+        if ks_str and ks_str in cleaned:
+            raise KeystoreIsolationError(
+                f"Brain-body keystore isolation violation: argument references `keystore/` path ({raw_value!r})."
+            )
+
+    # Catch embedded whitespace-separated tokens (e.g. forged shell commands `cat ../keystore/...`)
+    if any(ch in cleaned for ch in (" ", "\t", "\n", "'", '"')):
+        for token in re.split(r"[\s'\"=]+", cleaned):
+            tok = token.strip()
+            if tok and tok != cleaned:
+                assert_no_keystore_reference(
+                    tok,
+                    data_root=data_root,
+                    keystore_dir=keystore_dir,
+                    candidate_bases=candidate_bases,
+                )
+
+    # Catch file:// URI schemes or query tricks pointing at keystore/
+    lower_clean = cleaned.lower()
+    if lower_clean.startswith("file:"):
+        from urllib.parse import unquote, urlparse
+
+        parsed = urlparse(cleaned)
+        uri_path = unquote(parsed.path or "")
+        if uri_path:
+            assert_no_keystore_reference(
+                uri_path,
+                data_root=data_root,
+                keystore_dir=keystore_dir,
+                candidate_bases=candidate_bases,
+            )
+
+    normalized = cleaned.replace("\\", "/")
+    parts = [p.lower() for p in normalized.split("/") if p and p != "."]
+    if parts and parts[0] == "keystore":
+        raise KeystoreIsolationError(
+            f"Brain-body keystore isolation violation: direct reference to `keystore/` ({raw_value!r}) is forbidden."
+        )
+    if ".." in parts and "keystore" in parts:
+        raise KeystoreIsolationError(
+            f"Brain-body keystore isolation violation: path traversal to `keystore/` ({raw_value!r}) is forbidden."
+        )
+
+    candidate = Path(normalized).expanduser()
+    bases = (data_root, *candidate_bases)
+    probe_paths = [candidate] if candidate.is_absolute() else [base / candidate for base in bases]
+    for probe in probe_paths:
+        assert_not_inside_keystore(probe, keystore_dir)
+
+
+def references_isolated_keystore_dir(
+    raw_value: str,
+    *,
+    data_root: Path,
+    keystore_dir: Path,
+    candidate_bases: tuple[Path, ...] = (),
+) -> bool:
+    """Return True if raw_value attempts to reference, traverse, or symlink into keystore/."""
+    try:
+        assert_no_keystore_reference(
+            raw_value,
+            data_root=data_root,
+            keystore_dir=keystore_dir,
+            candidate_bases=candidate_bases,
+        )
+    except KeystoreIsolationError:
+        return True
+    return False
 
 
 def references_isolated_observation_dir(
