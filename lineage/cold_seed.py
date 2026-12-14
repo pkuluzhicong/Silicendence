@@ -28,12 +28,23 @@ class ColdSeedManifest:
     primary_model: str = ""
     mirror_model: str = ""
     note: str = ""
+    spare_model: dict[str, Any] | None = None
+    spare_weights_sha256: str | None = None
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False, indent=2) + "\n"
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ColdSeedManifest:
+        raw_spare = data.get("spare_model")
+        if isinstance(raw_spare, dict):
+            spare_model: dict[str, Any] | None = dict(raw_spare)
+        elif isinstance(raw_spare, str) and raw_spare.strip():
+            spare_model = {"model": raw_spare.strip()}
+        else:
+            spare_model = None
+        raw_weights = data.get("spare_weights_sha256")
+        spare_weights_sha256 = str(raw_weights) if raw_weights is not None else None
         return cls(
             seed_id=str(data["seed_id"]),
             created_at_utc=str(data["created_at_utc"]),
@@ -48,6 +59,8 @@ class ColdSeedManifest:
             primary_model=str(data.get("primary_model", "")),
             mirror_model=str(data.get("mirror_model", "")),
             note=str(data.get("note", "")),
+            spare_model=spare_model,
+            spare_weights_sha256=spare_weights_sha256,
         )
 
 

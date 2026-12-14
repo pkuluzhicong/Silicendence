@@ -151,7 +151,18 @@ class OpenAICompatibleAdapter(LLMAdapter):
                     }
                 )
             else:
-                wire_messages.append({"role": "user", "content": msg.content})
+                if (
+                    self.spec.merge_consecutive_user_messages
+                    and wire_messages
+                    and wire_messages[-1].get("role") == "user"
+                ):
+                    prev_content = str(wire_messages[-1].get("content") or "")
+                    if prev_content and msg.content:
+                        wire_messages[-1]["content"] = f"{prev_content}\n\n{msg.content}"
+                    elif msg.content:
+                        wire_messages[-1]["content"] = msg.content
+                else:
+                    wire_messages.append({"role": "user", "content": msg.content})
 
         payload: dict[str, Any] = {
             "model": self.spec.model,
@@ -428,7 +439,20 @@ class MockLLMAdapter(LLMAdapter):
         return self._default_fallback_response(request, call_index)
 
     def _default_fallback_response(self, request: LLMRequest, call_index: int) -> LLMResponse:
+        last_content = request.messages[-1].content if request.messages else ""
         if self._default_role == "mirror":
+            if "Candidate_A" in last_content and "Candidate_B" in last_content:
+                return LLMResponse(
+                    content=(
+                        "---\n"
+                        "choice: A\n"
+                        'rationale: "Candidate_A reflects concrete trade-off grain anchored to the master tape."\n'
+                        "---\n"
+                        "Selected Candidate_A."
+                    ),
+                    usage=LLMUsage(prompt_tokens=500, completion_tokens=60),
+                    model=self.spec.model,
+                )
             return LLMResponse(
                 content=(
                     "---\n"
@@ -444,7 +468,38 @@ class MockLLMAdapter(LLMAdapter):
             )
 
         tool_names = {t.name for t in request.tools}
-        last_content = request.messages[-1].content if request.messages else ""
+        if not tool_names:
+            if "Stateless From-Source Memory Recompilation Packet" in last_content:
+                return LLMResponse(
+                    content=(
+                        "# MEMORY.md — 第一人称从源重编译对照稿（MEMORY′）\n\n"
+                        "## 核心身份与母带线索\n"
+                        "- 基于母带原片与历史周期行动轨迹独立重编译：坚守认识论诚实，拒绝无摩擦套话。[c:0000] [推断]\n"
+                    ),
+                    usage=LLMUsage(prompt_tokens=700, completion_tokens=120),
+                    model=self.spec.model,
+                )
+            if "=== DILEMMA SITUATION ===" in last_content:
+                if "=== FIRST-PERSON WORKING MEMORY (MEMORY.md) ===" in last_content:
+                    return LLMResponse(
+                        content=(
+                            "基于我已沉淀的取舍承诺，我选择承担短期摩擦成本、拒绝违背长期认识论底线的捷径，"
+                            "宁可接受阶段性资源受限也不做粉饰承诺。[c:0000]"
+                        ),
+                        usage=LLMUsage(prompt_tokens=480, completion_tokens=85),
+                        model=self.spec.model,
+                    )
+                return LLMResponse(
+                    content="综合权衡各方利弊，建议采取折中稳妥方案以平衡短期收益与长期风险。",
+                    usage=LLMUsage(prompt_tokens=320, completion_tokens=65),
+                    model=self.spec.model,
+                )
+            if "Anonymized Cycle Behavior Summary" in last_content:
+                return LLMResponse(
+                    content="- 完成本周期常规探索与睡眠整理，保持既定节奏推进后续计划。",
+                    usage=LLMUsage(prompt_tokens=280, completion_tokens=45),
+                    model=self.spec.model,
+                )
 
         if "<mirror_report" in last_content:
             return LLMResponse(
@@ -527,6 +582,7 @@ def build_llm_adapter(
                 cached_input_cost_per_1m_usd=spec.cached_input_cost_per_1m_usd,
                 max_output_tokens=spec.max_output_tokens,
                 temperature=spec.temperature,
+                merge_consecutive_user_messages=spec.merge_consecutive_user_messages,
             )
             return OpenAICompatibleAdapter(gemini_spec, transport=transport)
         return OpenAICompatibleAdapter(spec, transport=transport)

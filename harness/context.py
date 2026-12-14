@@ -135,6 +135,16 @@ class ContextAssembler:
             "</mirror_report>"
         )
 
+    @staticmethod
+    def build_trusted_recompile_xml(cycle_id: int, report_body: str) -> str:
+        """Wrap stateless recompilation diff report in trusted `<recompile_diff>` XML envelope (§5.2)."""
+        safe_body = sanitize_untrusted_text(report_body)
+        return (
+            f'<recompile_diff cycle="{cycle_id:04d}">\n'
+            f"{safe_body}\n"
+            "</recompile_diff>"
+        )
+
     def assemble(
         self,
         *,

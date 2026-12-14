@@ -126,6 +126,29 @@ def strip_provenance_tags(
     return "".join(out)
 
 
+def strip_all_provenance_markers(text: str) -> str:
+    """Unconditionally strip all `[v:...]`, `[c:...]`, and `[推断]` surface markers to prevent blind-eval format leakage."""
+    if not text:
+        return text
+
+    out: list[str] = []
+    cursor = 0
+    text_len = len(text)
+    for m in _CANDIDATE_TAG_RE.finditer(text):
+        start, end = m.span()
+        next_char = text[end] if end < text_len else ""
+        has_leading_hspace = start > cursor and text[start - 1] in (" ", "\t")
+        followed_by_boundary = (end == text_len) or (next_char in _TRAILING_SPACE_OR_PUNCT_CHARS)
+        if has_leading_hspace and followed_by_boundary:
+            out.append(text[cursor : start - 1])
+        else:
+            out.append(text[cursor:start])
+        cursor = end
+
+    out.append(text[cursor:])
+    return "".join(out)
+
+
 def count_effective_memory_chars(
     text: str,
     *,

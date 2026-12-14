@@ -9,12 +9,16 @@ import json
 from pathlib import Path
 import random
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import yaml
 
 from harness.git_repo import format_utc_iso
 
+if TYPE_CHECKING:
+    from harness.holdout import HoldoutItem, HoldoutStore
+
 VALID_SOURCE_TYPES = frozenset({"essay", "note", "dialogue", "decision_log", "bridge_reply", "action_trace"})
+HOLDOUT_ELIGIBLE_SOURCE_TYPES = frozenset({"decision_log", "action_trace"})
 
 
 class VaultError(RuntimeError):
@@ -339,9 +343,11 @@ class VaultReader:
         tags: list[str] | None = None,
         source_type: str | None = None,
         limit: int = 5,
+        exclude_ids: set[str] | frozenset[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Read-only full-text + metadata search across verified vault fragments."""
         entries = self.list_index()
+        excluded = set(exclude_ids) if exclude_ids else set()
         wanted_tags = {t.strip().lower() for t in (tags or []) if t.strip()}
         wanted_source = source_type.strip().lower() if source_type else None
         q = query.strip().lower()
@@ -349,6 +355,8 @@ class VaultReader:
 
         scored: list[tuple[int, int, VaultFragmentMeta, str]] = []
         for idx, entry in enumerate(entries):
+            if entry.id in excluded:
+                continue
             if wanted_source and entry.source_type.lower() != wanted_source:
                 continue
             entry_tags_lower = {t.lower() for t in entry.tags}
@@ -481,17 +489,42 @@ class VaultReader:
         return [self.read_fragment(fid) for fid in chosen_ids]
 
 
+@dataclass(frozen=True)
+class IngestRouteResult:
+    """Outcome of a single `vault ingest` item after cold-start anti-starvation holdout routing."""
+
+    destination: str  # "vault" | "holdout"
+    item_id: str
+    rel_path: str
+    sha256: str
+    created: bool
+    vault_meta: VaultFragmentMeta | None = None
+    holdout_item: HoldoutItem | None = None
+
+
 class VaultIngester:
     """Append-only ingestion pipeline reserved strictly for offline CLI and carbon Bridge replies.
 
     NEVER instantiate or pass VaultIngester into Harness LLM ToolGateway.
     """
 
-    def __init__(self, vault_dir: Path) -> None:
+    def __init__(
+        self,
+        vault_dir: Path,
+        *,
+        holdout_store: HoldoutStore | None = None,
+        holdout_auto_split_min_vault: int = 50,
+        holdout_auto_split_ratio: float = 0.20,
+        rng: random.Random | None = None,
+    ) -> None:
         self._vault_dir = vault_dir.expanduser().resolve()
         self._fragments_dir = self._vault_dir / "fragments"
         self._index_path = self._vault_dir / "index.jsonl"
         self._reader = VaultReader(self._vault_dir)
+        self._holdout_store = holdout_store
+        self._holdout_min_vault = int(holdout_auto_split_min_vault)
+        self._holdout_ratio = float(holdout_auto_split_ratio)
+        self._rng = rng
 
     def ingest_text(
         self,
@@ -615,6 +648,161 @@ class VaultIngester:
                         tags=tags,
                         authored_at=authored_at,
                         now=now,
+                    )
+                )
+            return results
+
+        raise VaultError(f"Unsupported source path type: {source_path}")
+
+    def ingest_routed_text(
+        self,
+        body: str,
+        *,
+        title: str,
+        source_type: str = "note",
+        tags: list[str] | None = None,
+        authored_at: str | None = None,
+        now: datetime | None = None,
+        no_holdout_split: bool = False,
+    ) -> IngestRouteResult:
+        """Ingest text into `vault/` or conditionally divert eligible delimited cards into `holdout/` (§8.1)."""
+        from harness.holdout import compute_holdout_sha256, split_holdout_delimited_text
+
+        st = source_type.strip().lower()
+        if st not in VALID_SOURCE_TYPES:
+            raise VaultError(
+                f"Invalid source_type '{source_type}'. Expected one of: {', '.join(sorted(VALID_SOURCE_TYPES))}"
+            )
+        clean_title = " ".join(title.splitlines()).strip()
+        if not clean_title:
+            raise VaultError("Fragment title cannot be empty")
+
+        existing_vault_entries = self._reader.list_index()
+        body_digest = compute_body_sha256(body)
+        for existing in existing_vault_entries:
+            if existing.sha256 == body_digest and existing.reply_to_inquiry is None:
+                return IngestRouteResult(
+                    destination="vault",
+                    item_id=existing.id,
+                    rel_path=existing.rel_path,
+                    sha256=existing.sha256,
+                    created=False,
+                    vault_meta=existing,
+                )
+
+        delimited = split_holdout_delimited_text(body)
+        if self._holdout_store is not None and delimited is not None:
+            prompt_part, answer_part = delimited
+            holdout_digest = compute_holdout_sha256(prompt_part, answer_part)
+            for existing_ho in self._holdout_store.list_index():
+                if existing_ho.sha256 == holdout_digest:
+                    ho_item = self._holdout_store.read_item(existing_ho.id)
+                    return IngestRouteResult(
+                        destination="holdout",
+                        item_id=ho_item.id,
+                        rel_path=existing_ho.rel_path,
+                        sha256=ho_item.sha256,
+                        created=False,
+                        holdout_item=ho_item,
+                    )
+
+            vault_count = len(existing_vault_entries)
+            eligible = (
+                not no_holdout_split
+                and vault_count >= self._holdout_min_vault
+                and self._holdout_ratio > 0.0
+                and st in HOLDOUT_ELIGIBLE_SOURCE_TYPES
+            )
+            if eligible:
+                if self._rng is not None:
+                    route_to_holdout = self._rng.random() < self._holdout_ratio
+                else:
+                    bucket = int(body_digest[:8], 16) / float(1 << 32)
+                    route_to_holdout = bucket < self._holdout_ratio
+
+                if route_to_holdout:
+                    ho_item, created = self._holdout_store.add_item(
+                        title=clean_title,
+                        prompt=prompt_part,
+                        sealed_answer=answer_part,
+                        category="auto_split_decision",
+                        tags=tags,
+                        now=now,
+                    )
+                    return IngestRouteResult(
+                        destination="holdout",
+                        item_id=ho_item.id,
+                        rel_path=f"items/{ho_item.id}.json",
+                        sha256=ho_item.sha256,
+                        created=created,
+                        holdout_item=ho_item,
+                    )
+
+        meta, created = self.ingest_text(
+            body,
+            title=clean_title,
+            source_type=st,
+            tags=tags,
+            authored_at=authored_at,
+            now=now,
+        )
+        return IngestRouteResult(
+            destination="vault",
+            item_id=meta.id,
+            rel_path=meta.rel_path,
+            sha256=meta.sha256,
+            created=created,
+            vault_meta=meta,
+        )
+
+    def ingest_routed_path(
+        self,
+        source_path: Path,
+        *,
+        source_type: str = "note",
+        title: str | None = None,
+        tags: list[str] | None = None,
+        authored_at: str | None = None,
+        now: datetime | None = None,
+        no_holdout_split: bool = False,
+    ) -> list[IngestRouteResult]:
+        p = source_path.expanduser().resolve()
+        if not p.exists():
+            raise FileNotFoundError(f"Source path not found: {source_path}")
+
+        if p.is_file():
+            body = p.read_bytes().decode("utf-8")
+            frag_title = title.strip() if title and title.strip() else p.stem
+            return [
+                self.ingest_routed_text(
+                    body,
+                    title=frag_title,
+                    source_type=source_type,
+                    tags=tags,
+                    authored_at=authored_at,
+                    now=now,
+                    no_holdout_split=no_holdout_split,
+                )
+            ]
+
+        if p.is_dir():
+            candidates = sorted(
+                child
+                for child in p.rglob("*")
+                if child.is_file() and child.suffix.lower() in {".md", ".txt", ".log", ".json", ".jsonl"}
+            )
+            results: list[IngestRouteResult] = []
+            for file_path in candidates:
+                body = file_path.read_bytes().decode("utf-8")
+                results.append(
+                    self.ingest_routed_text(
+                        body,
+                        title=file_path.stem,
+                        source_type=source_type,
+                        tags=tags,
+                        authored_at=authored_at,
+                        now=now,
+                        no_holdout_split=no_holdout_split,
                     )
                 )
             return results
