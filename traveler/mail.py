@@ -7,7 +7,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import asyncio
 import base64
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from email import policy
@@ -28,7 +28,13 @@ from harness.context import ContextAssembler
 from harness.git_repo import format_utc_iso
 from harness.sanitizer import sanitize_untrusted_text
 from harness.signer import canonical_json_bytes, ed25519_verify
-from harness.vault_store import assert_not_inside_forbidden_dirs, assert_not_inside_vault
+from harness.vault_store import (
+    KeystoreIsolationError,
+    ObservationIsolationError,
+    VaultWriteForbiddenError,
+    assert_not_inside_forbidden_dirs,
+    assert_not_inside_vault,
+)
 from traveler.home import (
     DIRECTIVE_BEGIN_MARKER,
     DIRECTIVE_END_MARKER,
@@ -40,6 +46,7 @@ logger = logging.getLogger("silicendence.traveler.mail")
 
 VALID_MAIL_DRIVERS = frozenset({"maildir", "api", "smtp_imap"})
 VALID_API_PROVIDERS = frozenset({"resend", "agentmail"})
+MAX_PERSISTED_SEEN_IDS = 2000
 
 _DIRECTIVE_BLOCK_RE = re.compile(
     re.escape(DIRECTIVE_BEGIN_MARKER)
@@ -477,15 +484,119 @@ class ApiMailDriver(MailDriver):
         api_key: str | None = None,
         timeout_s: float = 15.0,
         transport: httpx.AsyncBaseTransport | None = None,
-        seen_ids: set[str] | None = None,
+        seen_ids: Sequence[str] | set[str] | None = None,
+        state_path: Path | None = None,
+        max_seen_ids: int = MAX_PERSISTED_SEEN_IDS,
+        vault_dir: Path | None = None,
+        holdout_dir: Path | None = None,
+        observer_dir: Path | None = None,
+        keystore_dir: Path | None = None,
     ) -> None:
         self.config = config
         self._explicit_api_key = api_key
         self._timeout_s = timeout_s
         self._transport = transport
-        self._seen_ids: set[str] = set(seen_ids) if seen_ids else set()
+        self._max_seen_ids = max(1, int(max_seen_ids))
+        self._vault_dir = vault_dir
+        self._holdout_dir = holdout_dir
+        self._observer_dir = observer_dir
+        self._keystore_dir = keystore_dir
+        self._state_path: Path | None = (
+            self._assert_state_path_isolated(state_path) if state_path is not None else None
+        )
+
+        self._seen_order: list[str] = []
+        self._seen_ids: set[str] = set()
         self._inbox_id: str | None = config.inbox_id
         self._traveler_email: str = config.traveler_email
+
+        if self._state_path is not None and self._state_path.is_file():
+            self._load_state(self._state_path)
+
+        if seen_ids:
+            for item_id in seen_ids:
+                self._record_seen_id(str(item_id))
+
+    def _assert_state_path_isolated(self, target: Path) -> Path:
+        resolved = target.expanduser().resolve(strict=False)
+        if self._vault_dir is not None:
+            assert_not_inside_vault(resolved, self._vault_dir)
+        assert_not_inside_forbidden_dirs(
+            resolved,
+            holdout_dir=self._holdout_dir,
+            observer_dir=self._observer_dir,
+            keystore_dir=self._keystore_dir,
+        )
+        for anc in (resolved, *resolved.parents):
+            name = anc.name
+            if self._vault_dir is None and name == "vault":
+                raise VaultWriteForbiddenError(
+                    f"Forbidden write target '{resolved}': ApiMailDriver state_path must reside outside vault/."
+                )
+            if self._keystore_dir is None and name == "keystore":
+                raise KeystoreIsolationError(
+                    f"Forbidden write target '{resolved}': ApiMailDriver state_path must reside outside keystore/."
+                )
+            if (self._holdout_dir is None and name == "holdout") or (
+                self._observer_dir is None and name == "observer"
+            ):
+                raise ObservationIsolationError(
+                    f"Forbidden write target '{resolved}': ApiMailDriver state_path must reside outside {name}/."
+                )
+        return resolved
+
+    def _record_seen_id(self, msg_id: str) -> bool:
+        if msg_id in self._seen_ids:
+            return False
+        self._seen_ids.add(msg_id)
+        self._seen_order.append(msg_id)
+        if len(self._seen_order) > self._max_seen_ids:
+            overflow = len(self._seen_order) - self._max_seen_ids
+            evicted = self._seen_order[:overflow]
+            self._seen_order = self._seen_order[overflow:]
+            for old_id in evicted:
+                self._seen_ids.discard(old_id)
+        return True
+
+    def _load_state(self, path: Path) -> None:
+        self._assert_state_path_isolated(path)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return
+        raw_seen = raw.get("seen_ids")
+        if isinstance(raw_seen, list):
+            for entry in raw_seen:
+                if entry is not None:
+                    self._record_seen_id(str(entry))
+
+        persisted_inbox_id = str(raw["inbox_id"]).strip() if raw.get("inbox_id") else None
+        persisted_email = str(raw["traveler_email"]).strip() if raw.get("traveler_email") else ""
+
+        if not self.config.inbox_id and persisted_inbox_id:
+            self._inbox_id = persisted_inbox_id
+            if persisted_email:
+                self._traveler_email = persisted_email
+        elif self.config.inbox_id and self.config.inbox_id == persisted_inbox_id and persisted_email:
+            self._traveler_email = persisted_email
+        elif not self._traveler_email and persisted_email:
+            self._traveler_email = persisted_email
+
+    def _save_state(self) -> None:
+        if self._state_path is None:
+            return
+        resolved = self._assert_state_path_isolated(self._state_path)
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": "silicendence-mail-api-state-v1",
+            "api_provider": self.config.api_provider,
+            "inbox_id": self._inbox_id,
+            "traveler_email": self._traveler_email,
+            "seen_ids": list(self._seen_order),
+        }
+        tmp_path = resolved.with_name(f"{resolved.name}.tmp")
+        self._assert_state_path_isolated(tmp_path)
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp_path.replace(resolved)
 
     def _resolve_api_key(self) -> str:
         if self._explicit_api_key:
@@ -506,8 +617,15 @@ class ApiMailDriver(MailDriver):
         """Provision or bind a dedicated inbox via AgentMail-style REST API when `inbox_id` is unset."""
         provider = self.config.api_provider.strip().lower()
         if provider != "agentmail":
+            changed = False
             if not self._traveler_email:
                 self._traveler_email = f"{username_hint}@{self.config.sender_domain}"
+                changed = True
+            if not self._inbox_id:
+                self._inbox_id = self._traveler_email
+                changed = True
+            if changed:
+                self._save_state()
             return {"inbox_id": self._inbox_id or self._traveler_email, "email": self._traveler_email}
 
         if self._inbox_id:
@@ -525,6 +643,7 @@ class ApiMailDriver(MailDriver):
         data = resp.json()
         self._inbox_id = str(data.get("inbox_id") or data.get("id") or f"{username_hint}@{self.config.sender_domain}")
         self._traveler_email = str(data.get("email") or self._inbox_id)
+        self._save_state()
         return {"inbox_id": self._inbox_id, "email": self._traveler_email}
 
     async def fetch_unread(self) -> list[InboundEmail]:
@@ -544,13 +663,14 @@ class ApiMailDriver(MailDriver):
         data = resp.json()
         raw_items = data.get("data") or data.get("messages") or (data if isinstance(data, list) else [])
         out: list[InboundEmail] = []
+        added_new = False
         for idx, item in enumerate(raw_items):
             if not isinstance(item, dict):
                 continue
             msg_id = str(item.get("id") or item.get("message_id") or f"api-msg-{idx + 1}")
-            if msg_id in self._seen_ids:
+            if not self._record_seen_id(msg_id):
                 continue
-            self._seen_ids.add(msg_id)
+            added_new = True
             to_field = item.get("to")
             to_str = to_field[0] if isinstance(to_field, list) and to_field else str(to_field or self._traveler_email)
             out.append(
@@ -563,6 +683,8 @@ class ApiMailDriver(MailDriver):
                     received_at_utc=str(item.get("created_at") or item.get("timestamp") or format_utc_iso()),
                 )
             )
+        if added_new:
+            self._save_state()
         return out
 
     async def send_email(self, email: OutboundEmail, *, now: datetime | None = None) -> dict[str, Any]:
@@ -732,6 +854,7 @@ def build_mail_driver(
     config: MailConfig,
     *,
     default_maildir_root: Path,
+    api_state_path: Path | None = None,
     vault_dir: Path | None = None,
     holdout_dir: Path | None = None,
     observer_dir: Path | None = None,
@@ -752,7 +875,20 @@ def build_mail_driver(
             keystore_dir=keystore_dir,
         )
     if drv == "api":
-        return ApiMailDriver(config, transport=transport)
+        resolved_state_path = (
+            api_state_path
+            if api_state_path is not None
+            else (default_maildir_root.expanduser().resolve().parent / "instance" / "mail_api_state.json")
+        )
+        return ApiMailDriver(
+            config,
+            transport=transport,
+            state_path=resolved_state_path,
+            vault_dir=vault_dir,
+            holdout_dir=holdout_dir,
+            observer_dir=observer_dir,
+            keystore_dir=keystore_dir,
+        )
     if drv == "smtp_imap":
         return SmtpImapMailDriver(config)
     raise MailError(f"Unsupported mail driver: {config.driver}")

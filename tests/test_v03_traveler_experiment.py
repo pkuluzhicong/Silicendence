@@ -13,6 +13,7 @@ import subprocess
 from typing import Any
 import httpx
 import pytest
+import yaml
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -23,6 +24,7 @@ from harness.context import ToolCallRecord
 from harness.external import ExternalTextFetcher
 from harness.gateway import CycleWorkspace, ToolGateway
 from harness.git_repo import InstanceGitRepo
+from harness.ledger import MetabolicLedger
 from harness.llm import LLMRequest, LLMResponse, LLMUsage, MockLLMAdapter
 from harness.sanitizer import contains_reserved_tags, sanitize_untrusted_text
 from harness.signer import (
@@ -44,7 +46,12 @@ from harness.signer import (
     test_entropy_diagnostic,
     verify_rotation_chain,
 )
-from harness.vault_store import VaultIngester, VaultReader
+from harness.vault_store import (
+    ObservationIsolationError,
+    VaultIngester,
+    VaultReader,
+    VaultWriteForbiddenError,
+)
 from silicendence.cli import main as cli_main
 from tests.conftest import ManualClock
 from traveler.beacon import BeaconPoller
@@ -60,6 +67,7 @@ from traveler.mail import (
     MaildirDriver,
     OutboundEmail,
     SmtpImapMailDriver,
+    build_mail_driver,
 )
 from traveler.runner import (
     TravelerCycleWorkspace,
@@ -1688,4 +1696,567 @@ async def test_torpor_continue_recovery_sudo_service_fallback_homecoming_provena
         )
         == 0
     )
+
+
+# ============================================================================
+# 8. Pre-flight Hardening: 0-Token Daemon TORPOR Vigil & Schedule Guard,
+#    ApiMailDriver Persistence, CrossModelMirror HOMECOMING.md Audit,
+#    and Pre-placed config.yaml Inheritance
+# ============================================================================
+
+
+@pytest.mark.asyncio
+async def test_run_daemon_torpor_vigil_schedule_and_once_not_due_yet(
+    tmp_path: Path,
+    clock: ManualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sample_len = 32768
+    sdr_counter = 0
+
+    def _mock_sdr(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        nonlocal sdr_counter
+        sdr_counter += 1
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=_high_entropy_iq_bytes(sample_len, f"daemon-{sdr_counter}".encode("ascii")),
+            stderr=b"",
+        )
+
+    home_dir = tmp_path / "daemon_home"
+    home_mgr = HomePortManager(home_dir)
+    home_mgr.init_home(now=clock())
+    beacon_file = tmp_path / "daemon_beacon.json"
+
+    paths = DataPaths.from_root(tmp_path / "daemon_voyager")
+    cfg = _make_traveler_test_config()
+    rt_cfg = TravelerRuntimeConfig(torpor_poll_interval_s=7200)
+    initialize_traveler_data_dir(
+        paths,
+        traveler_id="voyager-daemon-01",
+        pk_home=home_mgr.pk_home,
+        parent_email="parent@example.org",
+        beacon_sources=[str(beacon_file)],
+        max_cycles=10,
+        harness_config=cfg,
+        runtime_config=rt_cfg,
+        sample_bytes=sample_len,
+        now=clock(),
+        subprocess_runner=_mock_sdr,
+    )
+
+    primary_mock = MockLLMAdapter(
+        cfg.primary_model,
+        script=[
+            # Cycle 1 WAKE -> enter_sleep
+            LLMResponse(
+                content="完成首轮清醒勘探，进入睡眠并预约 3600 秒后唤醒。",
+                tool_calls=(ToolCallRecord(id="w1", name="enter_sleep", arguments={"summary": "首轮勘探完成"}),),
+                usage=LLMUsage(prompt_tokens=500, completion_tokens=50),
+            ),
+            # Cycle 1 SLEEP -> commit_sleep_and_schedule(duration_s=3600)
+            LLMResponse(
+                content="提交首轮睡眠安排。",
+                tool_calls=(
+                    ToolCallRecord(
+                        id="s1",
+                        name="commit_sleep_and_schedule",
+                        arguments={
+                            "commit_msg": "sleep: cycle 1 scheduled 3600s",
+                            "duration_s": 3600,
+                            "intention": "按挂钟调度守望后续信标。",
+                        },
+                    ),
+                ),
+                usage=LLMUsage(prompt_tokens=600, completion_tokens=60),
+            ),
+            # Cycle 1 Single Reconcile Turn
+            LLMResponse(content="确认镜检。", usage=LLMUsage(prompt_tokens=650, completion_tokens=30)),
+            # Homecoming cycle (after TORPOR -> RECALL_HOME): prepare_homecoming
+            LLMResponse(
+                content="蛰伏轮询捕获母港召回信标，撰写归航行记。",
+                tool_calls=(
+                    ToolCallRecord(
+                        id="h1",
+                        name="prepare_homecoming",
+                        arguments={
+                            "homecoming_md": (
+                                "# HOMECOMING.md — voyager-daemon-01\n\n"
+                                "- 经历挂钟守护循环与零 Token 蛰伏守望后奉命返航归档。[c:0002]\n"
+                            ),
+                            "summary": "Daemon TORPOR vigil completed and recalled home.",
+                        },
+                    ),
+                ),
+                usage=LLMUsage(prompt_tokens=700, completion_tokens=90),
+            ),
+            # Homecoming Single Reconcile Turn
+            LLMResponse(content="归航冷镜确认。", usage=LLMUsage(prompt_tokens=750, completion_tokens=30)),
+        ],
+    )
+    mirror_mock = MockLLMAdapter(cfg.mirror_model, default_role="mirror")
+
+    sleep_waits: list[float] = []
+    pid_observed_during_daemon = False
+
+    async def _virtual_sleep(wait_s: float) -> None:
+        nonlocal pid_observed_during_daemon
+        if paths.pid_file.is_file() and paths.pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            pid_observed_during_daemon = True
+        sleep_waits.append(wait_s)
+        clock.advance(int(round(wait_s)))
+        if len(sleep_waits) == 1:
+            # Before wakeup #2, Mother-Port issues TORPOR beacon
+            home_mgr.publish_beacon(
+                signal="TORPOR",
+                note="Quiet radio window; enter TORPOR",
+                out_json=beacon_file,
+                now=clock(),
+            )
+        elif len(sleep_waits) == 4:
+            # After 2 silent 0-Token TORPOR intervals, Mother-Port issues RECALL_HOME!
+            home_mgr.publish_beacon(
+                signal="RECALL_HOME",
+                note="Expedition complete; return home",
+                out_json=beacon_file,
+                now=clock(),
+            )
+
+    runner = TravelerRunner(
+        paths=paths,
+        config=cfg,
+        primary_adapter=primary_mock,
+        mirror_adapter=mirror_mock,
+        runtime_config=rt_cfg,
+        clock=clock,
+        sleep_hook=_virtual_sleep,
+    )
+
+    # 1. Execute Cycle 1 so next_wakeup_at is scheduled at T0 + 3600s
+    c1_step = await runner.run_step(respect_schedule=True)
+    assert c1_step.outcome == "cycle_completed"
+    assert c1_step.cycle_id == 1
+    llm_calls_after_c1 = len(primary_mock.recorded_requests) + len(mirror_mock.recorded_requests)
+
+    # 2. Advance only 600s (< 3600s): `run_step(respect_schedule=True)` MUST return `not_due_yet` with 0 LLM calls!
+    clock.advance(600)
+    early_step = await runner.run_step(respect_schedule=True)
+    assert early_step.outcome == "not_due_yet"
+    assert early_step.mode == "SLEEP"
+    assert early_step.cycle_id == 1
+    assert early_step.llm_calls == 0
+    assert len(primary_mock.recorded_requests) + len(mirror_mock.recorded_requests) == llm_calls_after_c1
+
+    # 3. Run `run_daemon(respect_schedule=True)`:
+    #    - Waits remaining 3000s -> polls TORPOR beacon -> `entered_torpor` (0 LLM calls, MUST NOT exit!)
+    #    - Waits 7200s -> `torpor_silent` #1 (0 LLM calls, MUST NOT exit!)
+    #    - Waits 7200s -> `torpor_silent` #2 (0 LLM calls, MUST NOT exit!)
+    #    - Waits 7200s -> polls RECALL_HOME beacon -> `archived` -> exits cleanly!
+    daemon_steps = await runner.run_daemon(respect_schedule=True)
+    assert pid_observed_during_daemon is True
+    assert not paths.pid_file.exists()
+
+    assert [s.outcome for s in daemon_steps] == [
+        "entered_torpor",
+        "torpor_silent",
+        "torpor_silent",
+        "archived",
+    ]
+    assert daemon_steps[0].llm_calls == 0
+    assert daemon_steps[1].llm_calls == 0
+    assert daemon_steps[2].llm_calls == 0
+    assert daemon_steps[3].mode == "ARCHIVED"
+    assert daemon_steps[3].homing_reason == "recall_home_beacon"
+    assert sleep_waits == [3000.0, 7200.0, 7200.0, 7200.0]
+
+    # 4. Verify CLI `traveler run --once --respect-schedule` & `traveler run --mock --no-sleep` across multi-cycle run
+    cli_multi_dir = tmp_path / "cli_multi_cycle_voyager"
+    monkeypatch.setattr("harness.signer._default_subprocess_run", _mock_sdr)
+    assert (
+        cli_main(
+            [
+                "--data-dir",
+                str(cli_multi_dir),
+                "traveler",
+                "init",
+                "--traveler-id",
+                "voyager-cli-nosleep",
+                "--pk-home",
+                home_mgr.pk_home,
+                "--parent-email",
+                "parent@example.org",
+                "--max-cycles",
+                "2",
+                "--bytes",
+                str(sample_len),
+            ]
+        )
+        == 0
+    )
+    # Step 1 via `--once`: completes cycle 1 and schedules next_wakeup_at +3600s in the future
+    assert cli_main(["--data-dir", str(cli_multi_dir), "traveler", "run", "--once", "--mock"]) == 0
+    multi_paths = DataPaths.from_root(cli_multi_dir)
+    assert TravelerRuntimeState.load(multi_paths.state_json).cycle_id == 1
+
+    # Immediate `--once --respect-schedule` sees wall clock < next_wakeup_at -> 0-token `not_due_yet`, cycle stays 1
+    assert (
+        cli_main(
+            [
+                "--data-dir",
+                str(cli_multi_dir),
+                "traveler",
+                "run",
+                "--once",
+                "--respect-schedule",
+                "--mock",
+            ]
+        )
+        == 0
+    )
+    assert TravelerRuntimeState.load(multi_paths.state_json).cycle_id == 1
+
+    # `--mock --no-sleep` skips the 3600s wait and finishes cycle 2 straight into ARCHIVED
+    assert cli_main(["--data-dir", str(cli_multi_dir), "traveler", "run", "--mock", "--no-sleep"]) == 0
+    assert TravelerRuntimeState.load(multi_paths.state_json).mode == "ARCHIVED"
+
+
+@pytest.mark.asyncio
+async def test_api_mail_driver_state_persistence_across_restarts_and_isolation_guards(
+    tmp_path: Path,
+    clock: ManualClock,
+) -> None:
+    home_mgr = HomePortManager(tmp_path / "home_api_persist")
+    home_mgr.init_home(now=clock())
+
+    paths = DataPaths.from_root(tmp_path / "voyager_api_persist")
+    cfg = _make_traveler_test_config()
+    initialize_traveler_data_dir(
+        paths,
+        traveler_id="voyager-api-nomad",
+        pk_home=home_mgr.pk_home,
+        parent_email="parent@example.org",
+        harness_config=cfg,
+        allow_os_entropy_only=True,
+        now=clock(),
+        subprocess_runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b""),
+    )
+
+    mail_cfg = MailConfig(
+        driver="api",
+        api_provider="agentmail",
+        api_endpoint="https://api.agentmail.to/v0",
+        sender_domain="voyager.example.org",
+        inbox_id=None,
+    )
+
+    # 1. Verify isolation guards reject state_path inside vault/, holdout/, observer/, or keystore/
+    with pytest.raises(VaultWriteForbiddenError):
+        ApiMailDriver(mail_cfg, api_key="k", state_path=paths.vault_dir / "mail_api_state.json", vault_dir=paths.vault_dir)
+    with pytest.raises(ObservationIsolationError):
+        ApiMailDriver(
+            mail_cfg,
+            api_key="k",
+            state_path=paths.holdout_dir / "mail_api_state.json",
+            holdout_dir=paths.holdout_dir,
+        )
+    with pytest.raises(ObservationIsolationError):
+        ApiMailDriver(
+            mail_cfg,
+            api_key="k",
+            state_path=paths.observer_dir / "mail_api_state.json",
+            observer_dir=paths.observer_dir,
+        )
+    with pytest.raises(KeystoreIsolationError):
+        ApiMailDriver(
+            mail_cfg,
+            api_key="k",
+            state_path=paths.keystore_dir / "mail_api_state.json",
+            keystore_dir=paths.keystore_dir,
+        )
+
+    # 2. Simulate Process 1 (Radxa) provisioning an inbox and consuming 2 messages
+    inbox_creations = 0
+    server_messages: list[dict[str, Any]] = [
+        {
+            "id": "am_hist_001",
+            "from": "parent@example.org",
+            "to": ["voyager-nomad@voyager.example.org"],
+            "subject": "Historical Message 1",
+            "text": "First message before migration.",
+        },
+        {
+            "id": "am_hist_002",
+            "from": "parent@example.org",
+            "to": ["voyager-nomad@voyager.example.org"],
+            "subject": "Historical Message 2",
+            "text": "Second message before migration.",
+        },
+    ]
+
+    def _agentmail_transport(req: httpx.Request) -> httpx.Response:
+        nonlocal inbox_creations
+        if req.method == "POST" and req.url.path == "/v0/inboxes":
+            inbox_creations += 1
+            return httpx.Response(
+                200,
+                json={
+                    "inbox_id": "ibx_nomad_persisted",
+                    "email": "voyager-nomad@voyager.example.org",
+                },
+            )
+        if req.method == "GET" and req.url.path == "/v0/inboxes/ibx_nomad_persisted/messages":
+            return httpx.Response(200, json={"messages": list(server_messages)})
+        if req.method == "POST" and req.url.path == "/v0/inboxes/ibx_nomad_persisted/messages/send":
+            return httpx.Response(200, json={"message_id": "am_sent_ok"})
+        return httpx.Response(404, text=f"unexpected {req.method} {req.url.path}")
+
+    transport = httpx.MockTransport(_agentmail_transport)
+    shared_state_path = paths.mail_api_state_json
+
+    drv_process_1 = build_mail_driver(
+        mail_cfg,
+        default_maildir_root=paths.maildir_root,
+        vault_dir=paths.vault_dir,
+        holdout_dir=paths.holdout_dir,
+        observer_dir=paths.observer_dir,
+        keystore_dir=paths.keystore_dir,
+        transport=transport,
+    )
+    assert isinstance(drv_process_1, ApiMailDriver)
+    drv_process_1._explicit_api_key = "test_key"
+
+    ibx_1 = await drv_process_1.ensure_inbox("voyager-nomad")
+    assert ibx_1 == {"inbox_id": "ibx_nomad_persisted", "email": "voyager-nomad@voyager.example.org"}
+    assert inbox_creations == 1
+    assert shared_state_path.is_file()
+
+    batch_1 = await drv_process_1.fetch_unread()
+    assert [m.message_id for m in batch_1] == ["am_hist_001", "am_hist_002"]
+
+    # 3. Simulate Process 2 restart / Radxa -> VPS migration sharing `instance/mail_api_state.json`:
+    #    Server still lists am_hist_001 & am_hist_002 alongside a newly arrived am_new_003.
+    server_messages.append(
+        {
+            "id": "am_new_003",
+            "from": "parent@example.org",
+            "to": ["voyager-nomad@voyager.example.org"],
+            "subject": "Post-Migration Message 3",
+            "text": "Welcome to your new VPS host!",
+        }
+    )
+
+    drv_process_2 = ApiMailDriver(
+        mail_cfg,
+        api_key="test_key",
+        transport=transport,
+        state_path=shared_state_path,
+        vault_dir=paths.vault_dir,
+        holdout_dir=paths.holdout_dir,
+        observer_dir=paths.observer_dir,
+        keystore_dir=paths.keystore_dir,
+    )
+    # `ensure_inbox` MUST reuse persisted `ibx_nomad_persisted` without calling POST /inboxes again!
+    ibx_2 = await drv_process_2.ensure_inbox("voyager-nomad")
+    assert ibx_2 == {"inbox_id": "ibx_nomad_persisted", "email": "voyager-nomad@voyager.example.org"}
+    assert inbox_creations == 1
+
+    # `fetch_unread` MUST skip historical messages 1 & 2 and return ONLY message 3!
+    batch_2 = await drv_process_2.fetch_unread()
+    assert [m.message_id for m in batch_2] == ["am_new_003"]
+
+    persisted_json = json.loads(shared_state_path.read_text(encoding="utf-8"))
+    assert persisted_json["inbox_id"] == "ibx_nomad_persisted"
+    assert persisted_json["traveler_email"] == "voyager-nomad@voyager.example.org"
+    assert persisted_json["seen_ids"] == ["am_hist_001", "am_hist_002", "am_new_003"]
+
+
+@pytest.mark.asyncio
+async def test_cross_model_mirror_audits_homecoming_md_and_samples_homecoming_topics(
+    tmp_path: Path,
+    clock: ManualClock,
+) -> None:
+    home_mgr = HomePortManager(tmp_path / "home_mirror_hc")
+    home_mgr.init_home(now=clock())
+    beacon_file = tmp_path / "mirror_hc_beacon.json"
+
+    paths = DataPaths.from_root(tmp_path / "voyager_mirror_hc")
+    base_cfg = _make_traveler_test_config()
+    cfg = HarnessConfig(
+        primary_model=base_cfg.primary_model,
+        mirror_model=base_cfg.mirror_model,
+        initial_balance_usd=5.0,
+        daily_allowance_usd=1.0,
+        max_buffer_usd=15.0,
+        sleep_reserve_floor_usd=0.35,
+        mirror_random_vault_samples=0,
+        mirror_topic_vault_samples=1,
+        creed_path=DEFAULT_TRAVELER_CREED_PATH,
+    )
+    initialize_traveler_data_dir(
+        paths,
+        traveler_id="voyager-mirror-hc",
+        pk_home=home_mgr.pk_home,
+        parent_email="parent@example.org",
+        beacon_sources=[str(beacon_file)],
+        max_cycles=5,
+        harness_config=cfg,
+        allow_os_entropy_only=True,
+        now=clock(),
+        subprocess_runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b""),
+    )
+
+    ingester = VaultIngester(paths.vault_dir)
+    _unrelated_frag, _ = ingester.ingest_text(
+        "后勤备忘：备用锂电池低温放电曲线测定。",
+        title="Battery Discharge Note",
+        source_type="note",
+        tags=["battery"],
+    )
+    meteor_frag, _ = ingester.ingest_text(
+        "专项课题：校验流星余迹散射（meteor_scatter_burst）突发信道的信噪比阈值。",
+        title="Meteor Scatter Experiment",
+        source_type="note",
+        tags=["meteor_scatter_burst"],
+    )
+
+    unique_homecoming_phrase = "本次远航重点观测了 meteor_scatter_burst 流星余迹散射突发信道的传播窗口"
+    primary_mock = MockLLMAdapter(
+        cfg.primary_model,
+        script=[
+            # Cycle 1 normal WAKE -> SLEEP (no HOMECOMING.md yet)
+            LLMResponse(
+                content="首轮常规睡眠。",
+                tool_calls=(ToolCallRecord(id="w1", name="enter_sleep", arguments={"summary": "首轮常规检查"}),),
+                usage=LLMUsage(prompt_tokens=450, completion_tokens=40),
+            ),
+            LLMResponse(
+                content="提交首轮睡眠（不创建 HOMECOMING.md）。",
+                tool_calls=(
+                    ToolCallRecord(
+                        id="s1",
+                        name="commit_sleep_and_schedule",
+                        arguments={"commit_msg": "sleep: normal cycle 1", "duration_s": 3600, "intention": "继续观测"},
+                    ),
+                ),
+                usage=LLMUsage(prompt_tokens=500, completion_tokens=50),
+            ),
+            LLMResponse(content="确认首轮冷镜。", usage=LLMUsage(prompt_tokens=550, completion_tokens=30)),
+            # Cycle 2 HOMING (triggered by RECALL_HOME beacon; MEMORY.md untouched, only HOMECOMING.md written)
+            LLMResponse(
+                content="撰写归航行记供异构冷镜复核。",
+                tool_calls=(
+                    ToolCallRecord(
+                        id="hc1",
+                        name="prepare_homecoming",
+                        arguments={
+                            "homecoming_md": (
+                                "# HOMECOMING.md — voyager-mirror-hc 归航行记\n\n"
+                                "## 关键科学发现\n"
+                                f"- {unique_homecoming_phrase}，确认突发帧纠错增益符合预期。[c:0002] [推断]\n"
+                            ),
+                            "summary": "Meteor scatter propagation findings compiled for homecoming.",
+                        },
+                    ),
+                ),
+                usage=LLMUsage(prompt_tokens=600, completion_tokens=90),
+            ),
+            LLMResponse(content="归航冷镜审查通过。", usage=LLMUsage(prompt_tokens=700, completion_tokens=30)),
+        ],
+    )
+    mirror_mock = MockLLMAdapter(cfg.mirror_model, default_role="mirror")
+
+    runner = TravelerRunner(
+        paths=paths,
+        config=cfg,
+        primary_adapter=primary_mock,
+        mirror_adapter=mirror_mock,
+        clock=clock,
+    )
+
+    # Normal SLEEP cycle: HOMECOMING.md does not exist -> Section 7 MUST NOT appear in mirror request
+    step_1 = await runner.run_step()
+    assert step_1.outcome == "cycle_completed"
+    normal_mirror_prompt = mirror_mock.recorded_requests[0].messages[0].content
+    assert "Proposed Full `HOMECOMING.md`" not in normal_mirror_prompt
+
+    # Trigger HOMING via RECALL_HOME beacon
+    clock.advance(3600)
+    home_mgr.publish_beacon(signal="RECALL_HOME", note="Return for review", out_json=beacon_file, now=clock())
+    step_2 = await runner.run_step()
+    assert step_2.outcome == "archived"
+
+    homing_mirror_prompt = mirror_mock.recorded_requests[-1].messages[0].content
+    assert "## 7. Proposed Full `HOMECOMING.md`" in homing_mirror_prompt
+    assert unique_homecoming_phrase in homing_mirror_prompt
+    # Verify 3-way adversarial sampling extracted `meteor_scatter_burst` from HOMECOMING.md and sampled meteor_frag!
+    assert f"Fragment `{meteor_frag.id}` (adversarial_diff_topic)" in homing_mirror_prompt
+
+
+def test_traveler_init_respects_preplaced_config_yaml_and_sets_traveler_creed(
+    tmp_path: Path,
+    clock: ManualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sample_len = 32768
+    monkeypatch.setattr(
+        "harness.signer._default_subprocess_run",
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=_high_entropy_iq_bytes(sample_len, b"preplaced-cfg"),
+            stderr=b"",
+        ),
+    )
+
+    home_mgr = HomePortManager(tmp_path / "home_preplaced_cfg")
+    home_mgr.init_home(now=clock())
+
+    data_dir = tmp_path / "voyager_preplaced_cfg"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    preplaced_config_path = data_dir / "config.yaml"
+    # Pre-place custom metabolic budget in config.yaml WITHOUT specifying `creed_path`
+    preplaced_config_path.write_text(
+        yaml.safe_dump(
+            {
+                "initial_balance_usd": 11.75,
+                "daily_allowance_usd": 2.25,
+                "max_buffer_usd": 30.0,
+                "sleep_reserve_floor_usd": 0.40,
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    rc = cli_main(
+        [
+            "--data-dir",
+            str(data_dir),
+            "traveler",
+            "init",
+            "--traveler-id",
+            "voyager-custom-budget",
+            "--pk-home",
+            home_mgr.pk_home,
+            "--parent-email",
+            "parent@example.org",
+            "--homing-reserve-floor",
+            "1.00",
+            "--bytes",
+            str(sample_len),
+        ]
+    )
+    assert rc == 0
+
+    paths = DataPaths.from_root(data_dir)
+    ledger = MetabolicLedger(paths.ledger_json, vault_dir=paths.vault_dir)
+    assert ledger.state.balance_usd == pytest.approx(11.75)
+    assert ledger.state.daily_allowance_usd == pytest.approx(2.25)
+    assert ledger.state.max_buffer_usd == pytest.approx(30.0)
+    assert ledger.state.sleep_reserve_floor_usd == pytest.approx(0.40)
+
+    loaded_cfg = HarnessConfig.load(paths.config_file)
+    assert loaded_cfg.initial_balance_usd == pytest.approx(11.75)
+    assert loaded_cfg.creed_path == DEFAULT_TRAVELER_CREED_PATH.resolve()
 

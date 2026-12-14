@@ -4,13 +4,16 @@ Permission Gateway, 0-Token TORPOR Sentinel Micro-Wake, Return-Ticket Reserve Fl
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
+import asyncio
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import os
 from pathlib import Path
 import random
+import signal
 import subprocess
 from typing import Any
 import httpx
@@ -1309,9 +1312,23 @@ def initialize_traveler_data_dir(
     subprocess_runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
 ) -> tuple[TravelerCharter, GenesisReceipt, dict[str, str]]:
     """Initialize Traveler `$SILICENDENCE_DATA_DIR`, mint dual-entropy genesis keypair in `keystore/`, and lock Charter."""
-    base_cfg = harness_config or HarnessConfig(creed_path=DEFAULT_TRAVELER_CREED_PATH)
+    update_preplaced_config_creed = False
+    if harness_config is not None:
+        base_cfg = harness_config
+    elif paths.config_file.is_file():
+        raw_cfg_data = yaml.safe_load(paths.config_file.read_text(encoding="utf-8")) or {}
+        if not isinstance(raw_cfg_data, dict):
+            raise ValueError(f"Expected YAML mapping in {paths.config_file}")
+        loaded_cfg = HarnessConfig.load(paths.config_file)
+        if not raw_cfg_data.get("creed_path"):
+            base_cfg = replace(loaded_cfg, creed_path=DEFAULT_TRAVELER_CREED_PATH)
+            update_preplaced_config_creed = True
+        else:
+            base_cfg = loaded_cfg
+    else:
+        base_cfg = HarnessConfig(creed_path=DEFAULT_TRAVELER_CREED_PATH)
     base_cfg.validate()
-    rt_cfg = runtime_config or TravelerRuntimeConfig()
+    rt_cfg = runtime_config or TravelerRuntimeConfig(creed_path=base_cfg.creed_path)
     rt_cfg.validate()
 
     now_dt = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
@@ -1369,6 +1386,14 @@ def initialize_traveler_data_dir(
         paths.instance_dir.mkdir(parents=True, exist_ok=True)
         paths.frontier_md.write_text(INITIAL_TRAVELER_FRONTIER_TEMPLATE, encoding="utf-8")
 
+    if update_preplaced_config_creed:
+        cfg_tmp = paths.config_file.with_name(f"{paths.config_file.name}.tmp")
+        cfg_tmp.write_text(
+            yaml.safe_dump(base_cfg.to_yaml_dict(), sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
+        cfg_tmp.replace(paths.config_file)
+
     init_info = initialize_data_dir(paths, config=base_cfg, now=now_dt)
 
     if not paths.traveler_charter_json.exists():
@@ -1410,7 +1435,7 @@ def initialize_traveler_data_dir(
 
 @dataclass(frozen=True)
 class TravelerStepResult:
-    """Outcome of a single Traveler step (`cycle_completed`, `torpor_silent`, `entered_torpor`, or `archived`)."""
+    """Outcome of a single Traveler step (`cycle_completed`, `torpor_silent`, `entered_torpor`, `not_due_yet`, or `archived`)."""
 
     outcome: str
     mode: str
@@ -1445,6 +1470,7 @@ class TravelerRunner:
         beacon_transport: httpx.AsyncBaseTransport | None = None,
         dropoff_transport: httpx.AsyncBaseTransport | None = None,
         clock: Callable[[], datetime] | None = None,
+        sleep_hook: Callable[[float], Awaitable[None]] | None = None,
         rng: random.Random | None = None,
     ) -> None:
         config.validate()
@@ -1460,6 +1486,7 @@ class TravelerRunner:
         self.primary_adapter = primary_adapter
         self.mirror_adapter = mirror_adapter
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.sleep_hook = sleep_hook
         self.rng = rng
         self.dropoff_transport = dropoff_transport
 
@@ -1480,6 +1507,7 @@ class TravelerRunner:
         self.mail_driver = mail_driver or build_mail_driver(
             self.runtime_config.mail,
             default_maildir_root=paths.maildir_root,
+            api_state_path=paths.mail_api_state_json,
             vault_dir=paths.vault_dir,
             holdout_dir=paths.holdout_dir,
             observer_dir=paths.observer_dir,
@@ -1607,9 +1635,26 @@ class TravelerRunner:
             f"{mail_block}"
         )
 
-    async def run_step(self, *, wake_trigger: str | None = None) -> TravelerStepResult:
+    def _is_deterministic_homing_due(self, state: TravelerRuntimeState, now_dt: datetime) -> bool:
+        """Return True if max_cycles, return_deadline_utc, or homing_reserve_floor_usd demands immediate HOMING."""
+        if state.cycle_id >= self.charter.max_cycles:
+            return True
+        if now_dt >= parse_utc_iso(self.charter.return_deadline_utc):
+            return True
+        if self.ledger.preview_balance(now_dt) <= self.charter.homing_reserve_floor_usd:
+            return True
+        return False
+
+    async def run_step(
+        self,
+        *,
+        wake_trigger: str | None = None,
+        respect_schedule: bool = False,
+    ) -> TravelerStepResult:
         """Execute one deterministic Traveler step:
         - If `ARCHIVED`: no-op (0 LLM calls).
+        - If `respect_schedule=True`, no deterministic homing condition is due, and `now < next_wakeup_at`:
+          return `not_due_yet` with **0 LLM calls**.
         - Pre-wake 0-Token check: poll homing beacons & signed `HOME DIRECTIVE` mail blocks.
         - If in `TORPOR` (or newly receiving `TORPOR` beacon) without `CONTINUE` / `RECALL_HOME` / homing floor:
           remain in silent `TORPOR` with **0 LLM calls**.
@@ -1635,6 +1680,25 @@ class TravelerRunner:
 
         self._recover_uncommitted_crash_if_needed(state)
         step_start_dt = self._now()
+
+        if (
+            respect_schedule
+            and not self._is_deterministic_homing_due(state, step_start_dt)
+            and step_start_dt < parse_utc_iso(state.next_wakeup_at)
+        ):
+            return TravelerStepResult(
+                outcome="not_due_yet",
+                mode=state.mode,
+                cycle_id=state.cycle_id,
+                llm_calls=0,
+                final_balance_usd=self.ledger.preview_balance(step_start_dt),
+                parent_contact_email=state.parent_contact_email,
+                last_beacon_seq=state.last_beacon_seq,
+                last_directive_seq=state.last_directive_seq,
+                homing_reason=state.homing_reason,
+                homecoming_bundle_path=Path(state.homecoming_bundle_path) if state.homecoming_bundle_path else None,
+            )
+
         self.ledger.settle(now=step_start_dt, real_api_cost_usd=0.0, cycle_id=state.cycle_id + 1)
 
         # =====================================================================
@@ -2704,6 +2768,109 @@ class TravelerRunner:
             results.append(step)
             if step.mode in ("ARCHIVED", "TORPOR"):
                 break
+        return results
+
+    async def run_daemon(
+        self,
+        *,
+        max_steps: int | None = None,
+        respect_schedule: bool = True,
+        sleep_hook: Callable[[float], Awaitable[None]] | None = None,
+    ) -> list[TravelerStepResult]:
+        """0-Token deterministic Traveler daemon loop:
+        - Writes `self.paths.pid_file` and listens for `SIGUSR1` early wakeup (degrading gracefully if unsupported).
+        - Loops until `state.mode == 'ARCHIVED'` or `max_steps` is reached.
+        - NEVER exits on `TORPOR`: continues 0-Token scheduled sentinel polling until `CONTINUE`, `RECALL_HOME`,
+          or return deadline triggers homecoming into `ARCHIVED`.
+        """
+        effective_sleep_hook = sleep_hook or self.sleep_hook
+        wakeup_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def _on_sigusr1() -> None:
+            wakeup_event.set()
+
+        installed_sig = False
+        try:
+            loop.add_signal_handler(signal.SIGUSR1, _on_sigusr1)
+            installed_sig = True
+        except (NotImplementedError, RuntimeError, ValueError, OSError):
+            installed_sig = False
+
+        self.paths.pid_file.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        results: list[TravelerStepResult] = []
+        stalled_no_sleep_torpor_polls = 0
+        try:
+            while max_steps is None or len(results) < max_steps:
+                self.ledger = MetabolicLedger(self.paths.ledger_json, vault_dir=self.paths.vault_dir)
+                state = TravelerRuntimeState.load(self.paths.state_json)
+                if state.mode == "ARCHIVED":
+                    break
+
+                self._recover_uncommitted_crash_if_needed(state)
+                now_dt = self._now()
+
+                if respect_schedule:
+                    if self._is_deterministic_homing_due(state, now_dt):
+                        wait_s = 0.0
+                    else:
+                        wake_target = min(
+                            parse_utc_iso(state.next_wakeup_at),
+                            parse_utc_iso(self.charter.return_deadline_utc),
+                        )
+                        wait_s = max(0.0, (wake_target - now_dt).total_seconds())
+
+                    if wait_s > 0.0 and not wakeup_event.is_set():
+                        if effective_sleep_hook is not None:
+                            sleep_task = asyncio.create_task(effective_sleep_hook(wait_s))
+                            sig_task = asyncio.create_task(wakeup_event.wait())
+                            done, pending = await asyncio.wait(
+                                {sleep_task, sig_task},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            for p_task in pending:
+                                p_task.cancel()
+                            if pending:
+                                await asyncio.gather(*pending, return_exceptions=True)
+                            if sleep_task in done and not sleep_task.cancelled():
+                                exc = sleep_task.exception()
+                                if exc is not None:
+                                    raise exc
+                        else:
+                            try:
+                                await asyncio.wait_for(wakeup_event.wait(), timeout=wait_s)
+                            except asyncio.TimeoutError:
+                                pass
+
+                wakeup_event.clear()
+                step_before_dt = self._now()
+                step = await self.run_step()
+                step_after_dt = self._now()
+                results.append(step)
+
+                if step.mode == "ARCHIVED":
+                    break
+
+                if not respect_schedule and max_steps is None:
+                    if step.outcome == "torpor_silent" and (step_after_dt - step_before_dt).total_seconds() < 1.0:
+                        stalled_no_sleep_torpor_polls += 1
+                        if stalled_no_sleep_torpor_polls >= 64:
+                            logger.warning(
+                                "Exiting tight-loop run_daemon(respect_schedule=False, max_steps=None) after %d "
+                                "stalled TORPOR polls with no clock advancement.",
+                                stalled_no_sleep_torpor_polls,
+                            )
+                            break
+                    else:
+                        stalled_no_sleep_torpor_polls = 0
+        finally:
+            if installed_sig:
+                try:
+                    loop.remove_signal_handler(signal.SIGUSR1)
+                except Exception:
+                    pass
+            self.paths.pid_file.unlink(missing_ok=True)
         return results
 
 

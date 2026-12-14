@@ -508,12 +508,31 @@ class CrossModelMirror:
         if not git_diff:
             git_diff = "(No git diff in MEMORY.md or FRONTIER.md relative to HEAD.)"
 
+        current_homecoming = ""
+        if self.paths.homecoming_md.is_file():
+            assert_not_inside_forbidden_dirs(
+                self.paths.homecoming_md,
+                holdout_dir=self.paths.holdout_dir,
+                observer_dir=self.paths.observer_dir,
+                keystore_dir=self.paths.keystore_dir,
+            )
+            current_homecoming = self.paths.homecoming_md.read_text(encoding="utf-8")
+
+        topic_diff_input = memory_only_diff
+        if current_homecoming.strip():
+            homecoming_added_diff = "\n".join(f"+ {ln}" for ln in current_homecoming.splitlines())
+            topic_diff_input = (
+                f"{memory_only_diff}\n{homecoming_added_diff}".strip()
+                if memory_only_diff
+                else homecoming_added_diff
+            )
+
         coverage_path = self.paths.mirrors_coverage_json
         coverage = load_mirror_coverage(coverage_path)
 
         sampled_fragments, sample_origins = self.sample_adversarial_three_way(
             referenced_ids=workspace.referenced_vault_ids,
-            memory_git_diff=memory_only_diff,
+            memory_git_diff=topic_diff_input,
             coverage=coverage,
         )
         vault_packet = self._format_vault_samples(sampled_fragments, sample_origins)
@@ -545,6 +564,11 @@ class CrossModelMirror:
             f"## 6. Proposed Full `FRONTIER.md`\n"
             f"{sanitize_untrusted_text(current_frontier)}\n"
         )
+        if current_homecoming.strip():
+            review_user_message += (
+                f"\n## 7. Proposed Full `HOMECOMING.md`\n"
+                f"{sanitize_untrusted_text(current_homecoming)}\n"
+            )
 
         request = LLMRequest(
             system_prompt=self._mirror_system_prompt,

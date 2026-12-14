@@ -418,7 +418,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run Traveler lifecycle loop (WAKE, SLEEP, 0-Token TORPOR, and Homecoming Archival).",
     )
     t_run_p.add_argument("--once", action="store_true", help="Execute a single Traveler step/cycle and exit.")
-    t_run_p.add_argument("--max-steps", type=int, default=100, help="Maximum steps before exiting (default: 100).")
+    t_run_p.add_argument(
+        "--respect-schedule",
+        action="store_true",
+        help="With --once, return `not_due_yet` (0 LLM calls) when `next_wakeup_at` has not arrived yet.",
+    )
+    t_run_p.add_argument(
+        "--no-sleep",
+        action="store_true",
+        help="Skip wall-clock schedule sleeps in daemon mode (for offline `--mock` simulation runs).",
+    )
+    t_run_p.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Maximum steps before exiting (default: None, run until ARCHIVED).",
+    )
     t_run_p.add_argument("--mock", action="store_true", help="Use offline deterministic MockLLMAdapter.")
 
     t_rot_p = traveler_sub.add_parser(
@@ -1046,13 +1061,18 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             mirror_adapter=mirror,
         )
         if args.once:
-            step = _run_async(runner.run_step())
+            step = _run_async(runner.run_step(respect_schedule=bool(args.respect_schedule)))
             print(
                 f"Traveler step: outcome={step.outcome}, mode={step.mode}, "
                 f"cycle={step.cycle_id}, llm_calls={step.llm_calls}, balance=${step.final_balance_usd:.2f}"
             )
             return 0
-        steps = _run_async(runner.run_until_archived(max_steps=args.max_steps))
+        steps = _run_async(
+            runner.run_daemon(
+                max_steps=args.max_steps,
+                respect_schedule=not bool(args.no_sleep),
+            )
+        )
         last = steps[-1] if steps else None
         if last is not None:
             print(

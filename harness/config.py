@@ -178,6 +178,10 @@ class DataPaths:
         return self.instance_dir / "state.json"
 
     @property
+    def mail_api_state_json(self) -> Path:
+        return self.instance_dir / "mail_api_state.json"
+
+    @property
     def pid_file(self) -> Path:
         return self.instance_dir / ".harness.pid"
 
