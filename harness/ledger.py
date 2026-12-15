@@ -159,6 +159,19 @@ class MetabolicLedger:
             self.save()
         return self.state.balance_usd
 
+    def reconcile_onchain_balance(self, onchain_usdc: float, *, now: datetime | None = None) -> float:
+        """Calibrate `state.balance_usd` to real on-chain Base USDC balance and persist `instance/ledger.json`."""
+        if onchain_usdc < 0:
+            raise ValueError("onchain_usdc must be non-negative")
+        now_utc = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
+        calibrated = float(onchain_usdc)
+        self.state.balance_usd = calibrated
+        if calibrated > self.state.max_buffer_usd:
+            self.state.max_buffer_usd = calibrated
+        self.state.last_settled_at = format_utc_iso(now_utc)
+        self.save()
+        return self.state.balance_usd
+
     def rolling_24h_burn_usd(self, now: datetime | None = None) -> float:
         now_utc = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
         total = 0.0

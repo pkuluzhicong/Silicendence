@@ -106,6 +106,10 @@ class DataPaths:
         return self.keystore_dir / "active_ed25519.key"
 
     @property
+    def keystore_active_evm_key(self) -> Path:
+        return self.keystore_dir / "active_evm.key"
+
+    @property
     def keystore_genesis_receipt(self) -> Path:
         return self.keystore_dir / "genesis_receipt.json"
 
@@ -174,6 +178,10 @@ class DataPaths:
         return self.instance_dir / "ledger.json"
 
     @property
+    def x402_receipts_jsonl(self) -> Path:
+        return self.instance_dir / "x402_receipts.jsonl"
+
+    @property
     def state_json(self) -> Path:
         return self.instance_dir / "state.json"
 
@@ -212,10 +220,15 @@ def infer_model_family(provider: str, model: str, explicit_family: str | None = 
         fam = explicit_family.strip().lower()
     else:
         m = model.strip().lower()
+        m_tail = m.split("/", 1)[-1]
         p = provider.strip().lower()
-        if "claude" in m or p == "anthropic":
+        if "claude" in m or p in ("anthropic", "x402_anthropic"):
             fam = "claude"
-        elif any(m.startswith(prefix) for prefix in ("gpt-", "gpt4", "gpt5", "o1", "o3", "o4", "chatgpt")):
+        elif any(
+            candidate.startswith(prefix)
+            for candidate in (m, m_tail)
+            for prefix in ("gpt-", "gpt4", "gpt5", "o1", "o3", "o4", "chatgpt")
+        ):
             fam = "gpt"
         elif "gemini" in m or p == "gemini":
             fam = "gemini"
@@ -335,6 +348,36 @@ def default_mirror_model() -> ModelSpec:
     )
 
 
+def default_x402_primary_model() -> ModelSpec:
+    return ModelSpec(
+        provider="x402_anthropic",
+        model="anthropic/claude-sonnet-4.5",
+        family="claude",
+        base_url="https://blockrun.ai/api",
+        api_key_env=None,
+        input_cost_per_1m_usd=3.0,
+        output_cost_per_1m_usd=15.0,
+        cached_input_cost_per_1m_usd=0.30,
+        max_output_tokens=4096,
+        temperature=0.2,
+    )
+
+
+def default_x402_mirror_model() -> ModelSpec:
+    return ModelSpec(
+        provider="x402_openai",
+        model="openai/gpt-4.1",
+        family="gpt",
+        base_url="https://blockrun.ai/api/v1",
+        api_key_env=None,
+        input_cost_per_1m_usd=2.0,
+        output_cost_per_1m_usd=8.0,
+        cached_input_cost_per_1m_usd=0.50,
+        max_output_tokens=3072,
+        temperature=0.1,
+    )
+
+
 @dataclass(frozen=True)
 class HarnessConfig:
     """Deterministic physical limits, metabolic parameters, and model specifications."""
@@ -376,6 +419,13 @@ class HarnessConfig:
     recompile_interval_k: int = 10
     recompile_max_source_chars: int = 48000
 
+    # x402 v2 Base native USDC gasless endowment parameters (TRAVELER_EXPERIMENT.md §2.3)
+    x402_network: str = "eip155:8453"
+    x402_asset_address: str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+    x402_rpc_url: str = "https://mainnet.base.org"
+    max_x402_payment_per_call_usd: float = 0.50
+    x402_sync_onchain_balance: bool = True
+
     creed_path: Path = DEFAULT_CREED_PATH
 
     def validate(self) -> None:
@@ -406,6 +456,14 @@ class HarnessConfig:
             raise ValueError("mirror vault sample counts must be non-negative")
         if self.discrimination_interval_n < 0:
             raise ValueError("discrimination_interval_n must be non-negative")
+        if not str(self.x402_network).strip():
+            raise ValueError("x402_network cannot be empty")
+        if not str(self.x402_asset_address).strip():
+            raise ValueError("x402_asset_address cannot be empty")
+        if not str(self.x402_rpc_url).strip():
+            raise ValueError("x402_rpc_url cannot be empty")
+        if self.max_x402_payment_per_call_usd <= 0:
+            raise ValueError("max_x402_payment_per_call_usd must be positive")
 
     def to_yaml_dict(self) -> dict[str, Any]:
         raw = asdict(self)
@@ -450,6 +508,14 @@ class HarnessConfig:
             holdout_auto_split_ratio=float(data.get("holdout_auto_split_ratio", 0.20)),
             recompile_interval_k=int(data.get("recompile_interval_k", 10)),
             recompile_max_source_chars=int(data.get("recompile_max_source_chars", 48000)),
+            x402_network=str(data.get("x402_network", "eip155:8453")).strip() or "eip155:8453",
+            x402_asset_address=(
+                str(data.get("x402_asset_address", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")).strip()
+                or "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+            ),
+            x402_rpc_url=str(data.get("x402_rpc_url", "https://mainnet.base.org")).strip() or "https://mainnet.base.org",
+            max_x402_payment_per_call_usd=float(data.get("max_x402_payment_per_call_usd", 0.50)),
+            x402_sync_onchain_balance=bool(data.get("x402_sync_onchain_balance", True)),
             creed_path=creed_path,
         )
         cfg.validate()

@@ -20,7 +20,13 @@ import httpx
 import yaml
 
 from bridge.service import BridgeService
-from harness.config import DEFAULT_TRAVELER_CREED_PATH, DataPaths, HarnessConfig
+from harness.config import (
+    DEFAULT_TRAVELER_CREED_PATH,
+    DataPaths,
+    HarnessConfig,
+    default_x402_mirror_model,
+    default_x402_primary_model,
+)
 from harness.context import ContextAssembler, ToolCallRecord, TurnMessage
 from harness.external import ExternalFetchError, ExternalTextFetcher
 from harness.gateway import (
@@ -36,7 +42,7 @@ from harness.gateway import (
 )
 from harness.git_repo import InstanceGitRepo, format_utc_iso, initialize_data_dir
 from harness.ledger import MetabolicLedger, parse_utc_iso
-from harness.llm import LLMAdapter, LLMRequest, LLMUsage, ToolSpec, compute_usage_cost_usd
+from harness.llm import LLMAdapter, LLMRequest, LLMUsage, MockLLMAdapter, ToolSpec, compute_usage_cost_usd
 from harness.loop import _estimate_text_tokens, _one_line, _update_context_watermark
 from harness.mirror import CrossModelMirror
 from harness.provenance import count_effective_memory_chars, validate_memory_provenance
@@ -50,12 +56,14 @@ from harness.signer import (
     DEFAULT_SDR_SAMPLE_RATE_HZ,
     GenesisReceipt,
     decode_pubkey,
+    get_payment_wallet_address,
     initialize_genesis_keystore,
     inspect_signer_transparency,
     load_genesis_receipt,
     sign_detached_payload,
 )
 from harness.somatic import SomaticReadings
+from harness.x402 import query_base_usdc_balance, summarize_x402_receipts
 from harness.vault_store import (
     KeystoreIsolationError,
     ObservationIsolationError,
@@ -1300,6 +1308,7 @@ def initialize_traveler_data_dir(
     dropoff_url: str | None = None,
     harness_config: HarnessConfig | None = None,
     runtime_config: TravelerRuntimeConfig | None = None,
+    use_x402: bool = False,
     frequency_hz: int = DEFAULT_SDR_FREQ_HZ,
     sample_rate_hz: int = DEFAULT_SDR_SAMPLE_RATE_HZ,
     gain_db: float = DEFAULT_SDR_GAIN_DB,
@@ -1320,11 +1329,27 @@ def initialize_traveler_data_dir(
         if not isinstance(raw_cfg_data, dict):
             raise ValueError(f"Expected YAML mapping in {paths.config_file}")
         loaded_cfg = HarnessConfig.load(paths.config_file)
-        if not raw_cfg_data.get("creed_path"):
+        if use_x402:
+            base_cfg = replace(
+                loaded_cfg,
+                primary_model=default_x402_primary_model(),
+                mirror_model=default_x402_mirror_model(),
+                daily_allowance_usd=0.0,
+                creed_path=loaded_cfg.creed_path if raw_cfg_data.get("creed_path") else DEFAULT_TRAVELER_CREED_PATH,
+            )
+            update_preplaced_config_creed = True
+        elif not raw_cfg_data.get("creed_path"):
             base_cfg = replace(loaded_cfg, creed_path=DEFAULT_TRAVELER_CREED_PATH)
             update_preplaced_config_creed = True
         else:
             base_cfg = loaded_cfg
+    elif use_x402:
+        base_cfg = HarnessConfig(
+            primary_model=default_x402_primary_model(),
+            mirror_model=default_x402_mirror_model(),
+            daily_allowance_usd=0.0,
+            creed_path=DEFAULT_TRAVELER_CREED_PATH,
+        )
     else:
         base_cfg = HarnessConfig(creed_path=DEFAULT_TRAVELER_CREED_PATH)
     base_cfg.validate()
@@ -1469,6 +1494,7 @@ class TravelerRunner:
         external_fetcher: ExternalTextFetcher | None = None,
         beacon_transport: httpx.AsyncBaseTransport | None = None,
         dropoff_transport: httpx.AsyncBaseTransport | None = None,
+        rpc_transport: httpx.AsyncBaseTransport | None = None,
         clock: Callable[[], datetime] | None = None,
         sleep_hook: Callable[[float], Awaitable[None]] | None = None,
         rng: random.Random | None = None,
@@ -1489,11 +1515,27 @@ class TravelerRunner:
         self.sleep_hook = sleep_hook
         self.rng = rng
         self.dropoff_transport = dropoff_transport
+        self.rpc_transport = rpc_transport
+        self._active_cycle_id: int = 0
 
         self.vault_reader = VaultReader(paths.vault_dir)
         self.bridge = BridgeService(paths)
         self.git_repo = InstanceGitRepo(paths.instance_dir)
         self.ledger = MetabolicLedger(paths.ledger_json, vault_dir=paths.vault_dir)
+
+        for adapter in (self.primary_adapter, self.mirror_adapter):
+            x402_cli = getattr(adapter, "x402_client", None)
+            if x402_cli is not None:
+                x402_cli.bind_runtime_context(
+                    keystore_dir=self.paths.keystore_dir,
+                    receipts_log_path=self.paths.x402_receipts_jsonl,
+                    available_balance_getter=lambda: self.ledger.preview_balance(self._now()),
+                    cycle_id_getter=lambda: self._active_cycle_id,
+                    clock=self._now,
+                    vault_dir=self.paths.vault_dir,
+                    holdout_dir=self.paths.holdout_dir,
+                    observer_dir=self.paths.observer_dir,
+                )
 
         static_prefix = build_traveler_static_prefix(self.charter, self.runtime_config.creed_path)
         self.context_assembler = ContextAssembler.from_static_prefix(static_prefix)
@@ -1635,6 +1677,44 @@ class TravelerRunner:
             f"{mail_block}"
         )
 
+    def _uses_x402_provider(self) -> bool:
+        return (
+            self.config.primary_model.provider.strip().lower().startswith("x402")
+            or self.config.mirror_model.provider.strip().lower().startswith("x402")
+            or hasattr(self.primary_adapter, "x402_client")
+            or hasattr(self.mirror_adapter, "x402_client")
+        )
+
+    def _should_sync_onchain_balance(self) -> bool:
+        if not self.config.x402_sync_onchain_balance or not self._uses_x402_provider():
+            return False
+        both_mock = isinstance(self.primary_adapter, MockLLMAdapter) and isinstance(
+            self.mirror_adapter, MockLLMAdapter
+        )
+        return (not both_mock) or (self.rpc_transport is not None)
+
+    async def _reconcile_onchain_balance_if_enabled(self, now_dt: datetime) -> float | None:
+        """0-Token Base JSON-RPC `USDC.balanceOf` reconciliation with graceful local-ledger fallback."""
+        if not self._should_sync_onchain_balance():
+            return None
+        try:
+            wallet_addr = get_payment_wallet_address(self.paths.keystore_dir)
+            onchain = await query_base_usdc_balance(
+                wallet_addr,
+                rpc_url=self.config.x402_rpc_url,
+                asset_address=self.config.x402_asset_address,
+                timeout_s=self.config.external_fetch_timeout_s,
+                transport=self.rpc_transport,
+            )
+            return self.ledger.reconcile_onchain_balance(onchain.balance_usdc, now=now_dt)
+        except Exception as exc:
+            logger.warning(
+                "0-Token Base USDC RPC balance query failed (%s); falling back to local MetabolicLedger ($%.4f).",
+                exc,
+                self.ledger.preview_balance(now_dt),
+            )
+            return None
+
     def _is_deterministic_homing_due(self, state: TravelerRuntimeState, now_dt: datetime) -> bool:
         """Return True if max_cycles, return_deadline_utc, or homing_reserve_floor_usd demands immediate HOMING."""
         if state.cycle_id >= self.charter.max_cycles:
@@ -1702,8 +1782,10 @@ class TravelerRunner:
         self.ledger.settle(now=step_start_dt, real_api_cost_usd=0.0, cycle_id=state.cycle_id + 1)
 
         # =====================================================================
-        # Phase 0: 0-Token Deterministic Beacon & Signed Email Directive Polling
+        # Phase 0: 0-Token On-Chain USDC Reconciliation, Beacon & Mail Polling
         # =====================================================================
+        await self._reconcile_onchain_balance_if_enabled(step_start_dt)
+
         trusted_startup_envelopes: list[str] = []
         beacon_signal_received: str | None = None
         directive_recall_received = False
@@ -1817,6 +1899,7 @@ class TravelerRunner:
         # Preparing Active Cycle (either Normal WAKE or Direct HOMING)
         # =====================================================================
         cycle_id = state.cycle_id + 1
+        self._active_cycle_id = cycle_id
         self.paths.cycles_dir.mkdir(parents=True, exist_ok=True)
         cycle_log_path = self.paths.cycles_dir / f"cycle-{cycle_id:04d}.jsonl"
 
@@ -2663,6 +2746,12 @@ class TravelerRunner:
         memory_text = self.paths.memory_md.read_text(encoding="utf-8") if self.paths.memory_md.exists() else ""
         frontier_text = self.paths.frontier_md.read_text(encoding="utf-8") if self.paths.frontier_md.exists() else ""
         receipt_obj = load_genesis_receipt(self.paths.keystore_dir)
+        x402_summary = summarize_x402_receipts(
+            self.paths.x402_receipts_jsonl,
+            default_network=self.config.x402_network,
+            default_asset=self.config.x402_asset_address,
+            keystore_dir=self.paths.keystore_dir,
+        )
 
         core_bundle = build_unsigned_homecoming_core(
             traveler_id=self.charter.traveler_id,
@@ -2685,6 +2774,8 @@ class TravelerRunner:
             },
             genesis_receipt=receipt_obj.to_sanitized_dict(),
             delivered_to_email=state.parent_contact_email,
+            payment_wallet_address=receipt_obj.payment_wallet_address,
+            x402_settlement_summary=x402_summary,
         )
         unsigned_bundle, signing_bytes = finalize_unsigned_homecoming_bundle(core_bundle)
         sig_b64, _ = sign_detached_payload(self.paths.keystore_dir, signing_bytes)
@@ -2706,6 +2797,8 @@ class TravelerRunner:
             f"- Final Cycle        : {cycle_id}\n"
             f"- Genesis Pubkey     : {receipt_obj.genesis_pubkey}\n"
             f"- Active Pubkey      : {receipt_obj.active_pubkey} (epoch={receipt_obj.active_epoch})\n"
+            f"- Payment Wallet     : {receipt_obj.payment_wallet_address or '(none)'} ({receipt_obj.payment_network})\n"
+            f"- x402 Settlements   : {x402_summary['total_settlements']} call(s), ${x402_summary['total_spent_usdc']:.4f} USDC\n"
             f"- Final Git Commit   : {final_git_sha}\n"
             f"- Bundle Digest      : {signed_bundle['bundle_digest_sha256']}\n\n"
             "Verify offline with:\n"
@@ -2885,6 +2978,12 @@ def collect_traveler_status(paths: DataPaths) -> dict[str, Any]:
     ledger = MetabolicLedger(paths.ledger_json, vault_dir=paths.vault_dir)
     receipt = load_genesis_receipt(paths.keystore_dir)
     repo = InstanceGitRepo(paths.instance_dir)
+    x402_summary = summarize_x402_receipts(
+        paths.x402_receipts_jsonl,
+        default_network=receipt.payment_network,
+        default_asset=receipt.payment_asset,
+        keystore_dir=paths.keystore_dir,
+    )
 
     return {
         "data_dir": str(paths.root),
@@ -2899,6 +2998,10 @@ def collect_traveler_status(paths: DataPaths) -> dict[str, Any]:
             "active_pubkey": receipt.active_pubkey,
             "active_epoch": receipt.active_epoch,
             "rotation_hops": len(receipt.rotation_chain),
+            "payment_wallet_address": receipt.payment_wallet_address,
+            "payment_network": receipt.payment_network,
+            "payment_asset": receipt.payment_asset,
+            "payment_key_epoch": receipt.payment_key_epoch,
             "rtl_sdr_used": receipt.entropy_receipt.rtl_sdr_used,
             "hwrng_detected": receipt.entropy_receipt.hwrng_detected,
             "shannon_entropy_bits": receipt.entropy_receipt.shannon_entropy_bits,
@@ -2921,5 +3024,6 @@ def collect_traveler_status(paths: DataPaths) -> dict[str, Any]:
             "daily_allowance_usd": ledger.state.daily_allowance_usd,
             "homing_reserve_floor_usd": charter.homing_reserve_floor_usd,
             "sleep_reserve_floor_usd": ledger.state.sleep_reserve_floor_usd,
+            "x402_settlements": x402_summary,
         },
     }

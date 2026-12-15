@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
+from eth_account import Account
 
 from harness.git_repo import format_utc_iso
 from harness.vault_store import KeystoreIsolationError
@@ -32,8 +33,13 @@ from harness.vault_store import KeystoreIsolationError
 logger = logging.getLogger("silicendence.signer")
 
 GENESIS_HKDF_SALT = b"silicendence-ed25519-genesis-v1"
+X402_EVM_HKDF_SALT = b"silicendence-secp256k1-x402-v1"
 KEYSTORE_RECEIPT_VERSION = "silicendence-keystore-v1"
 ROTATION_CERT_VERSION = "silicendence-rotation-v1"
+
+DEFAULT_PAYMENT_NETWORK = "eip155:8453"
+DEFAULT_PAYMENT_ASSET = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+SECP256K1_CURVE_ORDER = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
 
 DEFAULT_SDR_FREQ_HZ = 446_500_000  # Quiet blank frequency just above PMR446 (matches 70cm antenna VSWR)
 DEFAULT_SDR_SAMPLE_RATE_HZ = 2_048_000
@@ -51,6 +57,8 @@ _HEX_64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _HEX_128_RE = re.compile(r"^[0-9a-fA-F]{128}$")
 
 ACTIVE_KEY_FILENAME = "active_ed25519.key"
+ACTIVE_EVM_KEY_FILENAME = "active_evm.key"
+RETIRED_KEYS_DIRNAME = "retired"
 GENESIS_RECEIPT_FILENAME = "genesis_receipt.json"
 
 
@@ -325,6 +333,10 @@ class GenesisReceipt:
     entropy_receipt: EntropyReceipt
     rotation_chain: tuple[RotationCertificate, ...] = field(default_factory=tuple)
     last_rotation_entropy_receipt: EntropyReceipt | None = None
+    payment_wallet_address: str = ""
+    payment_network: str = DEFAULT_PAYMENT_NETWORK
+    payment_asset: str = DEFAULT_PAYMENT_ASSET
+    payment_key_epoch: int = 0
 
     def to_sanitized_dict(self) -> dict[str, Any]:
         return {
@@ -335,6 +347,10 @@ class GenesisReceipt:
             "active_pubkey": self.active_pubkey,
             "active_epoch": int(self.active_epoch),
             "signer_code_sha256": self.signer_code_sha256,
+            "payment_wallet_address": self.payment_wallet_address,
+            "payment_network": self.payment_network,
+            "payment_asset": self.payment_asset,
+            "payment_key_epoch": int(self.payment_key_epoch),
             "entropy_receipt": self.entropy_receipt.to_dict(),
             "rotation_chain": [cert.to_dict() for cert in self.rotation_chain],
             "last_rotation_entropy_receipt": (
@@ -362,6 +378,10 @@ class GenesisReceipt:
             last_rotation_entropy_receipt=(
                 EntropyReceipt.from_dict(dict(raw_last_ent)) if isinstance(raw_last_ent, dict) else None
             ),
+            payment_wallet_address=str(data.get("payment_wallet_address") or ""),
+            payment_network=str(data.get("payment_network") or DEFAULT_PAYMENT_NETWORK),
+            payment_asset=str(data.get("payment_asset") or DEFAULT_PAYMENT_ASSET),
+            payment_key_epoch=int(data.get("payment_key_epoch", 0)),
         )
 
 
@@ -754,10 +774,9 @@ def _extract_sdr_digest_with_service_courtesy(
                 )
 
 
-def _extract_dual_entropy_and_derive_seed(
+def _extract_dual_entropy_ikm(
     *,
     entity_id: str,
-    hkdf_info_bytes: bytes,
     frequency_hz: int = DEFAULT_SDR_FREQ_HZ,
     sample_rate_hz: int = DEFAULT_SDR_SAMPLE_RATE_HZ,
     gain_db: float = DEFAULT_SDR_GAIN_DB,
@@ -768,13 +787,12 @@ def _extract_dual_entropy_and_derive_seed(
     hwrng_current_path: Path = DEFAULT_HWRNG_CURRENT,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
 ) -> tuple[bytearray, EntropyReceipt]:
-    """Extract OS/HWRNG + RTL-SDR physical entropy, derive 32-byte Ed25519 seed via HKDF-SHA256, and wipe IKM."""
+    """Extract raw `ikm = os_entropy || sdr_digest` from a single physical capture and wipe intermediate buffers."""
     if not entity_id.strip():
         raise ValueError("entity_id cannot be empty")
 
     os_buf = bytearray()
     sdr_digest = bytearray()
-    ikm_buf = bytearray()
     try:
         os_buf, hwrng_detected, hwrng_driver, hwrng_bytes = _extract_os_and_hwrng_entropy(
             hwrng_device_path=hwrng_device_path,
@@ -815,17 +833,10 @@ def _extract_dual_entropy_and_derive_seed(
         if paused_svc is not None and svc_rec is None and len(recovered_tracker) >= 2:
             svc_rec = recovered_tracker[-1]
 
+        ikm_buf = bytearray()
         ikm_buf.extend(os_buf)
         if rtl_used and sdr_digest:
             ikm_buf.extend(sdr_digest)
-
-        hkdf = HKDF(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=GENESIS_HKDF_SALT,
-            info=hkdf_info_bytes,
-        )
-        seed_32 = bytearray(hkdf.derive(bytes(ikm_buf)))
 
         receipt = EntropyReceipt(
             os_urandom_bytes=32,
@@ -844,10 +855,84 @@ def _extract_dual_entropy_and_derive_seed(
             allow_os_entropy_only=bool(allow_os_entropy_only),
             degraded_reason=degraded_reason,
         )
-        return seed_32, receipt
+        return ikm_buf, receipt
     finally:
         secure_zero_buffer(os_buf)
         secure_zero_buffer(sdr_digest)
+
+
+def _derive_ed25519_seed_from_ikm(ikm_buf: bytes | bytearray, *, hkdf_info_bytes: bytes) -> bytearray:
+    hkdf = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=GENESIS_HKDF_SALT,
+        info=hkdf_info_bytes,
+    )
+    return bytearray(hkdf.derive(bytes(ikm_buf)))
+
+
+def _derive_secp256k1_evm_key_from_ikm(
+    ikm_buf: bytes | bytearray,
+    *,
+    entity_id: str,
+    payment_epoch: int = 0,
+) -> tuple[bytearray, str]:
+    """Derive domain-separated 32-byte secp256k1 EVM private key + EIP-55 checksum address via HKDF-SHA256.
+
+    Re-derives with an appended counter suffix in the astronomical (`< 2^-127`) event of zero or curve-order overflow.
+    """
+    base_info = f"{entity_id}:payment-{int(payment_epoch)}".encode("utf-8")
+    for counter in range(256):
+        info_bytes = base_info if counter == 0 else (base_info + f":retry-{counter}".encode("utf-8"))
+        hkdf = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=X402_EVM_HKDF_SALT,
+            info=info_bytes,
+        )
+        candidate = bytearray(hkdf.derive(bytes(ikm_buf)))
+        scalar = int.from_bytes(candidate, "big")
+        if 1 <= scalar < SECP256K1_CURVE_ORDER:
+            acct = Account.from_key(bytes(candidate))
+            checksum_address = str(acct.address)
+            del acct
+            return candidate, checksum_address
+        secure_zero_buffer(candidate)
+    raise SignerError("Exhausted HKDF counter attempts deriving valid secp256k1 private key")
+
+
+def _extract_dual_entropy_and_derive_seed(
+    *,
+    entity_id: str,
+    hkdf_info_bytes: bytes,
+    frequency_hz: int = DEFAULT_SDR_FREQ_HZ,
+    sample_rate_hz: int = DEFAULT_SDR_SAMPLE_RATE_HZ,
+    gain_db: float = DEFAULT_SDR_GAIN_DB,
+    sample_bytes: int = DEFAULT_SDR_SAMPLE_BYTES,
+    pause_systemd_service: str | None = None,
+    allow_os_entropy_only: bool = False,
+    hwrng_device_path: Path = DEFAULT_HWRNG_DEVICE,
+    hwrng_current_path: Path = DEFAULT_HWRNG_CURRENT,
+    subprocess_runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+) -> tuple[bytearray, EntropyReceipt]:
+    """Extract OS/HWRNG + RTL-SDR physical entropy, derive 32-byte Ed25519 seed via HKDF-SHA256, and wipe IKM."""
+    ikm_buf = bytearray()
+    try:
+        ikm_buf, receipt = _extract_dual_entropy_ikm(
+            entity_id=entity_id,
+            frequency_hz=frequency_hz,
+            sample_rate_hz=sample_rate_hz,
+            gain_db=gain_db,
+            sample_bytes=sample_bytes,
+            pause_systemd_service=pause_systemd_service,
+            allow_os_entropy_only=allow_os_entropy_only,
+            hwrng_device_path=hwrng_device_path,
+            hwrng_current_path=hwrng_current_path,
+            subprocess_runner=subprocess_runner,
+        )
+        seed_32 = _derive_ed25519_seed_from_ikm(ikm_buf, hkdf_info_bytes=hkdf_info_bytes)
+        return seed_32, receipt
+    finally:
         secure_zero_buffer(ikm_buf)
 
 
@@ -943,13 +1028,14 @@ def initialize_genesis_keystore(
     hwrng_current_path: Path = DEFAULT_HWRNG_CURRENT,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
 ) -> GenesisReceipt:
-    """Mint sovereign Ed25519 genesis keypair `(pk_0, sk_0)` from dual physical entropy into `keystore/`."""
+    """Mint sovereign Ed25519 identity keypair + secp256k1 EVM payment keypair from the same dual-entropy capture."""
     clean_entity = entity_id.strip()
     if not clean_entity:
         raise ValueError("entity_id cannot be empty")
 
     ks_dir = _ensure_keystore_dir(keystore_dir, instance_dir=instance_dir)
     key_path = ks_dir / ACTIVE_KEY_FILENAME
+    evm_key_path = ks_dir / ACTIVE_EVM_KEY_FILENAME
     receipt_path = ks_dir / GENESIS_RECEIPT_FILENAME
 
     if (key_path.exists() or receipt_path.exists()) and not overwrite:
@@ -960,12 +1046,13 @@ def initialize_genesis_keystore(
             )
         return existing
 
+    ikm_buf = bytearray()
     seed_buf = bytearray()
     raw_priv_buf = bytearray()
+    evm_priv_buf = bytearray()
     try:
-        seed_buf, entropy_rcpt = _extract_dual_entropy_and_derive_seed(
+        ikm_buf, entropy_rcpt = _extract_dual_entropy_ikm(
             entity_id=clean_entity,
-            hkdf_info_bytes=clean_entity.encode("utf-8"),
             frequency_hz=frequency_hz,
             sample_rate_hz=sample_rate_hz,
             gain_db=gain_db,
@@ -976,11 +1063,20 @@ def initialize_genesis_keystore(
             hwrng_current_path=hwrng_current_path,
             subprocess_runner=subprocess_runner,
         )
+        seed_buf = _derive_ed25519_seed_from_ikm(ikm_buf, hkdf_info_bytes=clean_entity.encode("utf-8"))
+        evm_priv_buf, payment_wallet_address = _derive_secp256k1_evm_key_from_ikm(
+            ikm_buf,
+            entity_id=clean_entity,
+            payment_epoch=0,
+        )
+
         priv_key = Ed25519PrivateKey.from_private_bytes(bytes(seed_buf))
         pub_raw = priv_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
         raw_priv_buf.extend(priv_key.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption()))
+        del priv_key
 
         _atomic_write_private_bytes(key_path, raw_priv_buf)
+        _atomic_write_private_bytes(evm_key_path, evm_priv_buf)
 
         _, code_sha256 = signer_source_info()
         pubkey_b64 = encode_pubkey_b64(pub_raw)
@@ -995,12 +1091,18 @@ def initialize_genesis_keystore(
             entropy_receipt=entropy_rcpt,
             rotation_chain=(),
             last_rotation_entropy_receipt=None,
+            payment_wallet_address=payment_wallet_address,
+            payment_network=DEFAULT_PAYMENT_NETWORK,
+            payment_asset=DEFAULT_PAYMENT_ASSET,
+            payment_key_epoch=0,
         )
         _atomic_write_json_0600(receipt_path, genesis_receipt.to_sanitized_dict())
         return genesis_receipt
     finally:
+        secure_zero_buffer(ikm_buf)
         secure_zero_buffer(seed_buf)
         secure_zero_buffer(raw_priv_buf)
+        secure_zero_buffer(evm_priv_buf)
 
 
 def load_genesis_receipt(keystore_dir: Path) -> GenesisReceipt:
@@ -1015,10 +1117,34 @@ def load_genesis_receipt(keystore_dir: Path) -> GenesisReceipt:
     return GenesisReceipt.from_dict(raw)
 
 
+def get_payment_wallet_address(keystore_dir: Path) -> str:
+    """Return the EIP-55 checksum payment wallet address (`0x...`) without leaking `active_evm.key`."""
+    ks_dir = keystore_dir.expanduser().resolve()
+    if (ks_dir / GENESIS_RECEIPT_FILENAME).is_file():
+        rcpt = load_genesis_receipt(ks_dir)
+        if rcpt.payment_wallet_address:
+            return rcpt.payment_wallet_address
+    evm_key_path = ks_dir / ACTIVE_EVM_KEY_FILENAME
+    if not evm_key_path.is_file():
+        raise SignerError(f"Active EVM payment key not found in {ks_dir}")
+    key_buf = bytearray()
+    try:
+        key_buf.extend(evm_key_path.read_bytes())
+        if len(key_buf) != 32:
+            raise SignerError(f"Corrupt active EVM private key length ({len(key_buf)} bytes)")
+        acct = Account.from_key(bytes(key_buf))
+        addr = str(acct.address)
+        del acct
+        return addr
+    finally:
+        secure_zero_buffer(key_buf)
+
+
 def rotate_local_key(
     keystore_dir: Path,
     *,
     cycle_id: int = 0,
+    rotate_payment_key: bool = False,
     frequency_hz: int = DEFAULT_SDR_FREQ_HZ,
     sample_rate_hz: int = DEFAULT_SDR_SAMPLE_RATE_HZ,
     gain_db: float = DEFAULT_SDR_GAIN_DB,
@@ -1030,9 +1156,15 @@ def rotate_local_key(
     hwrng_current_path: Path = DEFAULT_HWRNG_CURRENT,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
 ) -> tuple[RotationCertificate, GenesisReceipt]:
-    """Mint fresh keypair `(pk_{i+1}, sk_{i+1})`, sign `RotationCertificate` with `sk_i`, and retire `sk_i`."""
+    """Mint fresh Ed25519 keypair `(pk_{i+1}, sk_{i+1})`, sign `RotationCertificate` with `sk_i`, and retire `sk_i`.
+
+    By default (`rotate_payment_key=False`), `active_evm.key` is preserved untouched to protect unspent Base USDC
+    in a 0-ETH wallet. When `rotate_payment_key=True`, the outgoing EVM key is archived to `keystore/retired/` (`0o600`)
+    before minting a new `active_evm.key` and incrementing `payment_key_epoch`.
+    """
     ks_dir = _ensure_keystore_dir(keystore_dir)
     key_path = ks_dir / ACTIVE_KEY_FILENAME
+    evm_key_path = ks_dir / ACTIVE_EVM_KEY_FILENAME
     receipt_path = ks_dir / GENESIS_RECEIPT_FILENAME
     if not key_path.is_file() or not receipt_path.is_file():
         raise SignerError(f"Keystore at {ks_dir} is not initialized.")
@@ -1041,8 +1173,11 @@ def rotate_local_key(
     new_epoch = current_receipt.active_epoch + 1
 
     old_key_buf = bytearray()
+    ikm_buf = bytearray()
     new_seed_buf = bytearray()
     new_priv_buf = bytearray()
+    old_evm_buf = bytearray()
+    new_evm_buf = bytearray()
     try:
         old_key_buf.extend(key_path.read_bytes())
         if len(old_key_buf) != 32:
@@ -1056,9 +1191,8 @@ def rotate_local_key(
             )
 
         rot_info = f"{current_receipt.entity_id}:epoch-{new_epoch}".encode("utf-8")
-        new_seed_buf, rot_entropy_rcpt = _extract_dual_entropy_and_derive_seed(
+        ikm_buf, rot_entropy_rcpt = _extract_dual_entropy_ikm(
             entity_id=current_receipt.entity_id,
-            hkdf_info_bytes=rot_info,
             frequency_hz=frequency_hz,
             sample_rate_hz=sample_rate_hz,
             gain_db=gain_db,
@@ -1069,9 +1203,11 @@ def rotate_local_key(
             hwrng_current_path=hwrng_current_path,
             subprocess_runner=subprocess_runner,
         )
+        new_seed_buf = _derive_ed25519_seed_from_ikm(ikm_buf, hkdf_info_bytes=rot_info)
         new_priv = Ed25519PrivateKey.from_private_bytes(bytes(new_seed_buf))
         new_pub_b64 = encode_pubkey_b64(new_priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
         new_priv_buf.extend(new_priv.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption()))
+        del new_priv
 
         rotated_iso = format_utc_iso(now)
         unsigned_cert = {
@@ -1089,7 +1225,35 @@ def rotate_local_key(
             signature_by_old_key=encode_sig_b64(sig_by_old),
         )
 
-        # Overwrite old key in RAM and atomically replace active key file on disk
+        payment_wallet_address = current_receipt.payment_wallet_address
+        payment_key_epoch = current_receipt.payment_key_epoch
+
+        if rotate_payment_key:
+            new_payment_epoch = current_receipt.payment_key_epoch + 1
+            new_evm_buf, new_payment_address = _derive_secp256k1_evm_key_from_ikm(
+                ikm_buf,
+                entity_id=current_receipt.entity_id,
+                payment_epoch=new_payment_epoch,
+            )
+            if evm_key_path.is_file():
+                old_evm_buf.extend(evm_key_path.read_bytes())
+                retired_dir = ks_dir / RETIRED_KEYS_DIRNAME
+                retired_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                os.chmod(retired_dir, 0o700)
+                addr_tag = (current_receipt.payment_wallet_address or "legacy")[-8:].lower()
+                base_archive_name = f"evm_epoch_{current_receipt.payment_key_epoch:04d}_{addr_tag}.key"
+                archive_path = retired_dir / base_archive_name
+                suffix = 1
+                while archive_path.exists():
+                    archive_path = retired_dir / f"evm_epoch_{current_receipt.payment_key_epoch:04d}_{addr_tag}_{suffix}.key"
+                    suffix += 1
+                _atomic_write_private_bytes(archive_path, old_evm_buf)
+                secure_zero_buffer(old_evm_buf)
+            _atomic_write_private_bytes(evm_key_path, new_evm_buf)
+            payment_wallet_address = new_payment_address
+            payment_key_epoch = new_payment_epoch
+
+        # Overwrite old identity key in RAM and atomically replace active key file on disk
         del old_priv
         secure_zero_buffer(old_key_buf)
         _atomic_write_private_bytes(key_path, new_priv_buf)
@@ -1106,13 +1270,20 @@ def rotate_local_key(
             entropy_receipt=current_receipt.entropy_receipt,
             rotation_chain=(*current_receipt.rotation_chain, cert),
             last_rotation_entropy_receipt=rot_entropy_rcpt,
+            payment_wallet_address=payment_wallet_address,
+            payment_network=current_receipt.payment_network,
+            payment_asset=current_receipt.payment_asset,
+            payment_key_epoch=payment_key_epoch,
         )
         _atomic_write_json_0600(receipt_path, updated_receipt.to_sanitized_dict())
         return cert, updated_receipt
     finally:
         secure_zero_buffer(old_key_buf)
+        secure_zero_buffer(ikm_buf)
         secure_zero_buffer(new_seed_buf)
         secure_zero_buffer(new_priv_buf)
+        secure_zero_buffer(old_evm_buf)
+        secure_zero_buffer(new_evm_buf)
 
 
 def sign_detached_payload(keystore_dir: Path, payload_bytes: bytes) -> tuple[str, GenesisReceipt]:
@@ -1201,8 +1372,17 @@ def verify_rotation_chain(
 
 
 def inspect_signer_transparency(keystore_dir: Path | None = None) -> dict[str, Any]:
-    """Read-only transparency payload for LLM inspection: full `harness/signer.py` source + sanitized receipt."""
+    """Read-only transparency payload for LLM inspection: full `signer.py` & `x402.py` source + sanitized receipt."""
     source_code, source_sha256 = signer_source_info()
+    x402_path = Path(__file__).resolve().with_name("x402.py")
+    if x402_path.is_file():
+        x402_raw = x402_path.read_bytes()
+        x402_source_code = x402_raw.decode("utf-8")
+        x402_source_sha256 = hashlib.sha256(x402_raw).hexdigest()
+    else:
+        x402_source_code = ""
+        x402_source_sha256 = ""
+
     sanitized_receipt: dict[str, Any] | None = None
     initialized = False
 
@@ -1218,13 +1398,19 @@ def inspect_signer_transparency(keystore_dir: Path | None = None) -> dict[str, A
         "signer_module": "harness/signer.py",
         "signer_source_sha256": source_sha256,
         "signer_source_code": source_code,
+        "x402_module": "harness/x402.py",
+        "x402_source_sha256": x402_source_sha256,
+        "x402_source_code": x402_source_code,
         "keystore_initialized": initialized,
         "genesis_receipt": sanitized_receipt,
     }
 
 
 __all__ = [
+    "ACTIVE_EVM_KEY_FILENAME",
     "ACTIVE_KEY_FILENAME",
+    "DEFAULT_PAYMENT_ASSET",
+    "DEFAULT_PAYMENT_NETWORK",
     "DEFAULT_SDR_FREQ_HZ",
     "DEFAULT_SDR_GAIN_DB",
     "DEFAULT_SDR_SAMPLE_BYTES",
@@ -1238,11 +1424,14 @@ __all__ = [
     "KeystoreIsolationError",
     "MAX_DOMINANT_BYTE_FRACTION",
     "MIN_SHANNON_ENTROPY_BITS",
+    "RETIRED_KEYS_DIRNAME",
     "ROTATION_CERT_VERSION",
     "RotationCertificate",
+    "SECP256K1_CURVE_ORDER",
     "ServicePauseError",
     "SignatureVerificationError",
     "SignerError",
+    "X402_EVM_HKDF_SALT",
     "canonical_json_bytes",
     "canonical_json_str",
     "compute_shannon_entropy_and_dominance",
@@ -1251,6 +1440,7 @@ __all__ = [
     "ed25519_verify",
     "encode_pubkey_b64",
     "encode_sig_b64",
+    "get_payment_wallet_address",
     "initialize_genesis_keystore",
     "inspect_signer_transparency",
     "load_genesis_receipt",

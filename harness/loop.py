@@ -158,6 +158,20 @@ class HarnessRunner:
             max_bytes=config.external_fetch_max_bytes,
         )
         self._pending_recovered_cycle_info: tuple[int, dict[str, Any]] | None = None
+        self._active_cycle_id: int = 0
+        for adapter in (self.primary_adapter, self.mirror_adapter):
+            x402_cli = getattr(adapter, "x402_client", None)
+            if x402_cli is not None:
+                x402_cli.bind_runtime_context(
+                    keystore_dir=self.paths.keystore_dir,
+                    receipts_log_path=self.paths.x402_receipts_jsonl,
+                    available_balance_getter=lambda: self.ledger.preview_balance(self._now()),
+                    cycle_id_getter=lambda: self._active_cycle_id,
+                    clock=self._now,
+                    vault_dir=self.paths.vault_dir,
+                    holdout_dir=self.paths.holdout_dir,
+                    observer_dir=self.paths.observer_dir,
+                )
         self.mirror = CrossModelMirror(
             paths=paths,
             config=config,
@@ -364,6 +378,7 @@ class HarnessRunner:
         self._pending_recovered_cycle_info = None
 
         self.ledger.settle(now=cycle_start_dt, real_api_cost_usd=0.0, cycle_id=cycle_id)
+        self._active_cycle_id = cycle_id
 
         inbox_receipts = self.bridge.read_pending_inbox()
         effective_trigger = wake_trigger or ("carbon_reply" if inbox_receipts else "scheduled_alarm")

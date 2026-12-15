@@ -55,7 +55,19 @@ HOME_META_FILENAME = "home_meta.json"
 _EMAIL_SANITY_RE = re.compile(r"^[^@\s\r\n]+@[^@\s\r\n]+\.[^@\s\r\n]+$")
 _QUOTED_TXT_CHUNKS_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _FORBIDDEN_RECEIPT_SECRET_KEYS = frozenset(
-    {"private_key", "secret_key", "seed", "sk", "sk_0", "active_private_key", "raw_iq", "iq_bytes"}
+    {
+        "private_key",
+        "secret_key",
+        "seed",
+        "sk",
+        "sk_0",
+        "active_private_key",
+        "evm_private_key",
+        "active_evm_key",
+        "payment_private_key",
+        "raw_iq",
+        "iq_bytes",
+    }
 )
 
 
@@ -344,9 +356,11 @@ def build_unsigned_homecoming_core(
     mirror_report: dict[str, Any],
     genesis_receipt: dict[str, Any],
     delivered_to_email: str,
+    payment_wallet_address: str = "",
+    x402_settlement_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Construct deterministic core dictionary of `homecoming_bundle.json` prior to digest & signing."""
-    return {
+    core: dict[str, Any] = {
         "version": HOMECOMING_BUNDLE_VERSION,
         "traveler_id": traveler_id,
         "created_at_utc": created_at_utc,
@@ -367,6 +381,11 @@ def build_unsigned_homecoming_core(
         "genesis_receipt": dict(genesis_receipt),
         "delivered_to_email": delivered_to_email,
     }
+    if payment_wallet_address:
+        core["payment_wallet_address"] = payment_wallet_address
+    if x402_settlement_summary is not None:
+        core["x402_settlement_summary"] = dict(x402_settlement_summary)
+    return core
 
 
 def finalize_unsigned_homecoming_bundle(core_payload: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
@@ -479,12 +498,19 @@ def verify_homecoming_bundle(
             if actual_sha != claimed_sha:
                 errors.append(f"SHA-256 mismatch for '{field_name}': claimed={claimed_sha}, actual={actual_sha}.")
 
-    # 2. Verify sanitized genesis_receipt hygiene
+    # 2. Verify sanitized genesis_receipt & optional x402 summary hygiene
     gen_rcpt = raw_obj.get("genesis_receipt")
     if not isinstance(gen_rcpt, dict):
         errors.append("Missing 'genesis_receipt' object in homecoming bundle.")
     elif _contains_secret_key_names(gen_rcpt):
         errors.append("Security violation: forbidden secret-key field detected inside genesis_receipt.")
+
+    x402_sum = raw_obj.get("x402_settlement_summary")
+    if x402_sum is not None:
+        if not isinstance(x402_sum, dict):
+            errors.append("Malformed 'x402_settlement_summary' in homecoming bundle (expected JSON object).")
+        elif _contains_secret_key_names(x402_sum):
+            errors.append("Security violation: forbidden secret-key field detected inside x402_settlement_summary.")
 
     # 3. Verify canonical bundle_digest_sha256
     unsigned_bundle, signing_bytes = finalize_unsigned_homecoming_bundle(raw_obj)
