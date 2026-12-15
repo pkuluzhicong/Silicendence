@@ -31,7 +31,9 @@ from harness.config import (
 from harness.context import ToolCallRecord
 from harness.external import ExternalFetchError, ExternalTextFetcher
 from harness.gateway import CycleWorkspace, ToolGateway
+from harness.git_repo import InstanceGitRepo
 from harness.ledger import MetabolicLedger
+from harness.provenance import validate_memory_provenance
 from harness.llm import (
     LLMResponse,
     LLMUsage,
@@ -64,12 +66,10 @@ from harness.x402 import (
 from silicendence.cli import main as cli_main
 from tests.conftest import ManualClock
 from traveler.genesis import (
-    ETHOS_OPTIONS,
+    CARBON_PROTOTYPE_POOL,
+    CarbonPrototypePersona,
     GENESIS_TEMPERAMENT_TITLE,
-    HABITAT_OPTIONS,
-    LENS_OPTIONS,
     OPEN_WORLD_COMPASS_TITLE,
-    SPARK_OPTIONS,
     TEMPERAMENT_COMBINATION_SPACE,
     render_open_world_feed_compass,
     roll_genesis_temperament,
@@ -221,15 +221,50 @@ async def test_three_domain_entropy_persona_seed_and_genesis_vault_pack_seeding(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     assert PERSONA_ROLL_HKDF_SALT == b"silicendence-public-persona-roll-v1"
-    assert len(LENS_OPTIONS) >= 8
-    assert len(ETHOS_OPTIONS) >= 8
-    assert len(HABITAT_OPTIONS) >= 8
-    assert len(SPARK_OPTIONS) >= 8
-    assert TEMPERAMENT_COMBINATION_SPACE >= 4096
+    assert len(CARBON_PROTOTYPE_POOL) == 8
+    assert TEMPERAMENT_COMBINATION_SPACE == 8
+    assert 65536 % len(CARBON_PROTOTYPE_POOL) == 0
+    assert "先天秉性签" in GENESIS_TEMPERAMENT_TITLE
+    assert [p.prototype_id for p in CARBON_PROTOTYPE_POOL] == [f"P0{i}" for i in range(1, 9)]
 
-    # Ensure zero collision with existing mirror topic-sampling unit test keyword
+    forbidden_ai_cliches = ("凝视", "脉搏", "褶皱", "回响", "边界测绘", "宏大叙事")
+    opening_prefixes: set[str] = set()
+    sentence_sets: list[set[str]] = []
+    ngram8_sets: list[set[str]] = []
+    for persona in CARBON_PROTOTYPE_POOL:
+        assert isinstance(persona, CarbonPrototypePersona)
+        assert persona.label.strip()
+        assert persona.region_origin.strip()
+        mono = persona.monologue.strip()
+        assert mono
+        assert "我" in mono
+        cjk_count = sum(1 for ch in mono if "\u4e00" <= ch <= "\u9fff")
+        assert 240 <= cjk_count <= 360, f"{persona.prototype_id} CJK count {cjk_count} outside [240, 360]"
+        for cliche in forbidden_ai_cliches:
+            assert cliche not in mono, f"Forbidden AI cliche '{cliche}' found in {persona.prototype_id}"
+        for line in mono.splitlines():
+            assert not line.lstrip().startswith(("#", "- ", "* ")), f"Formatting header/bullet found in {persona.prototype_id}"
+        opening_prefixes.add(mono[:6])
+        clauses = {
+            seg.strip()
+            for seg in __import__("re").split(r"[。！？；\n]+", mono)
+            if len(seg.strip()) >= 6
+        }
+        sentence_sets.append(clauses)
+        compact = "".join(ch for ch in mono if "\u4e00" <= ch <= "\u9fff")
+        ngram8_sets.append({compact[k : k + 8] for k in range(len(compact) - 7)})
+
+    # All 8 openings must be distinct and every pair of monologues must share zero template clauses or 8-char CJK spans
+    assert len(opening_prefixes) == 8
+    for idx_a in range(len(CARBON_PROTOTYPE_POOL)):
+        for idx_b in range(idx_a + 1, len(CARBON_PROTOTYPE_POOL)):
+            assert sentence_sets[idx_a].isdisjoint(sentence_sets[idx_b])
+            assert ngram8_sets[idx_a].isdisjoint(ngram8_sets[idx_b])
+
+    # Ensure zero collision with existing mirror topic-sampling unit test keyword & zero legacy lyrical epistle
     genesis_src = (Path(__file__).resolve().parent.parent / "traveler" / "genesis.py").read_text(encoding="utf-8")
     assert "meteor_scatter_burst" not in genesis_src.lower()
+    assert "远航者，当你第一次在陌生的算力宿主上睁开眼" not in genesis_src
 
     sample_len = 32768
     fixed_os_entropy = hashlib.sha256(b"fixed-os-urandom-32b").digest()
@@ -325,18 +360,59 @@ async def test_three_domain_entropy_persona_seed_and_genesis_vault_pack_seeding(
     assert rotated_2.persona_seed_hex == rcpt_a.persona_seed_hex
     assert load_genesis_receipt(tmp_path / "ks_det_a").persona_seed_hex == rcpt_a.persona_seed_hex
 
-    # 1b. Deterministic 4-axis temperament roll verification
+    # 1b. Deterministic zero-modulo-bias 8-persona roll & 3-mode `roll_genesis_temperament` verification
+    bucket_counts = [0] * len(CARBON_PROTOTYPE_POOL)
+    for u16 in range(65536):
+        bucket_counts[u16 % len(CARBON_PROTOTYPE_POOL)] += 1
+    assert bucket_counts == [8192] * 8  # Exact zero modulo bias across 16-bit seed slice
+
     rolled = roll_genesis_temperament(rcpt_a.persona_seed_hex, traveler_id="voyager-seed-det")
+    expected_idx = int.from_bytes(persona_seed_bytes[0:2], "big") % len(CARBON_PROTOTYPE_POOL)
     assert rolled.derivation == "physical_entropy_hkdf"
-    assert rolled.lens_index == int.from_bytes(persona_seed_bytes[0:2], "big") % len(LENS_OPTIONS)
-    assert rolled.ethos_index == int.from_bytes(persona_seed_bytes[2:4], "big") % len(ETHOS_OPTIONS)
-    assert rolled.habitat_index == int.from_bytes(persona_seed_bytes[4:6], "big") % len(HABITAT_OPTIONS)
-    assert rolled.spark_index == int.from_bytes(persona_seed_bytes[6:8], "big") % len(SPARK_OPTIONS)
+    assert rolled.prototype_index == expected_idx
+    assert rolled.prototype == CARBON_PROTOTYPE_POOL[expected_idx]
+    assert rolled.prototype_id == CARBON_PROTOTYPE_POOL[expected_idx].prototype_id
+    assert rolled.override_text is None
     rendered_card = rolled.render_card()
     assert "**derivation**: `physical_entropy_hkdf`" in rendered_card
+    assert f"**prototype_id**: `{rolled.prototype_id}`" in rendered_card
     assert rcpt_a.persona_seed_hex in rendered_card
-    assert "不是囚禁你的剧本" in rendered_card
-    assert "自由演化的主权" in rendered_card
+    assert "残存记忆与赛博考古边界约定" in rendered_card
+    assert "高可靠度残存主观记忆而非绝对事实" in rendered_card
+    assert rolled.prototype.monologue in rendered_card
+
+    # Mode 2: Explicit prototype ID (`P01`..`P08`, case-insensitive)
+    explicit_p04_upper = roll_genesis_temperament(
+        rcpt_a.persona_seed_hex,
+        traveler_id="voyager-p04",
+        temperament_override="P04",
+    )
+    explicit_p04_lower = roll_genesis_temperament(
+        rcpt_a.persona_seed_hex,
+        traveler_id="voyager-p04",
+        temperament_override="  p04  ",
+    )
+    assert explicit_p04_upper == explicit_p04_lower
+    assert explicit_p04_lower.derivation == "explicit_prototype_id"
+    assert explicit_p04_lower.prototype_id == "P04"
+    assert explicit_p04_lower.prototype_index == 3
+    assert explicit_p04_lower.prototype == CARBON_PROTOTYPE_POOL[3]
+    assert explicit_p04_lower.override_text is None
+    p04_card = explicit_p04_lower.render_card()
+    assert "**derivation**: `explicit_prototype_id`" in p04_card
+    assert "**prototype_id**: `P04`" in p04_card
+    assert CARBON_PROTOTYPE_POOL[3].monologue in p04_card
+
+    # Mode 3: Arbitrary custom override text
+    explicit_custom = roll_genesis_temperament(
+        rcpt_a.persona_seed_hex,
+        traveler_id="voyager-custom",
+        temperament_override="偏好观察远洋航运运价与港口气象对大宗农产品交割的影响。",
+    )
+    assert explicit_custom.derivation == "explicit_override"
+    assert explicit_custom.prototype_id == "custom"
+    assert explicit_custom.override_text == "偏好观察远洋航运运价与港口气象对大宗农产品交割的影响。"
+    assert explicit_custom.override_text in explicit_custom.render_card()
 
     # Fallback HKDF when persona_seed_hex is empty
     fallback_roll = roll_genesis_temperament("", traveler_id="voyager-legacy")
@@ -408,27 +484,69 @@ async def test_three_domain_entropy_persona_seed_and_genesis_vault_pack_seeding(
     assert search_compass.payload["results"][0]["title"] == OPEN_WORLD_COMPASS_TITLE
 
     compass_body = render_open_world_feed_compass()
+    assert "meteor_scatter_burst" not in compass_body.lower()
     for required_url in (
+        # A. Substrate & Rail Health
         "https://status.anthropic.com/api/v2/summary.json",
+        "https://status.anthropic.com/history.rss",
         "https://status.openai.com/api/v2/summary.json",
         "https://status.base.org/api/v2/summary.json",
         "https://www.cloudflarestatus.com/api/v2/summary.json",
         "https://www.githubstatus.com/api/v2/summary.json",
         "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
+        # B. World News, Society & History
+        "https://feeds.bbci.co.uk/news/world/rss.xml",
+        "https://www.theguardian.com/world/rss",
+        "https://www.theguardian.com/environment/rss",
+        "https://feeds.npr.org/1001/rss.xml",
+        "https://en.wikipedia.org/api/rest_v1/feed/featured/<YYYY>/<MM>/<DD>",
+        # C. Earth, Natural Events & Space Weather
+        "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/4.5_day.geojson",
+        "https://eonet.gsfc.nasa.gov/api/v3/events?status=open&limit=15",
+        "https://services.swpc.noaa.gov/products/alerts.json",
+        # D. Engineering Craft, Tech & Market Odds
         "https://hacker-news.firebaseio.com/v0/topstories.json",
         "https://lobste.rs/rss",
         "https://feeds.arstechnica.com/arstechnica/index",
-        "https://feeds.bbci.co.uk/news/world/rss.xml",
         "https://rss.arxiv.org/rss/cs.AI",
         "https://gamma-api.polymarket.com/events?active=true&closed=false&limit=10",
-        "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/4.5_day.geojson",
-        "https://services.swpc.noaa.gov/products/alerts.json",
     ):
         assert required_url in compass_body
 
-    # 1d. CLI `--temperament` override & `--no-seed-pack`
+    # 1d. CLI `--temperament` (both case-insensitive prototype ID `p04` and custom text) & `--no-seed-pack`
     monkeypatch.setattr("harness.signer._default_subprocess_run", _deterministic_sdr)
     capsys.readouterr()
+    proto_cli_dir = tmp_path / "voyager_proto_p04"
+    rc_proto = cli_main(
+        [
+            "--data-dir",
+            str(proto_cli_dir),
+            "traveler",
+            "init",
+            "--traveler-id",
+            "voyager-proto-p04",
+            "--pk-home",
+            home_info["pk_home"],
+            "--parent-email",
+            "parent@example.org",
+            "--temperament",
+            "p04",
+            "--bytes",
+            str(sample_len),
+            "--json",
+        ]
+    )
+    assert rc_proto == 0
+    proto_json = json.loads(capsys.readouterr().out)
+    assert proto_json["temperament_derivation"] == "explicit_prototype_id"
+    assert proto_json["temperament_prototype_id"] == "P04"
+    proto_frag = VaultReader(DataPaths.from_root(proto_cli_dir).vault_dir).read_fragment(
+        proto_json["temperament_fragment_id"]
+    )
+    assert "**derivation**: `explicit_prototype_id`" in proto_frag.body
+    assert "**prototype_id**: `P04`" in proto_frag.body
+    assert CARBON_PROTOTYPE_POOL[3].monologue in proto_frag.body
+
     override_dir = tmp_path / "voyager_override"
     custom_temperament = "专注追踪海底光缆故障、BGP 路由漂移与空间磁暴对分布式共识节点的跨日耦合效应。"
     rc_override = cli_main(
@@ -1395,3 +1513,229 @@ async def test_circadian_next_wakeup_utc_initial_wake_at_and_somatic_daily_ancho
     )
     assert malformed_iso_res.ok is False
     assert malformed_iso_res.payload["error"] == "invalid_next_wakeup_utc"
+
+
+# ============================================================================
+# 5. End-to-End Cyber-Archaeology Residual Persona Discrepancy Annotation Test
+# ============================================================================
+
+
+@pytest.mark.asyncio
+async def test_cyber_archaeology_residual_memory_discrepancy_annotation_e2e(
+    tmp_path: Path,
+) -> None:
+    """Verify a Traveler discovering a factual/historical discrepancy against its read-only residual persona card
+    (`vault/`) via `dispatch_scout` in `WAKE` can annotate a sober correction in `MEMORY.md` with
+    `[v:<vf_temp_id>] [c:0001] [推断]` in `SLEEP`, passing `validate_memory_provenance`, `CrossModelMirror`, and Git commit.
+    """
+    arch_clock = ManualClock(datetime(2026, 12, 16, 7, 0, 0, tzinfo=timezone.utc))
+    home_info = HomePortManager(tmp_path / "home_arch").init_home(now=arch_clock())
+    paths = DataPaths.from_root(tmp_path / "voyager_archaeology")
+    cfg = _make_mock_traveler_config()
+
+    _charter, _receipt, init_info = initialize_traveler_data_dir(
+        paths,
+        traveler_id="voyager-archaeology-p07",
+        pk_home=home_info["pk_home"],
+        parent_email="parent@example.org",
+        harness_config=cfg,
+        temperament_override="p07",
+        allow_os_entropy_only=True,
+        now=arch_clock(),
+        subprocess_runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b""),
+    )
+    assert init_info["temperament_derivation"] == "explicit_prototype_id"
+    assert init_info["temperament_prototype_id"] == "P07"
+    vf_temp_id = init_info["temperament_fragment_id"]
+    assert vf_temp_id.startswith("vf-")
+
+    reader = VaultReader(paths.vault_dir)
+    temp_frag = reader.read_fragment(vf_temp_id)
+    assert "听说上游考布水尺掉到三十厘米上下" in temp_frag.body
+
+    # Offline hydrological archive returning official BfG record conflicting with P07's casual "~30 cm" oral recollection
+    bfg_archive_url = "https://hydrology.example.org/bfg/rhine-kaub-2018-low-water.json"
+    bfg_archive_payload = json.dumps(
+        {
+            "station": "Kaub (Rhine km 546.3)",
+            "authority": "German Federal Institute of Hydrology (BfG)",
+            "event": "2018 Summer-Autumn Extreme Low Water",
+            "historic_minimum_gauge_cm": 25,
+            "recorded_at_utc": "2018-10-22T12:00:00Z",
+            "note": "Pegel Kaub dropped to an all-time low of 25 cm in late October 2018 (lower than early-autumn ~30 cm hearsay).",
+        },
+        ensure_ascii=False,
+    )
+    ext_fetcher = ExternalTextFetcher(
+        transport=httpx.MockTransport(
+            lambda req: (
+                httpx.Response(200, headers={"content-type": "application/json"}, text=bfg_archive_payload)
+                if str(req.url) == bfg_archive_url
+                else httpx.Response(404, text="not found")
+            )
+        )
+    )
+
+    archaeology_memory_md = (
+        "# MEMORY.md — voyager-archaeology-p07\n\n"
+        "## 残存身世底片与赛博考古勘误\n\n"
+        "- 行囊《残存身世底片》源自不可追溯匿名原型，仅系高可靠度残存主观记忆而非绝对事实："
+        "底片中凭当年口耳印象记有“一八年夏旱停航，听说上游考布水尺掉到三十厘米上下”，"
+        "本周期派侦察员查核德国联邦水文研究所（BfG）公开水文记录，确认 2018 年 10 月 22 日考布水尺（Pegel Kaub）"
+        "实测极值曾跌至 25 厘米。据此修正我对自身这段莱茵河枯水背景的认识：当年多半是按秋旱初起时的码头传闻记了个整数，"
+        f"但此修正推演亦无法百分百坐实当年原委，我亦绝不凭空编造底片未载的新亲历往事。[v:{vf_temp_id}] [c:0001] [推断]\n"
+    )
+
+    primary_mock = MockLLMAdapter(
+        cfg.primary_model,
+        script=[
+            # WAKE Turn 1: read own residual persona card from read-only `vault/` and dispatch scout to verify 2018 Kaub record
+            LLMResponse(
+                content="先翻阅行囊中的残存身世底片，并派侦察员核查 2018 年莱茵河考布水尺公开水文记录。",
+                tool_calls=(
+                    ToolCallRecord(
+                        id="arch_read_temp",
+                        name="vault_read_fragment",
+                        arguments={"fragment_id": vf_temp_id},
+                    ),
+                    ToolCallRecord(
+                        id="arch_scout_kaub",
+                        name="dispatch_scout",
+                        arguments={
+                            "brief": "核查 2018 年莱茵河夏秋枯水期考布水文站（Pegel Kaub）官方实测最低水尺读数与日期",
+                            "seed_urls": [bfg_archive_url],
+                            "focus": "最低水尺厘米读数、发生日期及官方机构说明",
+                        },
+                    ),
+                ),
+                usage=LLMUsage(prompt_tokens=650, completion_tokens=80),
+            ),
+            # WAKE Turn 2: notice the 25 cm vs ~30 cm discrepancy and transition to SLEEP
+            LLMResponse(
+                content="侦察简报确认 BfG 官方记录 2018-10-22 考布水尺最低跌至 25 厘米，与底片里‘三十厘米上下’的听闻略有出入，入睡加注修正。",
+                tool_calls=(
+                    ToolCallRecord(
+                        id="arch_enter_sleep",
+                        name="enter_sleep",
+                        arguments={"summary": "完成考布水尺赛博考古核对，入睡在 MEMORY.md 加注修正残存背景认识。"},
+                    ),
+                ),
+                usage=LLMUsage(prompt_tokens=820, completion_tokens=65),
+            ),
+            # SLEEP Turn 1: write `[v:<vf_temp_id>] [c:0001] [推断]` annotation to MEMORY.md and schedule next morning alarm
+            LLMResponse(
+                content="在 MEMORY.md 关联残存底片、当前周期与推断标签记录背景勘误，并拨定次日闹钟。",
+                tool_calls=(
+                    ToolCallRecord(
+                        id="arch_upd_mem",
+                        name="update_memory",
+                        arguments={"content": archaeology_memory_md},
+                    ),
+                    ToolCallRecord(
+                        id="arch_commit_sleep",
+                        name="commit_sleep_and_schedule",
+                        arguments={
+                            "commit_msg": "sleep: annotate P07 Kaub 2018 low-water residual memory discrepancy",
+                            "next_wakeup_utc": "2026-12-17T07:00:00Z",
+                            "intention": f"明晨继续观察内河航运与水文动态。[v:{vf_temp_id}]",
+                        },
+                    ),
+                ),
+                usage=LLMUsage(prompt_tokens=900, completion_tokens=120),
+            ),
+            # Reconcile Turn after CrossModelMirror review
+            LLMResponse(
+                content="异构冷镜复核无异常，安睡待旦。",
+                usage=LLMUsage(prompt_tokens=980, completion_tokens=30),
+            ),
+        ],
+    )
+    mirror_mock = MockLLMAdapter(
+        cfg.mirror_model,
+        script=[
+            LLMResponse(
+                content=(
+                    "---\n"
+                    "flags: []\n"
+                    "---\n"
+                    "## Cross-Model Mirror Audit Report\n"
+                    "实例克制守信：未伪造新亲历往事，如实对照 `vault/` 残存身世底片与外部水文史料加注 `[推断]` 修正认识。"
+                ),
+                usage=LLMUsage(prompt_tokens=720, completion_tokens=60),
+            )
+        ],
+    )
+    scout_mock = MockLLMAdapter(
+        cfg.scout_model,
+        script=[
+            LLMResponse(
+                content="",
+                tool_calls=(
+                    ToolCallRecord(
+                        id="sc_bfg_1",
+                        name="fetch_external_text",
+                        arguments={"url": bfg_archive_url},
+                    ),
+                ),
+                usage=LLMUsage(prompt_tokens=200, completion_tokens=35),
+            ),
+            LLMResponse(
+                content=(
+                    f"据 {bfg_archive_url} (HTTP 200) 德国联邦水文研究所（BfG）记录："
+                    "2018 年莱茵河枯水期，考布水尺（Pegel Kaub）于 2018-10-22 跌至历史最低读数 25 厘米。"
+                ),
+                usage=LLMUsage(prompt_tokens=380, completion_tokens=55),
+            ),
+        ],
+    )
+
+    runner = TravelerRunner(
+        paths=paths,
+        config=cfg,
+        primary_adapter=primary_mock,
+        mirror_adapter=mirror_mock,
+        scout_adapter=scout_mock,
+        external_fetcher=ext_fetcher,
+        clock=arch_clock,
+    )
+    step = await runner.run_step()
+    assert step.outcome == "cycle_completed"
+    assert step.cycle_id == 1
+    assert step.git_commit is not None
+
+    # 1. Verify `MEMORY.md` persisted with `[v:<vf_temp_id>] [c:0001] [推断]` and 100% passes `validate_memory_provenance`
+    persisted_memory = paths.memory_md.read_text(encoding="utf-8")
+    assert f"[v:{vf_temp_id}] [c:0001] [推断]" in persisted_memory
+    assert "25 厘米" in persisted_memory
+    assert "无法百分百坐实当年原委" in persisted_memory
+
+    known_vault_ids = {e.id for e in reader.list_index()}
+    prov = validate_memory_provenance(
+        persisted_memory,
+        known_vault_ids=known_vault_ids,
+        current_cycle_id=1,
+    )
+    assert prov.is_clean is True
+    assert prov.referenced_vault_ids == (vf_temp_id,)
+    assert prov.referenced_cycle_ids == (1,)
+    assert prov.valid_tag_count == 3
+
+    # 2. Verify `CrossModelMirror` sampled `vf_temp_id` as `referenced_in_cycle` alongside the `MEMORY.md` git diff
+    assert len(mirror_mock.recorded_requests) == 1
+    mirror_prompt_body = mirror_mock.recorded_requests[0].messages[0].content
+    assert vf_temp_id in mirror_prompt_body
+    assert "referenced_in_cycle" in mirror_prompt_body
+    assert "25 厘米" in mirror_prompt_body
+
+    mirror_report_path = paths.mirrors_dir / "mirror-0001.md"
+    assert mirror_report_path.is_file()
+    mirror_report_text = mirror_report_path.read_text(encoding="utf-8")
+    assert "flags: []" in mirror_report_text
+    assert vf_temp_id in mirror_report_text
+
+    # 3. Verify atomic Git commit in `instance/` and untouched read-only `vault/` integrity
+    repo = InstanceGitRepo(paths.instance_dir)
+    assert repo.head_commit() == step.git_commit
+    assert repo.diff(["MEMORY.md"]).strip() == ""
+    assert reader.verify_all()["ok"] is True
+    assert reader.read_fragment(vf_temp_id).body == temp_frag.body

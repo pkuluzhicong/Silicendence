@@ -1671,11 +1671,13 @@ def initialize_traveler_data_dir(
         )
         init_info["temperament_summary"] = str(pack_info["temperament_summary"])
         init_info["temperament_derivation"] = str(pack_info["temperament_derivation"])
+        init_info["temperament_prototype_id"] = str(pack_info["temperament_prototype_id"])
         init_info["temperament_fragment_id"] = str(pack_info["temperament_fragment_id"])
         init_info["compass_fragment_id"] = str(pack_info["compass_fragment_id"])
     else:
         init_info["temperament_summary"] = ""
         init_info["temperament_derivation"] = "disabled"
+        init_info["temperament_prototype_id"] = ""
         init_info["temperament_fragment_id"] = ""
         init_info["compass_fragment_id"] = ""
 
