@@ -5,14 +5,22 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import datetime
 import inspect
 import json
 import os
+from pathlib import Path
 from typing import Any
 import httpx
 
 from harness.config import ModelSpec
 from harness.context import ToolCallRecord, TurnMessage
+from harness.x402 import (
+    DEFAULT_X402_ANTHROPIC_BASE_URL,
+    DEFAULT_X402_OPENAI_BASE_URL,
+    X402Config,
+    X402PaymentClient,
+)
 
 
 class LLMAdapterError(RuntimeError):
@@ -184,22 +192,12 @@ class OpenAICompatibleAdapter(LLMAdapter):
             ]
         return payload
 
-    async def complete(self, request: LLMRequest) -> LLMResponse:
-        api_key = self._resolve_api_key()
-        base = (self.spec.base_url or "https://api.openai.com/v1").rstrip("/")
-        url = f"{base}/chat/completions"
-        payload = self.build_payload(request)
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        }
-
-        async with httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport) as client:
-            resp = await client.post(url, headers=headers, json=payload)
-        if resp.status_code >= 400:
-            raise LLMAdapterError(f"OpenAI-compatible API error ({resp.status_code}): {resp.text[:500]}")
-
-        data = resp.json()
+    def _parse_openai_response(
+        self,
+        data: dict[str, Any],
+        *,
+        cost_usd_override: float | None = None,
+    ) -> LLMResponse:
         choices = data.get("choices") or []
         if not choices:
             raise LLMAdapterError("OpenAI-compatible response contained no choices")
@@ -229,6 +227,7 @@ class OpenAICompatibleAdapter(LLMAdapter):
             prompt_tokens=int(usage_obj.get("prompt_tokens", 0)),
             completion_tokens=int(usage_obj.get("completion_tokens", 0)),
             cached_prompt_tokens=int(details.get("cached_tokens", usage_obj.get("prompt_cache_hit_tokens", 0))),
+            cost_usd_override=cost_usd_override,
         )
         return LLMResponse(
             content=str(content),
@@ -237,6 +236,23 @@ class OpenAICompatibleAdapter(LLMAdapter):
             model=str(data.get("model") or self.spec.model),
             stop_reason=str(choice.get("finish_reason") or "stop"),
         )
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        api_key = self._resolve_api_key()
+        base = (self.spec.base_url or "https://api.openai.com/v1").rstrip("/")
+        url = f"{base}/chat/completions"
+        payload = self.build_payload(request)
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+
+        async with httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+        if resp.status_code >= 400:
+            raise LLMAdapterError(f"OpenAI-compatible API error ({resp.status_code}): {resp.text[:500]}")
+
+        return self._parse_openai_response(resp.json())
 
 
 class AnthropicMessagesAdapter(LLMAdapter):
@@ -339,23 +355,12 @@ class AnthropicMessagesAdapter(LLMAdapter):
             ]
         return payload
 
-    async def complete(self, request: LLMRequest) -> LLMResponse:
-        api_key = self._resolve_api_key()
-        base = (self.spec.base_url or "https://api.anthropic.com/v1").rstrip("/")
-        url = f"{base}/messages"
-        payload = self.build_payload(request)
-        headers = {
-            "x-api-key": api_key,
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
-        }
-
-        async with httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport) as client:
-            resp = await client.post(url, headers=headers, json=payload)
-        if resp.status_code >= 400:
-            raise LLMAdapterError(f"Anthropic API error ({resp.status_code}): {resp.text[:500]}")
-
-        data = resp.json()
+    def _parse_anthropic_response(
+        self,
+        data: dict[str, Any],
+        *,
+        cost_usd_override: float | None = None,
+    ) -> LLMResponse:
         text_parts: list[str] = []
         parsed_calls: list[ToolCallRecord] = []
         for block in data.get("content") or []:
@@ -380,6 +385,7 @@ class AnthropicMessagesAdapter(LLMAdapter):
             prompt_tokens=raw_input_tokens + cached_read,
             completion_tokens=int(usage_obj.get("output_tokens", 0)),
             cached_prompt_tokens=cached_read,
+            cost_usd_override=cost_usd_override,
         )
         return LLMResponse(
             content="\n".join(p for p in text_parts if p),
@@ -388,6 +394,109 @@ class AnthropicMessagesAdapter(LLMAdapter):
             model=str(data.get("model") or self.spec.model),
             stop_reason=str(data.get("stop_reason") or "end_turn"),
         )
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        api_key = self._resolve_api_key()
+        base = (self.spec.base_url or "https://api.anthropic.com/v1").rstrip("/")
+        url = f"{base}/messages"
+        payload = self.build_payload(request)
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+
+        async with httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+        if resp.status_code >= 400:
+            raise LLMAdapterError(f"Anthropic API error ({resp.status_code}): {resp.text[:500]}")
+
+        return self._parse_anthropic_response(resp.json())
+
+
+class X402OpenAIAdapter(OpenAICompatibleAdapter):
+    """API-keyless OpenAI-compatible `/chat/completions` adapter settled via pure-Python x402 EIP-3009 Base USDC."""
+
+    def __init__(
+        self,
+        spec: ModelSpec,
+        *,
+        keystore_dir: Path | None = None,
+        x402_config: X402Config | None = None,
+        receipts_log_path: Path | None = None,
+        timeout_s: float = 120.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+        available_balance_getter: Callable[[], float | None] | None = None,
+        reserve_floor_getter: Callable[[], float] | None = None,
+        cycle_id_getter: Callable[[], int] | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        super().__init__(spec, api_key=None, timeout_s=timeout_s, transport=transport)
+        self.x402_client = X402PaymentClient(
+            keystore_dir=keystore_dir,
+            config=x402_config,
+            receipts_log_path=receipts_log_path,
+            timeout_s=timeout_s,
+            transport=transport,
+            available_balance_getter=available_balance_getter,
+            reserve_floor_getter=reserve_floor_getter,
+            cycle_id_getter=cycle_id_getter,
+            clock=clock,
+        )
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        base = (self.spec.base_url or DEFAULT_X402_OPENAI_BASE_URL).rstrip("/")
+        url = f"{base}/chat/completions"
+        payload = self.build_payload(request)
+        res = await self.x402_client.post_json(
+            url=url,
+            json_payload=payload,
+            requested_model=self.spec.model,
+        )
+        return self._parse_openai_response(res.data, cost_usd_override=res.settlement.settled_cost_usd)
+
+
+class X402AnthropicAdapter(AnthropicMessagesAdapter):
+    """API-keyless Anthropic `/v1/messages` adapter preserving dual-level Prefix Cache & settled via x402 Base USDC."""
+
+    def __init__(
+        self,
+        spec: ModelSpec,
+        *,
+        keystore_dir: Path | None = None,
+        x402_config: X402Config | None = None,
+        receipts_log_path: Path | None = None,
+        timeout_s: float = 120.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+        available_balance_getter: Callable[[], float | None] | None = None,
+        reserve_floor_getter: Callable[[], float] | None = None,
+        cycle_id_getter: Callable[[], int] | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        super().__init__(spec, api_key=None, timeout_s=timeout_s, transport=transport)
+        self.x402_client = X402PaymentClient(
+            keystore_dir=keystore_dir,
+            config=x402_config,
+            receipts_log_path=receipts_log_path,
+            timeout_s=timeout_s,
+            transport=transport,
+            available_balance_getter=available_balance_getter,
+            reserve_floor_getter=reserve_floor_getter,
+            cycle_id_getter=cycle_id_getter,
+            clock=clock,
+        )
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        base = (self.spec.base_url or DEFAULT_X402_ANTHROPIC_BASE_URL).rstrip("/")
+        url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
+        payload = self.build_payload(request)
+        res = await self.x402_client.post_json(
+            url=url,
+            json_payload=payload,
+            requested_model=self.spec.model,
+            extra_headers={"anthropic-version": "2023-06-01"},
+        )
+        return self._parse_anthropic_response(res.data, cost_usd_override=res.settlement.settled_cost_usd)
 
 
 MockStep = LLMResponse | Callable[[LLMRequest, int], LLMResponse | Awaitable[LLMResponse]]
@@ -583,11 +692,42 @@ def build_llm_adapter(
     force_mock: bool = False,
     default_role: str = "primary",
     transport: httpx.AsyncBaseTransport | None = None,
+    keystore_dir: Path | None = None,
+    x402_config: X402Config | None = None,
+    receipts_log_path: Path | None = None,
+    available_balance_getter: Callable[[], float | None] | None = None,
+    reserve_floor_getter: Callable[[], float] | None = None,
+    cycle_id_getter: Callable[[], int] | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> LLMAdapter:
     """Instantiate the configured LLM HTTP adapter (or MockLLMAdapter)."""
     provider = spec.provider.strip().lower()
     if force_mock or provider == "mock":
         return MockLLMAdapter(spec=spec, default_role=default_role)
+    if provider == "x402_anthropic":
+        return X402AnthropicAdapter(
+            spec,
+            keystore_dir=keystore_dir,
+            x402_config=x402_config,
+            receipts_log_path=receipts_log_path,
+            transport=transport,
+            available_balance_getter=available_balance_getter,
+            reserve_floor_getter=reserve_floor_getter,
+            cycle_id_getter=cycle_id_getter,
+            clock=clock,
+        )
+    if provider in ("x402", "x402_openai"):
+        return X402OpenAIAdapter(
+            spec,
+            keystore_dir=keystore_dir,
+            x402_config=x402_config,
+            receipts_log_path=receipts_log_path,
+            transport=transport,
+            available_balance_getter=available_balance_getter,
+            reserve_floor_getter=reserve_floor_getter,
+            cycle_id_getter=cycle_id_getter,
+            clock=clock,
+        )
     if provider == "anthropic":
         return AnthropicMessagesAdapter(spec, transport=transport)
     if provider in ("openai_compatible", "openai", "gemini"):

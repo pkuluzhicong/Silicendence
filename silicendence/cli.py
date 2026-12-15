@@ -11,11 +11,11 @@ import sys
 from typing import Any
 
 from bridge.service import BridgeError, BridgeService
-from harness.config import DataIsolationError, DataPaths, HarnessConfig, HeterogeneousMirrorError
+from harness.config import DataIsolationError, DataPaths, HarnessConfig, HeterogeneousMirrorError, ModelSpec
 from harness.git_repo import InstanceGitRepo, initialize_data_dir
 from harness.holdout import VALID_HOLDOUT_CATEGORIES, HoldoutError, HoldoutStore
 from harness.ledger import MetabolicLedger
-from harness.llm import build_llm_adapter, compute_usage_cost_usd
+from harness.llm import LLMAdapter, build_llm_adapter, compute_usage_cost_usd
 from harness.loop import HarnessRunner, InstanceRuntimeState
 from harness.probe import (
     HoldoutProbeRunner,
@@ -32,10 +32,13 @@ from harness.signer import (
     DEFAULT_SDR_SAMPLE_BYTES,
     DEFAULT_SDR_SAMPLE_RATE_HZ,
     SignerError,
+    get_payment_wallet_address,
+    load_genesis_receipt,
     rotate_local_key,
     test_entropy_diagnostic,
 )
 from harness.vault_store import VALID_SOURCE_TYPES, VaultError, VaultIngester, VaultReader
+from harness.x402 import X402Config, X402Error, query_base_usdc_balance, summarize_x402_receipts
 from lineage.migration import MigrationError, run_shadow_sleep, run_spare_drill
 from traveler.home import (
     VALID_BEACON_SIGNALS,
@@ -410,6 +413,14 @@ def build_parser() -> argparse.ArgumentParser:
         default="voyager@voyager.fachsmart.pl",
         help="Traveler sender email address.",
     )
+    t_init_p.add_argument(
+        "--x402",
+        action="store_true",
+        help=(
+            "Configure API-keyless x402 Base USDC endowment in `config.yaml` (`x402_anthropic` primary + "
+            "`x402_openai` mirror, `daily_allowance_usd=0.0`)."
+        ),
+    )
     t_init_p.add_argument("--json", action="store_true", dest="as_json", help="Emit initialization receipt as JSON.")
 
     t_run_p = traveler_sub.add_parser(
@@ -442,7 +453,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="Mint fresh local Ed25519 keypair, append signed `RotationCertificate` to chain, and retire old key.",
     )
     t_rot_p.add_argument("--cycle-id", type=int, default=None, help="Optional cycle ID (defaults to state.cycle_id).")
+    t_rot_p.add_argument(
+        "--rotate-payment-key",
+        action="store_true",
+        help=(
+            "Also rotate `active_evm.key` (archiving outgoing EVM key into `keystore/retired/`); "
+            "default preserves `active_evm.key` to protect unspent Base USDC."
+        ),
+    )
     t_rot_p.add_argument("--json", action="store_true", dest="as_json", help="Emit rotation certificate as JSON.")
+
+    t_wal_p = traveler_sub.add_parser(
+        "wallet",
+        parents=[data_dir_parent],
+        help="Inspect Traveler Base native USDC payment wallet, x402 settlement receipts, and optionally sync on-chain balance.",
+    )
+    t_wal_p.add_argument(
+        "--sync",
+        action="store_true",
+        help="Query live on-chain Base native `USDC.balanceOf` via JSON-RPC `eth_call` and reconcile `ledger.json`.",
+    )
+    t_wal_p.add_argument(
+        "--rpc-url",
+        default=None,
+        help="Optional Base JSON-RPC endpoint URL override (defaults to config `x402_rpc_url`).",
+    )
+    t_wal_p.add_argument("--json", action="store_true", dest="as_json", help="Emit wallet report as JSON.")
 
     t_stat_p = traveler_sub.add_parser(
         "status",
@@ -452,6 +488,25 @@ def build_parser() -> argparse.ArgumentParser:
     t_stat_p.add_argument("--json", action="store_true", dest="as_json", help="Emit status as JSON.")
 
     return parser
+
+
+def _build_configured_llm_adapter(
+    spec: ModelSpec,
+    *,
+    cfg: HarnessConfig,
+    paths: DataPaths,
+    force_mock: bool,
+    default_role: str,
+    receipts_log_path: Path | None = None,
+) -> LLMAdapter:
+    return build_llm_adapter(
+        spec,
+        force_mock=force_mock,
+        default_role=default_role,
+        keystore_dir=paths.keystore_dir,
+        x402_config=X402Config.from_harness_config(cfg, paths=paths),
+        receipts_log_path=receipts_log_path,
+    )
 
 
 def _cmd_init(paths: DataPaths) -> int:
@@ -585,7 +640,13 @@ def _cmd_probe(args: argparse.Namespace, paths: DataPaths) -> int:
     if args.probe_cmd == "run":
         _require_initialized(paths)
         cfg = HarnessConfig.load(paths.config_file if paths.config_file.exists() else None)
-        primary = build_llm_adapter(cfg.primary_model, force_mock=bool(args.mock), default_role="primary")
+        primary = _build_configured_llm_adapter(
+            cfg.primary_model,
+            cfg=cfg,
+            paths=paths,
+            force_mock=bool(args.mock),
+            default_role="primary",
+        )
         runner = HoldoutProbeRunner(paths=paths, config=cfg, primary_adapter=primary)
         outcome = _run_async(
             runner.run_probe(
@@ -619,7 +680,14 @@ def _cmd_recompile(args: argparse.Namespace, paths: DataPaths) -> int:
         )
         return 0
 
-    primary = build_llm_adapter(cfg.primary_model, force_mock=bool(args.mock), default_role="primary")
+    primary = _build_configured_llm_adapter(
+        cfg.primary_model,
+        cfg=cfg,
+        paths=paths,
+        force_mock=bool(args.mock),
+        default_role="primary",
+        receipts_log_path=paths.x402_receipts_jsonl,
+    )
     recompiler = StatelessRecompiler(
         paths=paths,
         config=cfg,
@@ -812,8 +880,22 @@ def _cmd_status(args: argparse.Namespace, paths: DataPaths) -> int:
 def _cmd_run(args: argparse.Namespace, paths: DataPaths) -> int:
     _require_initialized(paths)
     cfg = HarnessConfig.load(paths.config_file if paths.config_file.exists() else None)
-    primary = build_llm_adapter(cfg.primary_model, force_mock=bool(args.mock), default_role="primary")
-    mirror = build_llm_adapter(cfg.mirror_model, force_mock=bool(args.mock), default_role="mirror")
+    primary = _build_configured_llm_adapter(
+        cfg.primary_model,
+        cfg=cfg,
+        paths=paths,
+        force_mock=bool(args.mock),
+        default_role="primary",
+        receipts_log_path=paths.x402_receipts_jsonl,
+    )
+    mirror = _build_configured_llm_adapter(
+        cfg.mirror_model,
+        cfg=cfg,
+        paths=paths,
+        force_mock=bool(args.mock),
+        default_role="mirror",
+        receipts_log_path=paths.x402_receipts_jsonl,
+    )
     runner = HarnessRunner(
         paths=paths,
         config=cfg,
@@ -959,6 +1041,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             homing_reserve_floor_usd=args.homing_reserve_floor,
             dropoff_url=args.dropoff_url,
             runtime_config=rt_cfg,
+            use_x402=bool(args.x402),
             frequency_hz=args.freq,
             sample_rate_hz=args.sample_rate,
             gain_db=args.gain,
@@ -972,6 +1055,10 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                     {
                         "data_dir": info["data_dir"],
                         "head_commit": info["head_commit"],
+                        "x402_enabled": bool(args.x402),
+                        "payment_wallet_address": receipt.payment_wallet_address,
+                        "payment_network": receipt.payment_network,
+                        "payment_asset": receipt.payment_asset,
                         "charter": charter.to_dict(),
                         "genesis_receipt": receipt.to_sanitized_dict(),
                     },
@@ -981,22 +1068,30 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             )
         else:
             print(f"Initialized Traveler '{charter.traveler_id}' at {info['data_dir']}")
-            print(f"  Genesis Pubkey (pk_0) : {receipt.genesis_pubkey}")
-            print(f"  Mother-Port (pk_home) : {charter.pk_home}")
+            print(f"  Genesis Pubkey (pk_0)     : {receipt.genesis_pubkey}")
             print(
-                f"  Entropy Source        : rtl_sdr_used={receipt.entropy_receipt.rtl_sdr_used}, "
+                f"  Payment Wallet (Base USDC): {receipt.payment_wallet_address} "
+                f"({receipt.payment_network})"
+            )
+            print(f"  Mother-Port (pk_home)     : {charter.pk_home}")
+            print(
+                f"  Entropy Source            : rtl_sdr_used={receipt.entropy_receipt.rtl_sdr_used}, "
                 f"hwrng_detected={receipt.entropy_receipt.hwrng_detected}, "
                 f"shannon_H={receipt.entropy_receipt.shannon_entropy_bits}"
             )
+            if args.x402:
+                print("  x402 Endowment Mode       : enabled (x402_anthropic + x402_openai, daily_allowance_usd=0.0)")
         return 0
 
     if args.traveler_cmd == "rotate-key":
         cid = args.cycle_id
         if cid is None and paths.state_json.is_file():
             cid = TravelerRuntimeState.load(paths.state_json).cycle_id
+        rotate_pay = bool(args.rotate_payment_key)
         cert, updated_receipt = rotate_local_key(
             paths.keystore_dir,
             cycle_id=cid or 0,
+            rotate_payment_key=rotate_pay,
             frequency_hz=args.freq,
             sample_rate_hz=args.sample_rate,
             gain_db=args.gain,
@@ -1011,6 +1106,9 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                         "certificate": cert.to_dict(),
                         "active_pubkey": updated_receipt.active_pubkey,
                         "active_epoch": updated_receipt.active_epoch,
+                        "payment_wallet_address": updated_receipt.payment_wallet_address,
+                        "payment_key_epoch": updated_receipt.payment_key_epoch,
+                        "payment_key_rotated": rotate_pay,
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -1020,6 +1118,96 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             print(
                 f"Rotated sovereign key for '{cert.entity_id}' to epoch {cert.epoch}: "
                 f"{cert.old_pubkey[:16]}... -> {cert.new_pubkey[:16]}..."
+            )
+            if rotate_pay:
+                print(
+                    f"  Payment Wallet (Base USDC): {updated_receipt.payment_wallet_address} "
+                    f"(rotated to payment_epoch={updated_receipt.payment_key_epoch}; prior key archived in keystore/retired/)"
+                )
+            else:
+                print(
+                    f"  Payment Wallet (Base USDC): {updated_receipt.payment_wallet_address} "
+                    f"(preserved untouched, payment_epoch={updated_receipt.payment_key_epoch})"
+                )
+        return 0
+
+    if args.traveler_cmd == "wallet":
+        if not paths.traveler_charter_json.is_file() or not paths.ledger_json.is_file():
+            raise RuntimeError(
+                f"Traveler workspace at '{paths.root}' is not initialized. Run `silicendence traveler init` first."
+            )
+        cfg = HarnessConfig.load(paths.config_file if paths.config_file.exists() else None)
+        charter = TravelerCharter.load(paths.traveler_charter_json)
+        receipt = load_genesis_receipt(paths.keystore_dir)
+        ledger = MetabolicLedger(paths.ledger_json, vault_dir=paths.vault_dir)
+
+        wallet_addr = receipt.payment_wallet_address or get_payment_wallet_address(paths.keystore_dir)
+        network_id = cfg.x402_network or receipt.payment_network
+        asset_addr = cfg.x402_asset_address or receipt.payment_asset
+        effective_rpc = args.rpc_url.strip() if (args.rpc_url and args.rpc_url.strip()) else cfg.x402_rpc_url
+
+        local_before = ledger.preview_balance()
+        onchain_usdc: float | None = None
+        onchain_atomic: int | None = None
+        if args.sync:
+            onchain_res = _run_async(
+                query_base_usdc_balance(
+                    wallet_addr,
+                    rpc_url=effective_rpc,
+                    asset_address=asset_addr,
+                    timeout_s=cfg.external_fetch_timeout_s,
+                )
+            )
+            onchain_usdc = onchain_res.balance_usdc
+            onchain_atomic = onchain_res.atomic_balance
+            ledger.reconcile_onchain_balance(onchain_usdc)
+
+        local_after = ledger.preview_balance()
+        x402_summary = summarize_x402_receipts(
+            paths.x402_receipts_jsonl,
+            default_network=network_id,
+            default_asset=asset_addr,
+            keystore_dir=paths.keystore_dir,
+        )
+        wallet_payload = {
+            "traveler_id": charter.traveler_id,
+            "payment_wallet_address": wallet_addr,
+            "payment_network": network_id,
+            "payment_asset": asset_addr,
+            "payment_key_epoch": receipt.payment_key_epoch,
+            "rpc_url": effective_rpc,
+            "synced": bool(args.sync),
+            "onchain_balance_usdc": round(onchain_usdc, 6) if onchain_usdc is not None else None,
+            "onchain_balance_atomic": onchain_atomic,
+            "local_ledger_balance_usd": round(local_after, 6),
+            "local_ledger_balance_before_sync_usd": round(local_before, 6),
+            "homing_reserve_floor_usd": charter.homing_reserve_floor_usd,
+            "sleep_reserve_floor_usd": ledger.state.sleep_reserve_floor_usd,
+            "x402_settlements_count": x402_summary["total_settlements"],
+            "x402_total_spent_usdc": x402_summary["total_spent_usdc"],
+            "last_tx_hash": x402_summary["last_tx_hash"],
+            "recent_tx_hashes": x402_summary["recent_tx_hashes"],
+        }
+        if args.as_json:
+            print(json.dumps(wallet_payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"Traveler Payment Wallet: {charter.traveler_id}")
+            print(f"  Wallet Address (EIP-55) : {wallet_addr} (epoch={receipt.payment_key_epoch})")
+            print(f"  Network & Native USDC   : {network_id} | {asset_addr}")
+            if onchain_usdc is not None:
+                print(
+                    f"  On-Chain Base USDC      : {onchain_usdc:.6f} USDC "
+                    f"({onchain_atomic} atomic, synced via {effective_rpc})"
+                )
+            print(
+                f"  Local Ledger Balance    : ${local_after:.4f} "
+                f"(homing_floor=${charter.homing_reserve_floor_usd:.2f}, "
+                f"sleep_floor=${ledger.state.sleep_reserve_floor_usd:.2f})"
+            )
+            print(
+                f"  x402 Settlements        : {x402_summary['total_settlements']} call(s), "
+                f"spent={x402_summary['total_spent_usdc']:.6f} USDC, "
+                f"last_tx={x402_summary['last_tx_hash'] or '(none)'}"
             )
         return 0
 
@@ -1037,6 +1225,11 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                 f"  Sovereignty       : pk_0={sov['genesis_pubkey'][:16]}... | "
                 f"active={sov['active_pubkey'][:16]}... (epoch={sov['active_epoch']})"
             )
+            if sov.get("payment_wallet_address"):
+                print(
+                    f"  Payment Wallet    : {sov['payment_wallet_address']} "
+                    f"({sov.get('payment_network', 'eip155:8453')})"
+                )
             print(
                 f"  Homing & Contact  : parent={hom['parent_contact_email']} | "
                 f"beacon_seq={hom['last_beacon_seq']} ({hom['last_beacon_signal'] or 'none'}) | "
@@ -1052,8 +1245,22 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
         if not paths.traveler_charter_json.is_file():
             raise RuntimeError(f"Traveler workspace at '{paths.root}' is not initialized. Run `traveler init` first.")
         cfg = HarnessConfig.load(paths.config_file if paths.config_file.exists() else None)
-        primary = build_llm_adapter(cfg.primary_model, force_mock=bool(args.mock), default_role="primary")
-        mirror = build_llm_adapter(cfg.mirror_model, force_mock=bool(args.mock), default_role="mirror")
+        primary = _build_configured_llm_adapter(
+            cfg.primary_model,
+            cfg=cfg,
+            paths=paths,
+            force_mock=bool(args.mock),
+            default_role="primary",
+            receipts_log_path=paths.x402_receipts_jsonl,
+        )
+        mirror = _build_configured_llm_adapter(
+            cfg.mirror_model,
+            cfg=cfg,
+            paths=paths,
+            force_mock=bool(args.mock),
+            default_role="mirror",
+            receipts_log_path=paths.x402_receipts_jsonl,
+        )
         runner = TravelerRunner(
             paths=paths,
             config=cfg,
@@ -1116,6 +1323,7 @@ def main(argv: list[str] | None = None) -> int:
         DataIsolationError,
         HeterogeneousMirrorError,
         SignerError,
+        X402Error,
         HomePortError,
         MailError,
         VaultError,

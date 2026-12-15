@@ -21,6 +21,7 @@ from harness.gateway import CycleWorkspace, SleepCommitProposal, ToolGateway
 from harness.git_repo import InstanceGitRepo, format_utc_iso, initialize_data_dir
 from harness.holdout import HoldoutStore
 from harness.llm import LLMAdapter, LLMRequest, build_llm_adapter, compute_usage_cost_usd
+from harness.x402 import X402Config
 from harness.mirror import CrossModelMirror
 from harness.probe import PROBE_STATIC_ROLE_ANCHOR, read_committed_cycle_id, read_committed_head_memory, sanitize_blind_candidate_text
 from harness.provenance import count_effective_memory_chars
@@ -321,11 +322,20 @@ async def run_shadow_sleep(
     )
     cycle_log_path = paths.cycles_dir / f"cycle-{target_cycle:04d}.jsonl"
 
+    x402_cfg = X402Config.from_harness_config(candidate_cfg, paths=paths)
     primary = candidate_primary_adapter or build_llm_adapter(
-        candidate_cfg.primary_model, force_mock=force_mock, default_role="primary"
+        candidate_cfg.primary_model,
+        force_mock=force_mock,
+        default_role="primary",
+        keystore_dir=paths.keystore_dir,
+        x402_config=x402_cfg,
     )
     mirror_ad = candidate_mirror_adapter or build_llm_adapter(
-        candidate_cfg.mirror_model, force_mock=force_mock, default_role="mirror"
+        candidate_cfg.mirror_model,
+        force_mock=force_mock,
+        default_role="mirror",
+        keystore_dir=paths.keystore_dir,
+        x402_config=x402_cfg,
     )
 
     real_vault_reader = VaultReader(paths.vault_dir)
@@ -593,7 +603,13 @@ async def run_spare_drill(
     now_iso = format_utc_iso(now_dt)
 
     spare_spec, resolved_weights_sha = load_spare_model_spec(spare_yaml_path, cli_weights_sha256=weights_sha256)
-    adapter = spare_adapter or build_llm_adapter(spare_spec, force_mock=force_mock, default_role="primary")
+    adapter = spare_adapter or build_llm_adapter(
+        spare_spec,
+        force_mock=force_mock,
+        default_role="primary",
+        keystore_dir=paths.keystore_dir,
+        x402_config=X402Config.from_harness_config(baseline_config, paths=paths),
+    )
 
     raw_head_memory, head_sha = read_committed_head_memory(paths.instance_dir)
     cycle_id = read_committed_cycle_id(paths.instance_dir)
