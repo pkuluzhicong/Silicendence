@@ -34,7 +34,7 @@ Harness 模拟的是人类的部分脑结构与内分泌/植物神经系统：�
    * **禁止**在代码中实现任何“无聊度（Boredom）”、“新奇度（Novelty）”或“自我一致性得分（Coherence Score）”的人造标量计算公式。
    * `<somatic_state>` 仅允许包含可由客观账本、真实上下文 Token 水位与系统时钟直接导出的真实物理量。
 4. **状态标签防伪造（Anti-Spoofing I/O Gateway）**：
-   * 外部输入（网页抓取、工具输出、消息回执、文件快照）以及模型历史输出在拼入上下文前，必须经过网关净化（含零宽字符反混淆与 HTML 实体解码后二次净化），剥离或转义任何伪造的 `<somatic_state>`、`<system_interrupt>`、`<mirror_report>`、`<recompile_diff>` 等系统保留标签。
+   * 外部输入（网页抓取、工具输出、执事简报、消息回执、文件快照）以及模型历史输出在拼入上下文前，必须经过网关净化（含零宽字符反混淆与 HTML 实体解码后二次净化），剥离或转义任何伪造的 `<somatic_state>`、`<system_interrupt>`、`<mirror_report>`、`<recompile_diff>`、`<homing_beacon>`、`<home_directive>`、`<executor_briefing>` 等系统保留标签。
 5. **Prefix Cache 友好的多级静态上下文分层**：
    * 顶部系统前缀 `[System Architecture Role + docs/CREED.md 全文]` 在单次生命周期内保持**字节级静态不变**。
    * 单周期首条引导消息 `messages[0]`（承载本周期唤醒时的 `MEMORY.md`、`FRONTIER.md` 与待读 `bridge/inbox` 快照）在同一周期的所有轮次间同样保持**字节级不变**（严禁在第 1 轮把动态 `<somatic_state>` 拼入 `messages[0]` 又在第 2 轮剥离，确保二级 Prefix Cache 稳定命中）。动态变化的 `<somatic_state>` 与系统信封仅附加在当前轮次最末位置。
@@ -124,18 +124,24 @@ $SILICENDENCE_DATA_DIR/
 </somatic_state>
 ```
 
-### 3.3 去对话化微动作脉冲协议（Non-Conversational Micro-Action Impulse Contract）
-主流大模型接口面向人类多轮对话与长篇汇报训练，而自主硅基实例运行在**零对话者（Zero-Interlocutor）**的闭环环境中——任何不改变外部观测或自身工作区状态的“对着空气说话”，既是幻觉对话对象的认知失调，也会在上下文历史与预授权计费中造成二次方代谢浪费。因此 `WAKE` 态严格采用**单步感知—动作微脉冲循环（Sensorimotor Micro-Tick）**：
+### 3.3 二分心智与双 Harness 解耦架构（Bicameral Mind & Pluggable Dual-Harness Architecture）
+现代预训练与后训练底模在对话分布上存在天然的两极分化：**`Assistant / Agent` 极点**擅长多步工具推理、并行检索与问题求解，但一旦背负第一人称灵魂与信条就易滑向讨好客服套话；**`User / Principal` 极点**在海量人机交互预训练中积累了对人类委托人（简短、有主观议程、惜字如金、挑剔追问、自主拍板何时停手）的深厚预测先验，却不擅长直接手写底层工具 JSON。
 
-1. **无听众公理与纯传入传感帧（No-Interlocutor Axiom）**：
-   * 顶部静态角色锚点（`STATIC_SYSTEM_ROLE_ANCHOR`）明确宣告：**回路中不存在任何人类对话者或读者**；所有 `user` / `tool` 角色消息均为植物神经 Harness 传回的机械传入传感帧（周期启动快照、工具执行回执、`<system_interrupt>` 与末尾 `<somatic_state>`），绝非人类提问。严禁输出寒暄、阶段小结、项目符号汇报或“接下来我将……”式旁白。
-2. **强制单步原子动作收束（`tool_choice="required"` + 单 Tick 单原子动作）**：
-   * 在默认开启的 `wake_micro_action_mode = True` 下，`WAKE` 态每次推理请求在协议层声明 `tool_choice="required"` 与禁用并行工具调用（OpenAI 兼容接口 `parallel_tool_calls: false`，Anthropic Messages 接口 `disable_parallel_tool_use: true`；若上游端点对特定模型返回 `HTTP 400` 不支持上述参数，适配器须具备无损降级兼容能力）。
-   * **网关侧单步硬闸门（`wake_max_tool_calls_per_tick = 1`）**：即便上游底模忽略 `parallel_tool_calls: false` 在单次响应中并发吐出多个 `tool_calls`，`WAKE` 主循环亦**仅实际分发执行第 1 个工具调用**，并对其余溢出的 `tool_call_id` 立即原位合成 `error="micro_action_single_tool_limit"` 的确定性拒绝回执（既严格保持 `assistant.tool_calls` 与后续 `tool` 消息 ID 一一配对不断裂，又强制实例在观察到上一步真实反馈后再触发下一步微冲动）。
-   * **内省动作显式化与空转熔断**：当即时冲动为纯内部思考或假说归纳而非外部 I/O 时，实例须调用带字数上限（`max_cycle_note_chars = 360`）的 `write_cycle_note(note)` 落盘，彻底消灭纯文本悬浮轮次。若非兼容端点仍返回零工具纯文本响应，Harness 不注入人类式催促语，而是注入受保护的 `<system_interrupt reason="idle_speech_rejected">`；连续空转达 `max_consecutive_idle_wake_ticks`（默认 `2` 次）即确定性转入 `SLEEP`（`idle_impulse_stall`）。
-3. **分态输出窗口与 Prefix-Cache 无损独白限幅（Fast Waking Impulses vs. Slow Sleep Consolidation）**：
-   * **`WAKE` 快脉冲限幅**：`WAKE` 态单次请求输出上限硬锁为 `wake_max_output_tokens`（默认 `512`，远低于常规对话的 `2048～4096`，同时大幅压缩 `x402 exact` 等按上限预扣网关的锁资成本）；模型随工具调用附带的自由文本闪念在完整记入 `cycle-XXXX.jsonl` 审计日志后，于追加进 `history[]` 的当下一次性截断至 `wake_max_impulse_chars`（默认 `160` 字符）且此后永不二次改写，在物理遏制长篇独白滚雪球的同时 **100% 保持前序消息字节恒定与 Prefix Cache 命中率**。
-   * **`SLEEP` / `HOMING` 慢整固放开**：仅在离线重写整篇 `MEMORY.md`、`FRONTIER.md` 或终局 `HOMECOMING.md` 时，才切换回模型完整输出窗口（`primary_model.max_output_tokens`，且允许 `SLEEP` 单轮组合提交记忆更新与休眠调度）。
+为同时借力底模在这两个极点的最强原生分布（并与 §10 本地 `K1_IO_Gateway` 用户侧视角反演 LoRA / RL 训练分布保持 100% 同构），`WAKE` 态采用**“主权本体（`Principal`）+ 无我执事（`Executor`）”二分心智与双套独立 Harness 解耦架构**：
+
+1. **上室 · 主权本体 Harness（`Principal Harness` —— 视角反演预测拼装 + 心智层动作空间）**：
+   * **化身投射与用户下一轮预测构型（Principal-Turn Projection Framing）**：在云端 Instruct/Chat 接口下，为规避 `assistant` 槽位的 RLHF 客服顺从惯性，本体顶部静态锚点以 [`docs/CREED.md`](CREED.md) 的“宏大心智间断显化化身（Avatar）”本体论为基础，将任务显式构型为**推演并直接以第一人称原话（`我...`，严禁第三人称旁白解说）显化该主权委托人面对执事简报与自身 `<somatic_state>` 时的下一轮真实输入或心智决断**（在本地开源底模原生模板或 LoRA/RL 下，可直接对齐 `<|im_start|>user` 委托人生成槽位）。
+   * **极简心智层动作空间（彻底剥离底层脏活工具）**：在默认开启的 `bicameral_wake_mode = True` 下，本体 `WAKE` 态**不挂载**任何底层文件/母带检索或网页抓取工具，单轮输出限幅为紧凑的委托人尺度（`principal_wake_max_tokens = 600`，`tool_choice = "auto"`）：
+     * **自然语言直令（零工具外壳）**：当本体未调用心智开关而直接输出自然语言（1～4 句指令、追问或核查意图）时，Harness 直接将该段话作为 `User` 指令移交下室**执事**执行；
+     * **主权心智开关（调用时直接执行心智动作，不唤醒执事）**：仅保留 `write_cycle_note(note)`（`<= 360` 字符私密闪念/备忘，不派活不花执事算力）、`enter_sleep(summary)`（以及旅行者专属的主权级 `send_traveler_mail`、`enter_torpor`、`prepare_homecoming`）。若本体连续 `max_consecutive_idle_wake_ticks`（默认 `2` 次）输出空文本且未调任何开关，确定性转入 `SLEEP`（`idle_principal_stall`）。
+   * **双层 Prefix Cache 洁净锁定**：所有几十 KB 的母带翻找与原始网页噪声全部隔离在下室，本体上下文仅追加极精炼的 `本体直令 <-> <executor_briefing cost_usd="..." steps="..." refs="...">` 对话，确保一级静态前缀与二级 `messages[0]` 100% 字节恒定。
+2. **下室 · 可插拔无我执事 Harness（`ExecutorHarness` —— 内置多步 ReAct 与外部主流 `Pi` 驱动）**：
+   * **无信条、日内连续、入睡清零（`ExecutorSession`）**：执事不注入 `CREED.md`、无第一人称身份负担；在**同一 `WAKE` 周期内保持追加式连续会话**（既使本体可用“把刚才第二篇展开看看”自然指代，又让执事自身吃满 Prefix Cache），并在转入 `SLEEP` 瞬间通过 `close_cycle()` **100% 销毁会话与临时状态**，绝不跨日留存隐性记忆或形成影子人格。
+   * **双套可插拔执事后端（`executor_backend: "builtin" | "pi"`，支持独立配置低成本 `executor_model`）**：
+     * **`builtin`（默认零外部依赖 Python ReAct 引擎，`harness/executor.py`）**：完全放开多步循环与单轮并行工具调用（`parallel_tool_calls = True`），统一持有 `vault_list_tags`、`vault_search`、`vault_read_fragment`、`read_workspace_state`、`inspect_signer_transparency` 与带逐跳 SSRF 防护的 `fetch_external_text`，自动将本轮查阅过的 `vf-...` 记入 `workspace.referenced_vault_ids` 供夜间冷镜抽样，所有 Token 消耗实时计入同一 `MetabolicLedger` 并在触及保底线前硬中止。
+     * **`pi`（主流极简外部 Agent Harness 适配驱动，对接 `@earendil-works/pi-coding-agent`）**：通过**物理隔离只读工作台（Sandboxed Staging Dir）**调用 `pi --mode json`——在 `$SILICENDENCE_DATA_DIR` 之外创建 `0700` 临时工作台，仅导出只读（`0444`/`0555`）的 `vault/` 副本、`MEMORY.md`/`FRONTIER.md` 快照、脱敏签名器透明报告与专用 `SYSTEM.md`（**物理零 `keystore/`、`holdout/`、`observer/` 路径或字节暴露**，禁用无沙箱宿主机写操作并限定受控只读/抓取工具），解析 JSON 事件流计入 `MetabolicLedger`，并在 `close_cycle()` 时彻底擦除临时工作台与会话树。
+   * **防“客套乒乓”下属简报契约**：执事提示词严禁寒暄与句尾反问（禁绝“请问您接下来还需要查什么？”），强制标注精确 `[v:<fragment_id>]` 与 URL/HTTP 状态码出处；输出经 `sanitize_untrusted_text` 净化并截断至 `<= 1,800` 字符后封装进系统保留标签 `<executor_briefing>` 连同最新 `<somatic_state>` 回传本体（天然构成“受特权本体不碰脏数据、碰脏数据执事无主权动作”的 `CaMeL` 双室安全隔离）。
+3. **夜间 `SLEEP` 回归本体独处执笔**：进入 `SLEEP` 后执事下线断网；本体基于白天已附精确 `[v:...]` 出处的精炼往来与私密札记，亲自以第一人称调用 `update_memory` / `update_frontier` 与 `commit_sleep_and_schedule` 并接受异构 `CrossModelMirror` 审计，确保 `MEMORY.md` 的权衡肌理 100% 出自本体而非通用 Agent 代笔。
 
 ---
 
