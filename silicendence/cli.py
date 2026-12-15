@@ -437,7 +437,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--temperament",
         dest="temperament",
         default=None,
-        help="Optional explicit genesis temperament text overriding physical-entropy temperament roll.",
+        help="Optional explicit genesis temperament ('P01'..'P08' prototype ID or custom override text).",
     )
     t_init_p.add_argument(
         "--no-seed-pack",
@@ -1091,6 +1091,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                         "payment_asset": receipt.payment_asset,
                         "persona_seed_hex": receipt.persona_seed_hex,
                         "temperament_derivation": info.get("temperament_derivation"),
+                        "temperament_prototype_id": info.get("temperament_prototype_id"),
                         "temperament_summary": info.get("temperament_summary"),
                         "temperament_fragment_id": info.get("temperament_fragment_id"),
                         "compass_fragment_id": info.get("compass_fragment_id"),
