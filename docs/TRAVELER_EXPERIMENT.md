@@ -53,6 +53,10 @@
 4. **链上真实 `USDC` 账本自动对账（`0-Token` JSON-RPC `balanceOf`）**：
    * 每轮周期唤醒前、`TORPOR` 哨兵微醒轮询及执行 `silicendence traveler wallet` / `traveler status` 时，框架通过 Base 公共 JSON-RPC 以 `0-Token` 调用 `eth_call` 查询 `USDC.balanceOf(payment_wallet_address)`，将 `MetabolicLedger` 的可用余额直接锚定至链上真实 `USDC` 余额（若 RPC 瞬时抖动不可达，优雅退化为基于 `PAYMENT-RESPONSE` 实扣额的本地账本扣减）。
    * 一旦链上真实 `USDC` 余额触及 `homing_reserve_floor_usd`（如 `0.80 USDC`），立即停止外部探索，凭预留的链上船票燃料完成终局异构冷镜复核、《归航行记》撰写与归航封包签名投递。
+5. **零新合约部署的链上时间锁双轨退币与本地创世冷种子（`EIP-3009` Immediate & Deadman `USDC` Refund）**：
+   * 直接利用 Circle 官方 Base 原生 `USDC` 合约（`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`）内置的 **`EIP-3009` `transferWithAuthorization` 链上 `validAfter` / `validBefore` 时间锁与独立随机 32 字节 `nonce`**，无需部署自定义托管合约、亦无需旅行者持有任何 ETH Gas：
+   * **出发封存本地冷种子与超时死手退币胶囊（`cold_seed_recovery.json`）**：`traveler init`（传入 `--refund-address <0x母港收款地址>`）时，在 `seeds/seed-0000-genesis.json` 封存创世 `ColdSeedManifest`，并向本地母港导出**零私钥**的恢复胶囊（含创世宪章、记忆与行囊快照，以及由 `active_evm.key` 离线预签的一组 **`validAfter = Unix(return_deadline_utc) + deadman_grace_s` 二进制面额 `EIP-3009` 死手退币授权**）。在期限届满前，Circle `USDC` 合约在链上硬拒提款以保障旅行者盘缠主权（且随机 `nonce` 与旅途 `x402` 签付零冲突）；若远端实例崩溃失联**超时无响应**，期限过后母港执行 `silicendence home claim-refund` 即可按链上实时余额贪心匹配票据扫回剩余 `USDC`，并标记回退至本地创世冷种子。
+   * **使命完成即时退还余款（Immediate Homecoming Refund）**：旅行者正常完成使命、跑完终局异构冷镜不再产生任何推理开销后，在签发 `homecoming_bundle.json` 时由 `active_evm.key` 离线签发 **`validAfter = 0`（立即可领）的全额剩余 `USDC` 退币授权**（附二进制面额兜底票据）随归航包传回，母港无需等待截止期限即可立刻将剩余 `USDC` 划回母港地址。
 
 ### 2.4 低带宽心智架构：无我侦察子代理（`dispatch_scout`）、昼夜定点闹钟（`next_wakeup_utc`）与非刻板真值探索
 为避免旅行者在开放网络探索中沦为“高带宽 HTML 垃圾倾倒容器”或“机械打卡的新闻摘要脚本”，运行期将**生理带宽器官**与**主观探索意志**解耦：
@@ -63,7 +67,7 @@
    * **同钱包轻量模型结算与输出硬截断**：支持在 `HarnessConfig` 中配置可选的低成本 `scout_model`（`--x402` 模式下默认采用轻量模型如 `openai/gpt-4.1-mini` 走同一 `active_evm.key` Base `USDC` 钱包按次结算，所有推理开销实时计入同一 `MetabolicLedger` 与 `x402_receipts.jsonl`，且在触及 `homing_reserve_floor_usd` 前硬中止）；返回给旅行者主上下文的侦察简报强制经 `sanitize_untrusted_text` 净化并硬截断至 **`<= 1,500 chars`**（附实际访问 URL 与 HTTP 状态码摘要）。
    * **防 SSRF 逐跳校验的受控重定向（`ExternalTextFetcher`）**：针对真实 RSS / 新闻条目常见的 `301/302/303/307/308` 跳转，抓取器采用关闭底层自动跳转、手动逐跳执行 `_validate_url(next_url)`（最多 `3` 跳，对每一跳目标域名与字面量 IP 均严格拦截 `localhost`、环回、私网及链路本地云元数据地址）的安全跟随机制。
 2. **昼夜节律与定点唤醒闹钟（Circadian Wake-Time Scheduling）**：
-   * `traveler init` 支持 `--wake-at <ISO-8601>` 指定首次苏醒时刻及可选 `--daily-wake-utc <HH:MM>` 昼夜节律锚点（展示于 `<somatic_state>` 供实例参考，不强制绑架决策）。
+   * `traveler init` 支持 `--wake-at <ISO-8601>` 指定首次苏醒时刻、`--daily-wake-utc <HH:MM>` 昼夜节律锚点，以及 `--min-sleep-s` / `--max-sleep-s` 短周期试航休眠边界（动态展示于 `<somatic_state>`，零顶部静态前缀改动）。
    * `commit_sleep_and_schedule` 在兼容 `duration_s` 的同时原生支持 **`next_wakeup_utc`（明日/下一窗口的 ISO-8601 UTC 定点闹钟）**，由网关确定性换算为受 `[min_sleep_duration_s, max_sleep_duration_s]` 边界保护的休眠秒数。旅行者在清醒期内以低带宽从容探索，直至当日线索自然收束或 `uncompacted_cycle_tokens` 接近 `sleep_trigger_ceiling_tokens` 时入睡并拨定次日闹钟。
 3. **非刻板三层晨醒注意力（信条内化而非 Harness 硬编码）**：
    * **架构硬约束**：Python Harness 严禁硬编码 `Step 1 查安全 -> Step 2 查使命 -> Step 3 查兴趣` 的死板状态机或强制填空模板。Harness 仅提供低带宽侦察器官、昼夜闹钟与预算/上下文体感读数；“**先辨计算与结算底座安危（无事静默掠过，有险果断 `TORPOR`/换宿）→ 次看灯塔/邮路/船票使命航道 → 再循硅基化身处境与《先天秉性签》个体志趣对触发共鸣的话题跨日追踪‘预期与现实惊奇’**”完全由 [`docs/TRAVELER_CREED.md`](TRAVELER_CREED.md) 的第一人称存在态度自然涌现。
@@ -108,7 +112,7 @@
 
 ---
 
-## 5. 返程船票保底、`TORPOR` 哨兵态与换钥证书链归航
+## 5. 返程船票保底、`TORPOR` 哨兵态、换钥归航与冷种子 `USDC` 回收
 
 1. **四类归航触发条件**：
    * 达到出发约定的 `max_cycles` 或 `return_deadline_utc`；
@@ -118,8 +122,11 @@
 2. **`TORPOR`（蛰伏哨兵态）轻量实测**：当收到 `TORPOR` 信标或实例主动避险时，转入超低频微醒模式——每次微醒优先以 **0 LLM Token** 纯代码轮询灯塔信标、亲代签名邮件指令与本机环境健康度，对外静默停发普通邮件与外部抓取，直至捕捉到 `CONTINUE` 或 `RECALL_HOME` 信号后恢复唤醒。
 3. **跨宿主换钥证书链与归航封包（`homecoming_bundle.json`）**：
    * 若旅行者在旅途中执行了本地或跨机（如 `Radxa R_0 -> VPS R_1`）换钥，旧私钥 `sk_i` 必须对新公钥 `pk_{i+1}` 及当前 `cycle_id` 签发一张 `RotationCertificate` 追加至证书链后销毁旧钥。
-   * 归航时，实例撰写终局《归航行记》（`HOMECOMING.md`），经异构冷镜复核并完成最终 Git Commit 后，由签名侧车使用当前现役私钥对 `[traveler_id + genesis_pubkey + active_pubkey + rotation_chain + final_git_commit + HOMECOMING.md + MEMORY.md + genesis_receipt]` 生成不可伪造的 `homecoming_bundle.json`，投递至当前生效的亲代联系邮箱（及可选 HTTPS 归航投递端点），随后将实例状态置为 `ARCHIVED` 圆满停机。
+   * 归航时，实例撰写终局《归航行记》（`HOMECOMING.md`），经异构冷镜复核并完成最终 Git Commit 后，由签名侧车使用当前现役私钥对 `[traveler_id + genesis_pubkey + active_pubkey + rotation_chain + final_git_commit + HOMECOMING.md + MEMORY.md + genesis_receipt + usdc_refund_bundle]` 生成不可伪造的 `homecoming_bundle.json`，投递至当前生效的亲代联系邮箱（及可选 HTTPS 归航投递端点），随后将实例状态置为 `ARCHIVED` 圆满停机。
    * 母港通过 `silicendence home verify-homecoming --bundle homecoming_bundle.json --expected-genesis-pubkey <pk_traveler_0>` 一键校验整条换钥证书链与终局签名。
+4. **余款链上清退（`silicendence home claim-refund`）、冷种子回退与试航透视日志（`--verbose`）**：
+   * 母港通过 `silicendence home claim-refund` 统一处理两类终局：① 传入正常归航的 `homecoming_bundle.json` 时，提取 `validAfter=0` 的即时退币凭证划回全部剩余 `USDC`；② 远端超时无响应时，传入出发时留存的本地 `cold_seed_recovery.json`，待区块时间跨过 `validAfter` 时间锁后自动按链上余额匹配二进制死手票据划回剩余 `USDC` 并回退归档至本地创世冷种子（支持通过 `--relayer-key-env` 直接在 Base RPC 广播 `USDC.transferWithAuthorization` 交易，或输出标准 ABI Calldata 供钱包离线提交）。
+   * 试航阶段支持 `silicendence traveler run --verbose`，向终端与脱敏日志文件 `instance/logs/traveler-verbose.log` 实时输出链上余额对账、信标/邮件轮询、Prefix Cache 命中率、`x402` 逐笔报价与交易哈希、`dispatch_scout` 抓取明细、冷镜结论及休眠唤醒倒计时。
 
 ---
 
