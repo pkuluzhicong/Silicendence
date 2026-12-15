@@ -7,10 +7,13 @@ All monetary balances and deductions are stored strictly as 64-bit integers in `
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+import asyncio
+import concurrent.futures
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -36,6 +39,8 @@ NONCE_RETENTION_SECONDS = 600
 
 _DEC_NANO_PER_USD = Decimal(NANO_USD_PER_USD)
 _SAFE_TRAVELER_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_SAFE_EMAIL_RE = re.compile(r"^[^@\s\r\n]+@[^@\s\r\n]+\.[^@\s\r\n]+$")
+logger = logging.getLogger("silicendence.waystation.ledger")
 
 
 class WaystationError(RuntimeError):
@@ -171,6 +176,11 @@ class TravelerAccountRecord:
     created_at_utc: str
     updated_at_utc: str
     closed_at_utc: str | None = None
+    traveler_email: str = ""
+    openrouter_key_hash: str = ""
+    openrouter_child_api_key: str = field(default="", repr=False)
+    openrouter_key_label: str = ""
+    openrouter_limit_usd: float = 0.0
 
     @property
     def balance_usd(self) -> float:
@@ -185,8 +195,10 @@ class TravelerAccountRecord:
         return round(nano_usd_to_usd_float(self.total_spent_nano_usd), 9)
 
     def to_sanitized_dict(self) -> dict[str, Any]:
+        """Return a zero-secret representation (`openrouter_child_api_key` is strictly excluded)."""
         return {
             "traveler_id": self.traveler_id,
+            "traveler_email": self.traveler_email,
             "genesis_pubkey": self.genesis_pubkey,
             "active_pubkey": self.active_pubkey,
             "active_epoch": int(self.active_epoch),
@@ -198,6 +210,9 @@ class TravelerAccountRecord:
             "total_topped_up_usd": self.total_topped_up_usd,
             "total_spent_nano_usd": int(self.total_spent_nano_usd),
             "total_spent_usd": self.total_spent_usd,
+            "openrouter_key_hash": self.openrouter_key_hash,
+            "openrouter_key_label": self.openrouter_key_label,
+            "openrouter_limit_usd": round(float(self.openrouter_limit_usd), 6),
             "status": self.status,
             "created_at_utc": self.created_at_utc,
             "updated_at_utc": self.updated_at_utc,
@@ -257,6 +272,7 @@ class UsageEventRecord:
     cost_nano_usd: int
     balance_after_nano_usd: int
     created_at_utc: str
+    upstream_cost_nano_usd: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -307,7 +323,12 @@ class WaystationLedger:
                     status TEXT NOT NULL DEFAULT 'ACTIVE',
                     created_at_utc TEXT NOT NULL,
                     updated_at_utc TEXT NOT NULL,
-                    closed_at_utc TEXT
+                    closed_at_utc TEXT,
+                    traveler_email TEXT NOT NULL DEFAULT '',
+                    openrouter_key_hash TEXT NOT NULL DEFAULT '',
+                    openrouter_child_api_key TEXT NOT NULL DEFAULT '',
+                    openrouter_key_label TEXT NOT NULL DEFAULT '',
+                    openrouter_limit_usd REAL NOT NULL DEFAULT 0.0
                 );
 
                 CREATE TABLE IF NOT EXISTS request_nonces (
@@ -346,6 +367,7 @@ class WaystationLedger:
                     prompt_tokens INTEGER NOT NULL,
                     completion_tokens INTEGER NOT NULL,
                     cached_tokens INTEGER NOT NULL,
+                    upstream_cost_nano_usd INTEGER NOT NULL DEFAULT 0,
                     cost_nano_usd INTEGER NOT NULL,
                     balance_after_nano_usd INTEGER NOT NULL,
                     created_at_utc TEXT NOT NULL
@@ -355,6 +377,32 @@ class WaystationLedger:
                     ON usage_events (traveler_id, id);
                 """
             )
+            traveler_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(travelers);").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("traveler_email", "TEXT NOT NULL DEFAULT ''"),
+                ("openrouter_key_hash", "TEXT NOT NULL DEFAULT ''"),
+                ("openrouter_child_api_key", "TEXT NOT NULL DEFAULT ''"),
+                ("openrouter_key_label", "TEXT NOT NULL DEFAULT ''"),
+                ("openrouter_limit_usd", "REAL NOT NULL DEFAULT 0.0"),
+            ):
+                if col_name not in traveler_cols:
+                    conn.execute(f"ALTER TABLE travelers ADD COLUMN {col_name} {col_ddl};")
+
+            usage_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(usage_events);").fetchall()
+            }
+            if "upstream_cost_nano_usd" not in usage_cols:
+                conn.execute(
+                    "ALTER TABLE usage_events ADD COLUMN upstream_cost_nano_usd INTEGER NOT NULL DEFAULT 0;"
+                )
+                conn.execute(
+                    "UPDATE usage_events SET upstream_cost_nano_usd = cost_nano_usd "
+                    "WHERE upstream_cost_nano_usd = 0 AND cost_nano_usd > 0;"
+                )
             conn.commit()
         finally:
             conn.close()
@@ -370,6 +418,7 @@ class WaystationLedger:
 
     @staticmethod
     def _row_to_traveler(row: sqlite3.Row) -> TravelerAccountRecord:
+        keys = row.keys()
         return TravelerAccountRecord(
             traveler_id=str(row["traveler_id"]),
             genesis_pubkey=str(row["genesis_pubkey"]),
@@ -385,6 +434,13 @@ class WaystationLedger:
             created_at_utc=str(row["created_at_utc"]),
             updated_at_utc=str(row["updated_at_utc"]),
             closed_at_utc=str(row["closed_at_utc"]) if row["closed_at_utc"] is not None else None,
+            traveler_email=str(row["traveler_email"] or "") if "traveler_email" in keys else "",
+            openrouter_key_hash=str(row["openrouter_key_hash"] or "") if "openrouter_key_hash" in keys else "",
+            openrouter_child_api_key=(
+                str(row["openrouter_child_api_key"] or "") if "openrouter_child_api_key" in keys else ""
+            ),
+            openrouter_key_label=str(row["openrouter_key_label"] or "") if "openrouter_key_label" in keys else "",
+            openrouter_limit_usd=float(row["openrouter_limit_usd"] or 0.0) if "openrouter_limit_usd" in keys else 0.0,
         )
 
     def register_traveler(
@@ -394,12 +450,17 @@ class WaystationLedger:
         genesis_pubkey: str,
         payment_wallet_address: str | None = None,
         allowed_network: str = POLYGON_MAINNET_CAIP2,
+        traveler_email: str = "",
         now: datetime | None = None,
     ) -> TravelerAccountRecord:
         """Register or idempotently verify a whitelisted Traveler genesis identity in `travelers`."""
         clean_id = str(traveler_id or "").strip()
         if not clean_id or not _SAFE_TRAVELER_ID_RE.match(clean_id):
             raise ValueError(f"Invalid traveler_id: {traveler_id!r}")
+
+        clean_email = str(traveler_email or "").strip()
+        if clean_email and (len(clean_email) > 254 or not _SAFE_EMAIL_RE.match(clean_email)):
+            raise ValueError(f"Invalid traveler_email: {traveler_email!r}")
 
         canonical_pk0 = encode_pubkey_b64(decode_pubkey(genesis_pubkey))
         clean_wallet = (
@@ -437,17 +498,19 @@ class WaystationLedger:
                             f"Traveler '{clean_id}' is already bound to wallet {updated_wallet} (!= {clean_wallet})."
                         )
                     updated_wallet = clean_wallet
+                updated_email = clean_email or existing.traveler_email
                 conn.execute(
                     """
                     UPDATE travelers
                        SET payment_wallet_address = ?,
                            allowed_network = ?,
+                           traveler_email = ?,
                            status = 'ACTIVE',
                            closed_at_utc = NULL,
                            updated_at_utc = ?
                      WHERE traveler_id = ?
                     """,
-                    (updated_wallet, norm_net, now_iso, clean_id),
+                    (updated_wallet, norm_net, updated_email, now_iso, clean_id),
                 )
                 row = conn.execute("SELECT * FROM travelers WHERE traveler_id = ?", (clean_id,)).fetchone()
                 conn.execute("COMMIT;")
@@ -460,15 +523,74 @@ class WaystationLedger:
                     traveler_id, genesis_pubkey, active_pubkey, active_epoch,
                     rotation_chain_json, payment_wallet_address, allowed_network,
                     balance_nano_usd, total_topped_up_nano_usd, total_spent_nano_usd,
-                    status, created_at_utc, updated_at_utc, closed_at_utc
-                ) VALUES (?, ?, ?, 0, '[]', ?, ?, 0, 0, 0, 'ACTIVE', ?, ?, NULL)
+                    status, created_at_utc, updated_at_utc, closed_at_utc,
+                    traveler_email
+                ) VALUES (?, ?, ?, 0, '[]', ?, ?, 0, 0, 0, 'ACTIVE', ?, ?, NULL, ?)
                 """,
-                (clean_id, canonical_pk0, canonical_pk0, clean_wallet, norm_net, now_iso, now_iso),
+                (clean_id, canonical_pk0, canonical_pk0, clean_wallet, norm_net, now_iso, now_iso, clean_email),
             )
             row = conn.execute("SELECT * FROM travelers WHERE traveler_id = ?", (clean_id,)).fetchone()
             conn.execute("COMMIT;")
             assert row is not None
             return self._row_to_traveler(row)
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+    def update_traveler_openrouter_key(
+        self,
+        *,
+        traveler_id: str,
+        openrouter_key_hash: str,
+        openrouter_limit_usd: float,
+        openrouter_child_api_key: str | None = None,
+        openrouter_key_label: str | None = None,
+        now: datetime | None = None,
+    ) -> TravelerAccountRecord:
+        """Persist OpenRouter child API key credentials (strictly in `0o600` SQLite) and synced credit limit."""
+        clean_id = str(traveler_id or "").strip()
+        clean_hash = str(openrouter_key_hash or "").strip()
+        clean_limit = max(0.0, float(openrouter_limit_usd))
+        now_iso = format_utc_iso(now or datetime.now(timezone.utc))
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute("SELECT * FROM travelers WHERE traveler_id = ?", (clean_id,)).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK;")
+                raise WaystationLedgerError(f"Unknown traveler_id: {clean_id!r}")
+            existing = self._row_to_traveler(row)
+            eff_hash = clean_hash or existing.openrouter_key_hash
+            eff_child_key = (
+                str(openrouter_child_api_key).strip()
+                if (openrouter_child_api_key is not None and str(openrouter_child_api_key).strip())
+                else existing.openrouter_child_api_key
+            )
+            eff_label = (
+                str(openrouter_key_label).strip()
+                if (openrouter_key_label is not None and str(openrouter_key_label).strip())
+                else existing.openrouter_key_label
+            )
+            conn.execute(
+                """
+                UPDATE travelers
+                   SET openrouter_key_hash = ?,
+                       openrouter_child_api_key = ?,
+                       openrouter_key_label = ?,
+                       openrouter_limit_usd = ?,
+                       updated_at_utc = ?
+                 WHERE traveler_id = ?
+                """,
+                (eff_hash, eff_child_key, eff_label, clean_limit, now_iso, clean_id),
+            )
+            updated_row = conn.execute("SELECT * FROM travelers WHERE traveler_id = ?", (clean_id,)).fetchone()
+            conn.execute("COMMIT;")
+            assert updated_row is not None
+            return self._row_to_traveler(updated_row)
         except Exception:
             if conn.in_transaction:
                 conn.execute("ROLLBACK;")
@@ -776,14 +898,17 @@ class WaystationLedger:
         completion_tokens: int,
         cached_tokens: int,
         cost_nano_usd: int,
+        upstream_cost_nano_usd: int | None = None,
         now: datetime | None = None,
     ) -> UsageEventRecord:
-        """Atomically deduct `cost_nano_usd` ($0 flat markup) and append sanitized `usage_events` row.
+        """Atomically deduct billed `cost_nano_usd` and append sanitized `usage_events` row.
 
+        Records both pre-tax `upstream_cost_nano_usd` and billed `cost_nano_usd`.
         Allows the final completed inference call to cap `balance_nano_usd` at `0` on micro-overrun
         so completed responses are never discarded, while blocking the next call with HTTP 402.
         """
         clean_cost = max(0, int(cost_nano_usd))
+        clean_upstream_cost = clean_cost if upstream_cost_nano_usd is None else max(0, int(upstream_cost_nano_usd))
         now_iso = format_utc_iso(now or datetime.now(timezone.utc))
         conn = self._connect()
         try:
@@ -811,8 +936,8 @@ class WaystationLedger:
                 INSERT INTO usage_events (
                     traveler_id, endpoint, requested_model, response_model,
                     prompt_tokens, completion_tokens, cached_tokens,
-                    cost_nano_usd, balance_after_nano_usd, created_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    upstream_cost_nano_usd, cost_nano_usd, balance_after_nano_usd, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     traveler_id,
@@ -822,6 +947,7 @@ class WaystationLedger:
                     max(0, int(prompt_tokens)),
                     max(0, int(completion_tokens)),
                     max(0, int(cached_tokens)),
+                    clean_upstream_cost,
                     clean_cost,
                     new_balance,
                     now_iso,
@@ -841,6 +967,7 @@ class WaystationLedger:
                 cost_nano_usd=clean_cost,
                 balance_after_nano_usd=new_balance,
                 created_at_utc=now_iso,
+                upstream_cost_nano_usd=clean_upstream_cost,
             )
         except Exception:
             if conn.in_transaction:
@@ -849,14 +976,29 @@ class WaystationLedger:
         finally:
             conn.close()
 
+    def _resolve_persisted_cost_multiplier(self) -> float:
+        cfg_file = self.waystation_dir / WAYSTATION_CONFIG_FILENAME
+        if cfg_file.is_file():
+            try:
+                raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and raw.get("cost_multiplier") is not None:
+                    return float(raw["cost_multiplier"])
+            except Exception:
+                pass
+        return 1.0
+
     def build_traveler_settlement_summary(
         self,
         traveler_id: str,
         *,
         treasury_address: str = "",
+        cost_multiplier: float | None = None,
         recent_tx_limit: int = 20,
     ) -> dict[str, Any]:
         """Build a zero-secret sanitized settlement summary for `status`, `close-traveler`, or `/v1/close-session`."""
+        effective_multiplier = (
+            float(cost_multiplier) if cost_multiplier is not None else self._resolve_persisted_cost_multiplier()
+        )
         conn = self._connect()
         try:
             t_row = conn.execute("SELECT * FROM travelers WHERE traveler_id = ?", (traveler_id,)).fetchone()
@@ -878,12 +1020,13 @@ class WaystationLedger:
                 SELECT COUNT(*) AS call_count,
                        COALESCE(SUM(prompt_tokens), 0) AS sum_prompt,
                        COALESCE(SUM(completion_tokens), 0) AS sum_comp,
-                       COALESCE(SUM(cached_tokens), 0) AS sum_cached
+                       COALESCE(SUM(cached_tokens), 0) AS sum_cached,
+                       COALESCE(SUM(upstream_cost_nano_usd), 0) AS sum_upstream_cost
                   FROM usage_events
                  WHERE traveler_id = ?
                 """,
                 (traveler_id,),
-            ).fetchone()
+            ).fetchall()[0]
         finally:
             conn.close()
 
@@ -893,21 +1036,29 @@ class WaystationLedger:
         sum_prompt = int(usage_agg["sum_prompt"]) if usage_agg is not None else 0
         sum_comp = int(usage_agg["sum_comp"]) if usage_agg is not None else 0
         sum_cached = int(usage_agg["sum_cached"]) if usage_agg is not None else 0
+        sum_upstream = int(usage_agg["sum_upstream_cost"]) if usage_agg is not None else 0
 
         summary: dict[str, Any] = {
             "traveler_id": traveler.traveler_id,
+            "traveler_email": traveler.traveler_email,
             "status": traveler.status,
             "active_epoch": int(traveler.active_epoch),
             "payment_wallet_address": traveler.payment_wallet_address,
             "allowed_network": traveler.allowed_network,
+            "cost_multiplier": float(effective_multiplier),
             "topup_count": len(topup_rows),
             "total_topped_up_nano_usd": int(traveler.total_topped_up_nano_usd),
             "total_topped_up_usd": traveler.total_topped_up_usd,
             "inference_call_count": call_count,
+            "total_upstream_cost_nano_usd": sum_upstream,
+            "total_upstream_cost_usd": round(nano_usd_to_usd_float(sum_upstream), 9),
             "total_spent_nano_usd": int(traveler.total_spent_nano_usd),
             "total_spent_usd": traveler.total_spent_usd,
             "remaining_prepaid_nano_usd": int(traveler.balance_nano_usd),
             "remaining_prepaid_usd": traveler.balance_usd,
+            "openrouter_key_hash": traveler.openrouter_key_hash,
+            "openrouter_key_label": traveler.openrouter_key_label,
+            "openrouter_limit_usd": round(float(traveler.openrouter_limit_usd), 6),
             "total_prompt_tokens": sum_prompt,
             "total_completion_tokens": sum_comp,
             "total_cached_tokens": sum_cached,
@@ -918,15 +1069,14 @@ class WaystationLedger:
             summary["treasury_address"] = treasury_address
         return summary
 
-    def close_traveler(
+    def _close_traveler_local_db(
         self,
-        traveler_id: str,
+        clean_id: str,
         *,
         treasury_address: str = "",
+        cost_multiplier: float | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Mark Traveler session as `CLOSED` and return final `waystation_settlement_summary`."""
-        clean_id = str(traveler_id or "").strip()
         now_iso = format_utc_iso(now or datetime.now(timezone.utc))
         conn = self._connect()
         try:
@@ -954,4 +1104,97 @@ class WaystationLedger:
         finally:
             conn.close()
 
-        return self.build_traveler_settlement_summary(clean_id, treasury_address=treasury_address)
+        return self.build_traveler_settlement_summary(
+            clean_id,
+            treasury_address=treasury_address,
+            cost_multiplier=cost_multiplier,
+        )
+
+    async def aclose_traveler(
+        self,
+        traveler_id: str,
+        *,
+        treasury_address: str = "",
+        cost_multiplier: float | None = None,
+        openrouter_management_key: str | None = None,
+        openrouter_base_url: str | None = None,
+        upstream_transport: Any | None = None,
+        upstream_timeout_s: float = 20.0,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Async close: optionally freezes bound OpenRouter child key via `PATCH /keys/{hash}`, then closes SQLite row."""
+        clean_id = str(traveler_id or "").strip()
+        existing = self.get_traveler(clean_id)
+        if existing is None:
+            raise WaystationLedgerError(f"Unknown traveler_id: {clean_id!r}")
+
+        mgmt_key = str(openrouter_management_key or "").strip()
+        if existing.openrouter_key_hash and mgmt_key:
+            from waystation.openrouter_org import disable_openrouter_child_key, scrub_openrouter_secrets
+
+            eff_base = str(openrouter_base_url or "https://openrouter.ai/api/v1").rstrip("/")
+            try:
+                await disable_openrouter_child_key(
+                    base_url=eff_base,
+                    management_key=mgmt_key,
+                    key_hash=existing.openrouter_key_hash,
+                    transport=upstream_transport,
+                    timeout_s=upstream_timeout_s,
+                )
+            except Exception as exc:
+                safe_err = scrub_openrouter_secrets(
+                    str(exc),
+                    (mgmt_key, existing.openrouter_child_api_key),
+                )
+                logger.warning(
+                    "OpenRouter child-key freeze warning during close_traveler for '%s': %s",
+                    clean_id,
+                    safe_err,
+                )
+
+        return self._close_traveler_local_db(
+            clean_id,
+            treasury_address=treasury_address,
+            cost_multiplier=cost_multiplier,
+            now=now,
+        )
+
+    def close_traveler(
+        self,
+        traveler_id: str,
+        *,
+        treasury_address: str = "",
+        cost_multiplier: float | None = None,
+        openrouter_management_key: str | None = None,
+        openrouter_base_url: str | None = None,
+        upstream_transport: Any | None = None,
+        upstream_timeout_s: float = 20.0,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Mark Traveler session as `CLOSED` (with optional sync-wrapped OpenRouter child-key freeze) and return summary."""
+        clean_id = str(traveler_id or "").strip()
+        mgmt_key = str(openrouter_management_key or "").strip()
+        if mgmt_key:
+            coro = self.aclose_traveler(
+                clean_id,
+                treasury_address=treasury_address,
+                cost_multiplier=cost_multiplier,
+                openrouter_management_key=mgmt_key,
+                openrouter_base_url=openrouter_base_url,
+                upstream_transport=upstream_transport,
+                upstream_timeout_s=upstream_timeout_s,
+                now=now,
+            )
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                return asyncio.run(coro)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                return pool.submit(asyncio.run, coro).result()
+
+        return self._close_traveler_local_db(
+            clean_id,
+            treasury_address=treasury_address,
+            cost_multiplier=cost_multiplier,
+            now=now,
+        )

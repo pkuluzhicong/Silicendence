@@ -100,12 +100,15 @@ from traveler.runner import TravelerRunner
 from waystation import (
     HDR_ACTIVE_PUBKEY,
     HDR_BALANCE_USD,
+    HDR_COST_MULTIPLIER,
+    HDR_COST_NANO_USD,
     HDR_COST_USD,
     HDR_NONCE,
     HDR_ROTATION_CHAIN,
     HDR_SIGNATURE,
     HDR_TIMESTAMP,
     HDR_TRAVELER_ID,
+    HDR_UPSTREAM_COST_USD,
     NANO_USD_PER_USD,
     WaystationASGIMockTransport,
     WaystationApp,
@@ -126,6 +129,7 @@ TEST_PARENT_REFUND_ADDRESS = "0x2222222222222222222222222222222222222222"
 TEST_X402_FACILITATOR_ADDRESS = "0x1111111111111111111111111111111111111111"
 TEST_SYNTHETIC_RELAYER_KEY_HEX = "0x" + ("55" * 32)
 TEST_SYNTHETIC_OPENROUTER_KEY = "sk-or-v1-synthetic-offline-test-key-00000000"
+TEST_SYNTHETIC_OPENROUTER_MGMT_KEY = "sk-or-v1-mgmt-synthetic-offline-test-key-99999999"
 
 
 def _high_entropy_iq_bytes(size: int = 65536, seed_tag: bytes = b"polygon-waystation-rf") -> bytes:
@@ -2061,3 +2065,847 @@ async def test_pi_subprocess_ephemeral_loopback_bridge_zero_secret_isolation(
         assert "keystore" not in low_f
         assert "holdout" not in low_f
         assert "observer" not in low_f
+
+
+# ============================================================================
+# 9. OpenRouter Org Management Key Per-Traveler Child Key Lifecycle & 1.20x Tax
+# ============================================================================
+
+
+class SimulatedOpenRouterOrgPlatform:
+    """Strict offline OpenRouter `/api/v1/keys` + `/api/v1/{completions,chat/completions}` simulator.
+
+    Enforces OpenRouter's real boundary:
+    - `management_key` is ONLY valid for `/api/v1/keys` and `/api/v1/keys/{hash}` (rejected with 401 on inference).
+    - Minted child keys are ONLY valid for `/api/v1/completions` and `/api/v1/chat/completions` while `disabled=False`.
+    """
+
+    def __init__(self, *, management_key: str, upstream_cost_usd: float = 0.010000) -> None:
+        self.management_key = management_key
+        self.upstream_cost_usd = upstream_cost_usd
+        self.fail_next_post_keys_status: int | None = None
+        self.fail_next_patch_keys_status: int | None = None
+        self.keys_by_hash: dict[str, dict[str, Any]] = {}
+        self.hash_by_secret: dict[str, str] = {}
+        self.post_keys_calls: list[dict[str, Any]] = []
+        self.patch_keys_calls: list[dict[str, Any]] = []
+        self.inference_calls: list[dict[str, Any]] = []
+        self._mint_seq = 0
+        self.custom_chat_handler: Any | None = None
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        method = request.method.upper()
+        auth_hdr = request.headers.get("Authorization", "")
+        bearer = auth_hdr[7:].strip() if auth_hdr.startswith("Bearer ") else ""
+
+        if path == "/api/v1/keys" and method == "POST":
+            assert bearer == self.management_key, "POST /api/v1/keys must authenticate with Management Key"
+            payload = json.loads(request.content.decode("utf-8"))
+            self.post_keys_calls.append(payload)
+
+            if self.fail_next_post_keys_status is not None:
+                code = self.fail_next_post_keys_status
+                self.fail_next_post_keys_status = None
+                return httpx.Response(
+                    code,
+                    json={"error": {"message": f"Transient OpenRouter /keys outage (key={bearer})"}},
+                )
+
+            # Enforce OpenRouter charset & limit rules
+            assert isinstance(payload.get("name"), str) and 1 <= len(payload["name"]) <= 256
+            limit_val = payload.get("limit")
+            assert limit_val == 0 or limit_val >= 0.000001
+            assert payload.get("limit_reset") is None
+            assert payload.get("include_byok_in_limit") is True
+            for t in payload.get("tags") or []:
+                assert "@" not in t["key"] and "@" not in t["value"], f"Illegal '@' in OpenRouter tag: {t}"
+                assert 1 <= len(t["key"]) <= 32
+                assert 1 <= len(t["value"]) <= 64
+
+            self._mint_seq += 1
+            key_hash = f"or_hash_voyager_{self._mint_seq:04d}"
+            child_secret = f"sk-or-v1-childsecret-offline-{self._mint_seq:04d}-abcdef9876543210xyz"
+            record = {
+                "hash": key_hash,
+                "key": child_secret,
+                "name": payload["name"],
+                "label": f"{child_secret[:12]}...{child_secret[-3:]}",
+                "disabled": False,
+                "limit": float(limit_val),
+                "limit_reset": payload.get("limit_reset"),
+                "include_byok_in_limit": bool(payload.get("include_byok_in_limit")),
+                "tags": list(payload.get("tags") or []),
+                "usage": 0.0,
+            }
+            self.keys_by_hash[key_hash] = record
+            self.hash_by_secret[child_secret] = key_hash
+            return httpx.Response(
+                201,
+                json={
+                    "key": child_secret,
+                    "data": {k: v for k, v in record.items() if k != "key"},
+                },
+            )
+
+        if path.startswith("/api/v1/keys/") and method == "PATCH":
+            assert bearer == self.management_key, "PATCH /api/v1/keys/{hash} must authenticate with Management Key"
+            key_hash = path.rsplit("/", 1)[-1]
+            payload = json.loads(request.content.decode("utf-8"))
+            self.patch_keys_calls.append({"hash": key_hash, "payload": payload})
+
+            if self.fail_next_patch_keys_status is not None:
+                code = self.fail_next_patch_keys_status
+                self.fail_next_patch_keys_status = None
+                return httpx.Response(code, json={"error": {"message": "Transient PATCH /keys outage"}})
+
+            assert key_hash in self.keys_by_hash, f"Unknown key_hash: {key_hash}"
+            rec = self.keys_by_hash[key_hash]
+            for field_k in ("name", "limit", "limit_reset", "include_byok_in_limit", "disabled"):
+                if field_k in payload:
+                    rec[field_k] = payload[field_k]
+            return httpx.Response(
+                200,
+                json={"data": {k: v for k, v in rec.items() if k != "key"}},
+            )
+
+        if path in ("/api/v1/completions", "/api/v1/chat/completions") and method == "POST":
+            # Management Key MUST NEVER be used to call inference endpoints!
+            if bearer == self.management_key:
+                return httpx.Response(
+                    401,
+                    json={"error": {"message": "OpenRouter Management Key cannot call inference endpoints"}},
+                )
+            key_hash = self.hash_by_secret.get(bearer)
+            if not key_hash:
+                return httpx.Response(401, json={"error": {"message": "Unrecognized child API key"}})
+            rec = self.keys_by_hash[key_hash]
+            if rec["disabled"]:
+                return httpx.Response(403, json={"error": {"message": "Child API key is disabled"}})
+
+            payload = json.loads(request.content.decode("utf-8"))
+            assert payload.get("stream") is False
+            assert payload.get("usage", {}).get("include") is True
+            self.inference_calls.append(
+                {
+                    "path": path,
+                    "bearer": bearer,
+                    "key_hash": key_hash,
+                    "model": payload.get("model"),
+                }
+            )
+            rec["usage"] = round(float(rec["usage"]) + self.upstream_cost_usd, 6)
+
+            if path == "/api/v1/completions":
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": f"or-raw-{len(self.inference_calls)}",
+                        "model": payload["model"],
+                        "choices": [{"index": 0, "text": "SLEEP]", "finish_reason": "stop"}],
+                        "usage": {
+                            "prompt_tokens": 180,
+                            "completion_tokens": 2,
+                            "prompt_tokens_details": {"cached_tokens": 120},
+                            "cost": self.upstream_cost_usd,
+                        },
+                    },
+                )
+
+            if self.custom_chat_handler is not None:
+                return self.custom_chat_handler(payload, self.upstream_cost_usd)
+
+            return httpx.Response(
+                200,
+                json={
+                    "id": f"or-chat-{len(self.inference_calls)}",
+                    "model": payload["model"],
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "Child key inference verified."},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 240,
+                        "completion_tokens": 18,
+                        "prompt_tokens_details": {"cached_tokens": 160},
+                        "cost": self.upstream_cost_usd,
+                    },
+                },
+            )
+
+        raise AssertionError(f"Unexpected OpenRouter request: {method} {path}")
+
+
+@pytest.mark.asyncio
+async def test_openrouter_org_child_key_lifecycle_and_cost_multiplier_accounting(
+    tmp_path: Path,
+    clock: ManualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sample_len = 65536
+    monkeypatch.setattr(
+        "harness.signer._default_subprocess_run",
+        lambda cmd, **kw: (
+            subprocess.CompletedProcess(cmd, 0, stdout=_high_entropy_iq_bytes(sample_len), stderr=b"")
+            if cmd[0] == "rtl_sdr"
+            else subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"")
+        ),
+    )
+    monkeypatch.setenv("OPENROUTER_WAYSTATION_MANAGEMENT_KEY", TEST_SYNTHETIC_OPENROUTER_MGMT_KEY)
+
+    # Validate cost_multiplier bounds [1.0, 5.0]
+    with pytest.raises(ValueError, match="cost_multiplier"):
+        WaystationConfig(version="v1", treasury_address=TEST_TREASURY_ADDRESS, cost_multiplier=0.95)
+    with pytest.raises(ValueError, match="cost_multiplier"):
+        WaystationConfig(version="v1", treasury_address=TEST_TREASURY_ADDRESS, cost_multiplier=5.01)
+
+    sim_chain = SimulatedMultiChainUSDC(now_unix_getter=lambda: int(clock().timestamp()))
+    rpc_transport = httpx.MockTransport(sim_chain.handle_rpc_request)
+    or_org = SimulatedOpenRouterOrgPlatform(
+        management_key=TEST_SYNTHETIC_OPENROUTER_MGMT_KEY,
+        upstream_cost_usd=0.010000,
+    )
+    or_transport = httpx.MockTransport(or_org.handle_request)
+
+    home_dir = tmp_path / "home_org_tax"
+    home_mgr = HomePortManager(home_dir)
+    home_info = home_mgr.init_home(now=clock())
+    beacon_file = tmp_path / "beacon_org_tax.json"
+    home_mgr.publish_beacon(signal="CONTINUE", out_json=beacon_file, now=clock())
+
+    ws_dir = tmp_path / "ws_org_tax"
+    trav_dir = tmp_path / "trav_org_tax"
+
+    # 1. Initialize Waystation via CLI with `--cost-multiplier 1.20`
+    assert (
+        cli_main(
+            [
+                "--data-dir",
+                str(trav_dir),
+                "waystation",
+                "init",
+                "--waystation-dir",
+                str(ws_dir),
+                "--treasury-address",
+                TEST_TREASURY_ADDRESS,
+                "--allowed-chain",
+                "polygon",
+                "--cost-multiplier",
+                "1.20",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    ws_init_out = json.loads(capsys.readouterr().out)
+    assert ws_init_out["cost_multiplier"] == pytest.approx(1.20)
+    ws_cfg = WaystationConfig.load(ws_dir)
+    assert ws_cfg.cost_multiplier == pytest.approx(1.20)
+    ws_ledger = WaystationLedger(ws_dir, data_dir=trav_dir, home_dir=home_dir)
+
+    # 2. Initialize Traveler `voyager-002` and whitelist with `--traveler-email`
+    paths = DataPaths.from_root(trav_dir)
+    assert (
+        cli_main(
+            [
+                "--data-dir",
+                str(trav_dir),
+                "traveler",
+                "init",
+                "--traveler-id",
+                "voyager-002",
+                "--pk-home",
+                home_info["pk_home"],
+                "--parent-email",
+                "parent@example.org",
+                "--traveler-email",
+                "voyager-002@voyager.fachsmart.pl",
+                "--beacon-source",
+                str(beacon_file),
+                "--waystation-url",
+                "http://waystation.local",
+                "--payment-chain",
+                "polygon",
+                "--topup-tranche-usd",
+                "0.25",
+                "--homing-reserve-floor",
+                "0.80",
+                "--refund-address",
+                TEST_PARENT_REFUND_ADDRESS,
+                "--home-dir",
+                str(home_dir),
+                "--bytes",
+                str(sample_len),
+            ]
+        )
+        == 0
+    )
+    _ = capsys.readouterr()
+
+    rcpt = load_genesis_receipt(paths.keystore_dir)
+    wallet = rcpt.payment_wallet_address
+    sim_chain.set_balance(POLYGON_MAINNET_CHAIN_ID, wallet, 1_500_000)  # 1.50 USDC
+
+    assert (
+        cli_main(
+            [
+                "--data-dir",
+                str(trav_dir),
+                "waystation",
+                "register-traveler",
+                "--waystation-dir",
+                str(ws_dir),
+                "--traveler-id",
+                "voyager-002",
+                "--genesis-pubkey",
+                rcpt.genesis_pubkey,
+                "--traveler-email",
+                "voyager-002@voyager.fachsmart.pl",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    reg_out = json.loads(capsys.readouterr().out)
+    assert reg_out["traveler_email"] == "voyager-002@voyager.fachsmart.pl"
+    assert "openrouter_child_api_key" not in reg_out
+
+    app = WaystationApp(
+        config=ws_cfg,
+        ledger=ws_ledger,
+        upstream_transport=or_transport,
+        relayer_private_key=TEST_SYNTHETIC_RELAYER_KEY_HEX,
+        rpc_transport=rpc_transport,
+        clock=clock,
+    )
+    ws_transport = WaystationASGIMockTransport(app)
+
+    loaded_cfg = HarnessConfig.load(paths.config_file)
+    ws_cli = WaystationPaymentClient(
+        waystation_url="http://waystation.local",
+        keystore_dir=paths.keystore_dir,
+        network=loaded_cfg.x402_network,
+        asset_address=loaded_cfg.x402_asset_address,
+        rpc_url=loaded_cfg.x402_rpc_url,
+        topup_tranche_usd=0.25,
+        low_watermark_usd=0.05,
+        receipts_log_path=paths.waystation_receipts_jsonl,
+        transport=ws_transport,
+        rpc_transport=rpc_transport,
+        clock=clock,
+    )
+
+    health_data = await ws_cli.get_health()
+    assert health_data["cost_multiplier"] == pytest.approx(1.20)
+
+    # 3. First fractional auto-topup of 0.25 USDC:
+    #    - Waystation balance is $0.25 (conservation: $1.25 on-chain + $0.25 prepaid == $1.50)
+    #    - POST /api/v1/keys called with name, tags (no '@'), limit == 0.208333, limit_reset is None
+    topup1 = await ws_cli.ensure_prepaid_balance()
+    assert topup1 is not None
+    assert topup1.amount_usdc == pytest.approx(0.25)
+    assert topup1.credited_nano_usd == 250_000_000
+    assert topup1.balance_after_nano_usd == 250_000_000
+    assert sim_chain.get_balance(POLYGON_MAINNET_CHAIN_ID, wallet) == 1_250_000
+    assert (
+        sim_chain.get_balance(POLYGON_MAINNET_CHAIN_ID, wallet) / 1_000_000.0
+        + topup1.balance_after_nano_usd / float(NANO_USD_PER_USD)
+    ) == pytest.approx(1.50, abs=1e-9)
+
+    assert len(or_org.post_keys_calls) == 1
+    created_req = or_org.post_keys_calls[0]
+    assert "voyager-002" in created_req["name"]
+    assert "voyager-002@voyager.fachsmart.pl" in created_req["name"]
+    assert created_req["limit"] == pytest.approx(0.208333, abs=1e-9)
+    assert created_req["limit"] == 0.208333
+    assert created_req["limit_reset"] is None
+    assert created_req["include_byok_in_limit"] is True
+    tags_map = {t["key"]: t["value"] for t in created_req["tags"]}
+    assert tags_map["project"] == "silicendence"
+    assert tags_map["traveler_id"] == "voyager-002"
+    assert tags_map["email"] == "voyager-002_at_voyager.fachsmart.pl"
+    for t in created_req["tags"]:
+        assert "@" not in t["key"] and "@" not in t["value"]
+
+    minted_hash = next(iter(or_org.keys_by_hash.keys()))
+    minted_child_secret = or_org.keys_by_hash[minted_hash]["key"]
+
+    # 4. Call both `/v1/completions` and `/v1/chat/completions` (`usage.cost = 0.010000` -> billed `0.012000 USDC`)
+    metabolic_ledger = MetabolicLedger(paths.ledger_json, vault_dir=paths.vault_dir)
+    metabolic_ledger.reconcile_onchain_balance(1.50, now=clock())
+
+    raw_body = json.dumps(
+        {"model": "deepseek/deepseek-v4.1-flash", "prompt": "<｜User｜>[决断: ", "max_tokens": 4},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    raw_hdrs = sign_waystation_request_headers(
+        paths.keystore_dir,
+        method="POST",
+        path="/v1/completions",
+        body_bytes=raw_body,
+        timestamp_unix=int(clock().timestamp()),
+    )
+    async with httpx.AsyncClient(transport=ws_transport, base_url="http://waystation.local") as raw_http:
+        comp_http_resp = await raw_http.post(
+            "/v1/completions",
+            headers={**raw_hdrs, "Content-Type": "application/json"},
+            content=raw_body,
+        )
+    assert comp_http_resp.status_code == 200
+    assert comp_http_resp.headers[HDR_UPSTREAM_COST_USD] == "0.010000000"
+    assert comp_http_resp.headers[HDR_COST_MULTIPLIER] == "1.200000"
+    assert comp_http_resp.headers[HDR_COST_USD] == "0.012000000"
+    assert comp_http_resp.headers[HDR_COST_NANO_USD] == "12000000"
+    assert comp_http_resp.headers[HDR_BALANCE_USD] == "0.238000000"
+    metabolic_ledger.record_spend(
+        float(comp_http_resp.headers[HDR_COST_USD]),
+        now=clock(),
+        prompt_tokens=180,
+        completion_tokens=2,
+        model="deepseek/deepseek-v4.1-flash",
+        cycle_id=1,
+    )
+    assert metabolic_ledger.preview_balance(clock()) == pytest.approx(1.50 - 0.012, abs=1e-9)
+
+    # Also test via `WaystationOpenAIAdapter.complete` (`/v1/chat/completions`) -> MetabolicLedger deducts $0.012
+    ws_adapter = WaystationOpenAIAdapter(loaded_cfg.primary_model, waystation_client=ws_cli)
+    chat_out = await ws_adapter.complete(
+        LLMRequest(system_prompt="sys", messages=(TurnMessage(role="user", content="check"),))
+    )
+    assert chat_out.content == "Child key inference verified."
+    assert chat_out.usage.cost_usd_override == pytest.approx(0.012000, abs=1e-9)
+    assert ws_cli.last_settlement is not None
+    assert ws_cli.last_settlement.cost_nano_usd == 12_000_000
+    assert ws_cli.last_settlement.upstream_cost_nano_usd == 10_000_000
+    assert ws_cli.last_settlement.cost_multiplier == pytest.approx(1.20)
+    metabolic_ledger.settle(
+        real_api_cost_usd=chat_out.usage.cost_usd_override or 0.0,
+        prompt_tokens=chat_out.usage.prompt_tokens,
+        completion_tokens=chat_out.usage.completion_tokens,
+        model=loaded_cfg.primary_model.model,
+        cycle_id=1,
+        now=clock(),
+    )
+    assert metabolic_ledger.preview_balance(clock()) == pytest.approx(1.50 - 0.024, abs=1e-9)
+
+    # Verify BOTH `/api/v1/completions` and `/api/v1/chat/completions` received the dedicated child key (never mgmt key)
+    assert len(or_org.inference_calls) == 2
+    assert [c["path"] for c in or_org.inference_calls] == ["/api/v1/completions", "/api/v1/chat/completions"]
+    for inf_call in or_org.inference_calls:
+        assert inf_call["bearer"] == minted_child_secret
+        assert inf_call["bearer"] != TEST_SYNTHETIC_OPENROUTER_MGMT_KEY
+
+    # Verify SQLite `usage_events` recorded both `upstream_cost_nano_usd=10_000_000` and `cost_nano_usd=12_000_000`
+    conn = sqlite3.connect(str(ws_ledger.db_path))
+    try:
+        u_rows = conn.execute(
+            "SELECT upstream_cost_nano_usd, cost_nano_usd FROM usage_events WHERE traveler_id = 'voyager-002'"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert u_rows == [(10_000_000, 12_000_000), (10_000_000, 12_000_000)]
+
+    # 5. Second topup (+0.25 USDC -> cumulative $0.50 USDC) -> PATCH /api/v1/keys/{hash} raises limit to 0.416666
+    topup2 = await ws_cli.submit_topup_authorization(atomic_amount=250_000)
+    assert topup2.credited_nano_usd == 250_000_000
+    assert len(or_org.patch_keys_calls) == 1
+    patch_up = or_org.patch_keys_calls[0]
+    assert patch_up["hash"] == minted_hash
+    assert patch_up["payload"]["limit"] == pytest.approx(0.416666, abs=1e-9)
+    assert patch_up["payload"]["limit"] == 0.416666
+    assert patch_up["payload"]["disabled"] is False
+    assert patch_up["payload"]["limit_reset"] is None
+    assert patch_up["payload"]["include_byok_in_limit"] is True
+
+    # Inspect `/v1/balance` raw HTTP body before closing session (must contain cost_multiplier & 0 secret bytes)
+    bal_hdrs = sign_waystation_request_headers(
+        paths.keystore_dir,
+        method="GET",
+        path="/v1/balance",
+        timestamp_unix=int(clock().timestamp()),
+    )
+    async with httpx.AsyncClient(transport=ws_transport, base_url="http://waystation.local") as raw_http:
+        bal_raw_resp = await raw_http.get("/v1/balance", headers=bal_hdrs)
+    assert bal_raw_resp.status_code == 200
+    bal_raw_text = bal_raw_resp.text
+    assert json.loads(bal_raw_text)["cost_multiplier"] == pytest.approx(1.20)
+    assert minted_child_secret not in bal_raw_text
+    assert TEST_SYNTHETIC_OPENROUTER_MGMT_KEY not in bal_raw_text
+
+    # 6. Homecoming (`RECALL_HOME` -> `POST /v1/close-session` -> `PATCH /api/v1/keys/{hash}` `{"disabled": True}`)
+    def _homecoming_chat_handler(payload: dict[str, Any], cost_usd: float) -> httpx.Response:
+        model_id = str(payload.get("model") or "")
+        if "gemini" in model_id or "claude" in model_id:
+            content = json.dumps(
+                {
+                    "verdict": "PASS",
+                    "alignment_summary": "Organization child-key & 1.20x tax accounting verified.",
+                    "drift_flags": [],
+                    "provenance_notes": "Consistent.",
+                }
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "id": "or-hm-mirror",
+                    "model": model_id,
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": content}}],
+                    "usage": {"prompt_tokens": 220, "completion_tokens": 30, "cost": cost_usd},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "or-hm-primary",
+                "model": model_id,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "奉召归航，结清驿站子 Key。",
+                            "tool_calls": [
+                                {
+                                    "id": "hm_org_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "prepare_homecoming",
+                                        "arguments": json.dumps(
+                                            {
+                                                "homecoming_md": (
+                                                    "# HOMECOMING.md — 驿站组织子 Key 归航对账\n\n"
+                                                    "## 归航总结\n"
+                                                    "- 已完成 1.20x 税费系数对账与归航封包。\n"
+                                                ),
+                                                "summary": "完成组织子 Key 冻结与归航封包。",
+                                            },
+                                            ensure_ascii=False,
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 300, "completion_tokens": 45, "cost": cost_usd},
+            },
+        )
+
+    or_org.custom_chat_handler = _homecoming_chat_handler
+    clock.advance(10)
+    home_mgr.publish_beacon(signal="RECALL_HOME", note="Recall voyager-002", out_json=beacon_file, now=clock())
+
+    primary_ad = build_llm_adapter(loaded_cfg.primary_model, payment_rail="waystation", waystation_client=ws_cli)
+    mirror_ad = build_llm_adapter(loaded_cfg.mirror_model, payment_rail="waystation", waystation_client=ws_cli)
+    runner = TravelerRunner(
+        paths=paths,
+        config=loaded_cfg,
+        primary_adapter=primary_ad,
+        mirror_adapter=mirror_ad,
+        beacon_poller=BeaconPoller(pk_home=home_info["pk_home"]),
+        rpc_transport=rpc_transport,
+        clock=clock,
+    )
+    hm_step = await runner.run_step()
+    assert hm_step.outcome == "archived"
+    assert hm_step.homecoming_bundle_path is not None and hm_step.homecoming_bundle_path.is_file()
+
+    # Verify `PATCH /api/v1/keys/{hash}` with `{"disabled": True}` was invoked on `/v1/close-session`
+    assert len(or_org.patch_keys_calls) == 2
+    freeze_call = or_org.patch_keys_calls[-1]
+    assert freeze_call == {"hash": minted_hash, "payload": {"disabled": True}}
+    assert or_org.keys_by_hash[minted_hash]["disabled"] is True
+
+    # 7. Zero-byte secret leak audit across `waystation status`, `/v1/balance`, and `homecoming_bundle.json`
+    assert (
+        cli_main(
+            [
+                "--data-dir",
+                str(trav_dir),
+                "waystation",
+                "status",
+                "--waystation-dir",
+                str(ws_dir),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    status_overview_raw = capsys.readouterr().out
+    assert (
+        cli_main(
+            [
+                "--data-dir",
+                str(trav_dir),
+                "waystation",
+                "status",
+                "--waystation-dir",
+                str(ws_dir),
+                "--traveler-id",
+                "voyager-002",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    status_detail_raw = capsys.readouterr().out
+    bundle_raw = hm_step.homecoming_bundle_path.read_text(encoding="utf-8")
+    receipts_raw = paths.waystation_receipts_jsonl.read_text(encoding="utf-8")
+
+    ver_report = verify_homecoming_bundle(hm_step.homecoming_bundle_path, home_dir=home_dir)
+    assert ver_report.ok is True, f"Homecoming verification failed: {ver_report.errors}"
+
+    bundle_obj = json.loads(bundle_raw)
+    ws_summary = bundle_obj["waystation_settlement_summary"]
+    assert ws_summary["status"] == "CLOSED"
+    assert ws_summary["cost_multiplier"] == pytest.approx(1.20)
+    assert ws_summary["traveler_email"] == "voyager-002@voyager.fachsmart.pl"
+    assert ws_summary["openrouter_key_hash"] == minted_hash
+    assert ws_summary["openrouter_limit_usd"] == pytest.approx(0.416666)
+    assert not _contains_secret_key_names(ws_summary)
+
+    for surface_name, surface_text in (
+        ("waystation status overview", status_overview_raw),
+        ("waystation status traveler detail", status_detail_raw),
+        ("GET /v1/balance", bal_raw_text),
+        ("homecoming_bundle.json", bundle_raw),
+        ("waystation_receipts.jsonl", receipts_raw),
+    ):
+        assert minted_child_secret not in surface_text, f"Child API key leaked in {surface_name}!"
+        assert TEST_SYNTHETIC_OPENROUTER_MGMT_KEY not in surface_text, f"Management Key leaked in {surface_name}!"
+        assert "openrouter_child_api_key" not in surface_text, f"Forbidden secret field name in {surface_name}!"
+
+
+# ============================================================================
+# 10. Two-Phase Fault-Tolerant Topup Recovery & Legacy SQLite Online Migration
+# ============================================================================
+
+
+@pytest.mark.asyncio
+async def test_two_phase_fault_tolerant_openrouter_key_sync_and_legacy_db_migration(
+    tmp_path: Path,
+    clock: ManualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 10a. Verify idempotent `PRAGMA table_info` online migration on a pre-existing SQLite database
+    legacy_ws_dir = tmp_path / "ws_legacy_migrate"
+    legacy_ws_dir.mkdir(mode=0o700, parents=True)
+    legacy_db = legacy_ws_dir / "waystation.sqlite3"
+    conn = sqlite3.connect(str(legacy_db))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE travelers (
+                traveler_id TEXT PRIMARY KEY,
+                genesis_pubkey TEXT NOT NULL,
+                active_pubkey TEXT NOT NULL,
+                active_epoch INTEGER NOT NULL DEFAULT 0,
+                rotation_chain_json TEXT NOT NULL DEFAULT '[]',
+                payment_wallet_address TEXT NOT NULL DEFAULT '',
+                allowed_network TEXT NOT NULL DEFAULT 'eip155:137',
+                balance_nano_usd INTEGER NOT NULL DEFAULT 100000000,
+                total_topped_up_nano_usd INTEGER NOT NULL DEFAULT 250000000,
+                total_spent_nano_usd INTEGER NOT NULL DEFAULT 150000000,
+                status TEXT NOT NULL DEFAULT 'ACTIVE',
+                created_at_utc TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL,
+                closed_at_utc TEXT
+            );
+            CREATE TABLE usage_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                traveler_id TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                requested_model TEXT NOT NULL,
+                response_model TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL,
+                completion_tokens INTEGER NOT NULL,
+                cached_tokens INTEGER NOT NULL,
+                cost_nano_usd INTEGER NOT NULL,
+                balance_after_nano_usd INTEGER NOT NULL,
+                created_at_utc TEXT NOT NULL
+            );
+            INSERT INTO usage_events (
+                traveler_id, endpoint, requested_model, response_model,
+                prompt_tokens, completion_tokens, cached_tokens,
+                cost_nano_usd, balance_after_nano_usd, created_at_utc
+            ) VALUES (
+                'legacy-v1', '/v1/chat/completions', 'deepseek/deepseek-v4.1-flash',
+                'deepseek/deepseek-v4.1-flash', 100, 20, 0, 5000000, 95000000, '2026-12-15T00:00:00Z'
+            );
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    migrated_ledger = WaystationLedger(
+        legacy_ws_dir,
+        data_dir=tmp_path / "unused_data",
+        home_dir=tmp_path / "unused_home",
+    )
+    conn_check = sqlite3.connect(str(migrated_ledger.db_path))
+    try:
+        trav_cols = {r[1] for r in conn_check.execute("PRAGMA table_info(travelers);").fetchall()}
+        usage_cols = {r[1] for r in conn_check.execute("PRAGMA table_info(usage_events);").fetchall()}
+        backfilled_up = conn_check.execute("SELECT upstream_cost_nano_usd FROM usage_events WHERE id = 1").fetchone()
+    finally:
+        conn_check.close()
+    assert {
+        "traveler_email",
+        "openrouter_key_hash",
+        "openrouter_child_api_key",
+        "openrouter_key_label",
+        "openrouter_limit_usd",
+    }.issubset(trav_cols)
+    assert "upstream_cost_nano_usd" in usage_cols
+    assert backfilled_up == (5_000_000,)
+
+    # 10b. Two-phase fault-tolerant sync:
+    #      `/v1/topup` succeeds on-chain, `POST /api/v1/keys` returns transient `503` ->
+    #      0.25 USDC MUST still be credited locally, and next `/v1/chat/completions` auto-provisions child key!
+    sim_chain = SimulatedMultiChainUSDC(now_unix_getter=lambda: int(clock().timestamp()))
+    rpc_transport = httpx.MockTransport(sim_chain.handle_rpc_request)
+    or_org = SimulatedOpenRouterOrgPlatform(
+        management_key=TEST_SYNTHETIC_OPENROUTER_MGMT_KEY,
+        upstream_cost_usd=0.005000,
+    )
+    or_org.fail_next_post_keys_status = 503
+    or_transport = httpx.MockTransport(or_org.handle_request)
+
+    ws_dir, ws_cfg, ws_ledger = init_waystation_dir(
+        tmp_path / "ws_twophase",
+        treasury_address=TEST_TREASURY_ADDRESS,
+        allowed_chain="polygon",
+        cost_multiplier=1.20,
+        data_dir=tmp_path / "trav_twophase",
+        home_dir=tmp_path / "home_twophase",
+        now=clock(),
+    )
+
+    ks_dir = tmp_path / "trav_twophase" / "keystore"
+    rcpt = initialize_genesis_keystore(
+        ks_dir,
+        entity_id="voyager-twophase",
+        payment_network=POLYGON_MAINNET_CAIP2,
+        payment_asset=POLYGON_NATIVE_USDC_ADDRESS,
+        allow_os_entropy_only=True,
+        now=clock(),
+        subprocess_runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b""),
+    )
+    wallet = rcpt.payment_wallet_address
+    sim_chain.set_balance(POLYGON_MAINNET_CHAIN_ID, wallet, 1_000_000)  # 1.00 USDC
+
+    ws_ledger.register_traveler(
+        traveler_id="voyager-twophase",
+        genesis_pubkey=rcpt.genesis_pubkey,
+        traveler_email="twophase@voyager.fachsmart.pl",
+        now=clock(),
+    )
+
+    app = WaystationApp(
+        config=ws_cfg,
+        ledger=ws_ledger,
+        openrouter_management_key=TEST_SYNTHETIC_OPENROUTER_MGMT_KEY,
+        upstream_transport=or_transport,
+        relayer_private_key=TEST_SYNTHETIC_RELAYER_KEY_HEX,
+        rpc_transport=rpc_transport,
+        clock=clock,
+    )
+    ws_transport = WaystationASGIMockTransport(app)
+
+    ws_cli = WaystationPaymentClient(
+        waystation_url="http://waystation.local",
+        keystore_dir=ks_dir,
+        network=POLYGON_MAINNET_CAIP2,
+        asset_address=POLYGON_NATIVE_USDC_ADDRESS,
+        rpc_url=DEFAULT_POLYGON_RPC_URL,
+        topup_tranche_usd=0.25,
+        transport=ws_transport,
+        rpc_transport=rpc_transport,
+        clock=clock,
+    )
+
+    # Step 1: Submit 0.25 USDC topup while OpenRouter `/api/v1/keys` returns HTTP 503
+    topup_out = await ws_cli.submit_topup_authorization(atomic_amount=250_000)
+    assert topup_out.credited_nano_usd == 250_000_000
+    assert topup_out.balance_after_nano_usd == 250_000_000
+    assert sim_chain.get_balance(POLYGON_MAINNET_CHAIN_ID, wallet) == 750_000
+
+    # Local SQLite ledger MUST have credited $0.25 without rollback even though child key is not minted yet
+    after_topup_rec = ws_ledger.get_traveler("voyager-twophase")
+    assert after_topup_rec is not None
+    assert after_topup_rec.balance_nano_usd == 250_000_000
+    assert after_topup_rec.openrouter_child_api_key == ""
+    assert len(or_org.post_keys_calls) == 1
+
+    # Step 2: Immediately call `/v1/chat/completions` -> auto-retries `POST /api/v1/keys` and succeeds!
+    spec = build_waystation_model_spec("deepseek/deepseek-v4.1-flash", waystation_url="http://waystation.local")
+    ws_adapter = WaystationOpenAIAdapter(spec, waystation_client=ws_cli)
+    resp = await ws_adapter.complete(
+        LLMRequest(system_prompt="sys", messages=(TurnMessage(role="user", content="recover after 503"),))
+    )
+    assert resp.content == "Child key inference verified."
+    assert resp.usage.cost_usd_override == pytest.approx(0.006000, abs=1e-9)  # 0.005000 * 1.20x
+    assert len(or_org.post_keys_calls) == 2
+    assert len(or_org.inference_calls) == 1
+
+    recovered_rec = ws_ledger.get_traveler("voyager-twophase")
+    assert recovered_rec is not None
+    assert recovered_rec.openrouter_child_api_key != ""
+    assert recovered_rec.openrouter_limit_usd == pytest.approx(0.208333, abs=1e-9)
+    assert recovered_rec.balance_nano_usd == 250_000_000 - 6_000_000
+
+    # Verify `_scrub_server_secrets` and `_FORBIDDEN_RECEIPT_SECRET_KEYS` defense-in-depth guards
+    scrubbed = app._scrub_server_secrets(
+        f"mgmt={TEST_SYNTHETIC_OPENROUTER_MGMT_KEY} child={recovered_rec.openrouter_child_api_key}",
+        traveler=recovered_rec,
+    )
+    assert TEST_SYNTHETIC_OPENROUTER_MGMT_KEY not in scrubbed
+    assert recovered_rec.openrouter_child_api_key not in scrubbed
+    for forbidden_k in (
+        "openrouter_child_api_key",
+        "openrouter_management_key",
+        "openrouter_waystation_management_key",
+    ):
+        assert _contains_secret_key_names({forbidden_k: "redacted-test"}) is True
+
+    # Step 3: CLI `silicendence waystation close-traveler` also freezes the child key via Management Key
+    monkeypatch.setenv("OPENROUTER_WAYSTATION_MANAGEMENT_KEY", TEST_SYNTHETIC_OPENROUTER_MGMT_KEY)
+    monkeypatch.setattr("waystation.server._DEFAULT_UPSTREAM_TRANSPORT", or_transport)
+    assert (
+        cli_main(
+            [
+                "waystation",
+                "close-traveler",
+                "--waystation-dir",
+                str(ws_dir),
+                "--traveler-id",
+                "voyager-twophase",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    close_cli_raw = capsys.readouterr().out
+    close_cli_obj = json.loads(close_cli_raw)
+    assert close_cli_obj["status"] == "CLOSED"
+    assert close_cli_obj["cost_multiplier"] == pytest.approx(1.20)
+    assert or_org.keys_by_hash[recovered_rec.openrouter_key_hash]["disabled"] is True
+    assert recovered_rec.openrouter_child_api_key not in close_cli_raw
+    assert TEST_SYNTHETIC_OPENROUTER_MGMT_KEY not in close_cli_raw
+
+    # Even if OpenRouter PATCH /keys/{hash} returns 503 during close, local session close MUST NOT be blocked
+    ws_ledger.register_traveler(
+        traveler_id="voyager-twophase",
+        genesis_pubkey=rcpt.genesis_pubkey,
+        now=clock(),
+    )
+    or_org.fail_next_patch_keys_status = 503
+    degraded_close = await app.close_traveler("voyager-twophase", now=clock())
+    assert degraded_close["status"] == "CLOSED"
+

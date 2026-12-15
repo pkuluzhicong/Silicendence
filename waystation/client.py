@@ -51,8 +51,10 @@ from harness.x402 import (
 from waystation.auth import (
     HDR_BALANCE_NANO_USD,
     HDR_BALANCE_USD,
+    HDR_COST_MULTIPLIER,
     HDR_COST_NANO_USD,
     HDR_COST_USD,
+    HDR_UPSTREAM_COST_USD,
     sign_waystation_request_headers,
 )
 from waystation.ledger import (
@@ -115,6 +117,7 @@ class WaystationBalanceSnapshot:
     asset: str
     min_topup_usd: float = 0.01
     max_topup_usd: float = 10.0
+    cost_multiplier: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -151,6 +154,9 @@ class WaystationSettlementReceipt:
     topup_triggered: bool = False
     topup_amount_usdc: float = 0.0
     tx_hash: str = ""
+    upstream_cost_usd: float = 0.0
+    upstream_cost_nano_usd: int = 0
+    cost_multiplier: float = 1.0
 
 
 class WaystationPaymentClient:
@@ -212,6 +218,7 @@ class WaystationPaymentClient:
         self.treasury_address: str | None = None
         self.min_topup_usd: float = 0.01
         self.max_topup_usd: float = 10.00
+        self.cost_multiplier: float = 1.0
         self.last_settlement: WaystationSettlementReceipt | None = None
         self.settlement_seq: int = 0
         self.topup_count: int = 0
@@ -296,6 +303,28 @@ class WaystationPaymentClient:
         if raw_usd is not None and str(raw_usd).strip():
             try:
                 return usd_to_nano_usd(str(raw_usd).strip())
+            except ValueError:
+                return None
+        return None
+
+    @staticmethod
+    def _parse_upstream_cost_nano_from_headers(headers: httpx.Headers) -> int | None:
+        raw_usd = headers.get(HDR_UPSTREAM_COST_USD)
+        if raw_usd is not None and str(raw_usd).strip():
+            try:
+                return usd_to_nano_usd(str(raw_usd).strip())
+            except ValueError:
+                return None
+        return None
+
+    @staticmethod
+    def _parse_cost_multiplier_from_headers(headers: httpx.Headers) -> float | None:
+        raw_mult = headers.get(HDR_COST_MULTIPLIER)
+        if raw_mult is not None and str(raw_mult).strip():
+            try:
+                val = float(str(raw_mult).strip())
+                if val >= 1.0:
+                    return val
             except ValueError:
                 return None
         return None
@@ -419,6 +448,8 @@ class WaystationPaymentClient:
             self.min_topup_usd = float(data["min_topup_usd"])
         if data.get("max_topup_usd") is not None:
             self.max_topup_usd = float(data["max_topup_usd"])
+        if data.get("cost_multiplier") is not None:
+            self.cost_multiplier = float(data["cost_multiplier"])
 
         net_str = str(data.get("network") or self.network)
         asset_str = str(data.get("asset") or self.asset_address)
@@ -433,6 +464,7 @@ class WaystationPaymentClient:
             asset=asset_str,
             min_topup_usd=self.min_topup_usd,
             max_topup_usd=self.max_topup_usd,
+            cost_multiplier=self.cost_multiplier,
         )
 
     async def get_balance(self) -> WaystationBalanceSnapshot:
@@ -673,6 +705,23 @@ class WaystationPaymentClient:
         cost_usd = nano_usd_to_usd_float(cost_nano)
         bal_usd = nano_usd_to_usd_float(bal_nano)
 
+        hdr_mult = self._parse_cost_multiplier_from_headers(resp.headers)
+        if hdr_mult is not None:
+            self.cost_multiplier = hdr_mult
+        eff_mult = float(self.cost_multiplier)
+
+        upstream_nano = self._parse_upstream_cost_nano_from_headers(resp.headers)
+        if upstream_nano is None:
+            usage_obj_for_up = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+            if usage_obj_for_up.get("cost") is not None:
+                try:
+                    upstream_nano = usd_to_nano_usd(usage_obj_for_up["cost"])
+                except ValueError:
+                    upstream_nano = int(cost_nano)
+            else:
+                upstream_nano = int(cost_nano)
+        upstream_usd = nano_usd_to_usd_float(upstream_nano)
+
         usage_obj = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         details = usage_obj.get("prompt_tokens_details") if isinstance(usage_obj.get("prompt_tokens_details"), dict) else {}
         self._append_sanitized_receipt(
@@ -683,6 +732,9 @@ class WaystationPaymentClient:
                 "prompt_tokens": int(usage_obj.get("prompt_tokens", 0) or 0),
                 "completion_tokens": int(usage_obj.get("completion_tokens", 0) or 0),
                 "cached_tokens": int(details.get("cached_tokens", usage_obj.get("prompt_cache_hit_tokens", 0)) or 0),
+                "upstream_cost_usd": round(upstream_usd, 9),
+                "upstream_cost_nano_usd": int(upstream_nano),
+                "cost_multiplier": round(eff_mult, 6),
                 "cost_usd": round(cost_usd, 9),
                 "cost_nano_usd": int(cost_nano),
                 "balance_usd": round(bal_usd, 9),
@@ -701,6 +753,9 @@ class WaystationPaymentClient:
             topup_triggered=topup_outcome is not None,
             topup_amount_usdc=topup_outcome.amount_usdc if topup_outcome is not None else 0.0,
             tx_hash=topup_outcome.tx_hash if topup_outcome is not None else "",
+            upstream_cost_usd=upstream_usd,
+            upstream_cost_nano_usd=int(upstream_nano),
+            cost_multiplier=eff_mult,
         )
         self.last_settlement = receipt
         self.settlement_seq += 1
@@ -738,7 +793,9 @@ def summarize_waystation_receipts(
     total_topped_up_nano = 0
     inference_call_count = 0
     total_spent_nano = 0
+    total_upstream_nano = 0
     last_balance_nano = 0
+    last_cost_multiplier = 1.0
     total_prompt_tokens = 0
     total_completion_tokens = 0
     total_cached_tokens = 0
@@ -777,7 +834,14 @@ def summarize_waystation_receipts(
                     tx_hashes.append(tx_h)
             elif ev == "inference":
                 inference_call_count += 1
-                total_spent_nano += int(rec.get("cost_nano_usd", 0))
+                billed_n = int(rec.get("cost_nano_usd", 0))
+                total_spent_nano += billed_n
+                total_upstream_nano += int(rec.get("upstream_cost_nano_usd", billed_n))
+                if rec.get("cost_multiplier") is not None:
+                    try:
+                        last_cost_multiplier = float(rec["cost_multiplier"])
+                    except (TypeError, ValueError):
+                        pass
                 total_prompt_tokens += int(rec.get("prompt_tokens", 0))
                 total_completion_tokens += int(rec.get("completion_tokens", 0))
                 total_cached_tokens += int(rec.get("cached_tokens", 0))
@@ -786,10 +850,13 @@ def summarize_waystation_receipts(
 
     recent_tx = tx_hashes[-max(1, int(recent_tx_limit)) :] if tx_hashes else []
     summary: dict[str, Any] = {
+        "cost_multiplier": float(last_cost_multiplier),
         "topup_count": topup_count,
         "total_topped_up_nano_usd": total_topped_up_nano,
         "total_topped_up_usd": round(nano_usd_to_usd_float(total_topped_up_nano), 9),
         "inference_call_count": inference_call_count,
+        "total_upstream_cost_nano_usd": total_upstream_nano,
+        "total_upstream_cost_usd": round(nano_usd_to_usd_float(total_upstream_nano), 9),
         "total_spent_nano_usd": total_spent_nano,
         "total_spent_usd": round(nano_usd_to_usd_float(total_spent_nano), 9),
         "remaining_prepaid_nano_usd": last_balance_nano,
