@@ -45,8 +45,101 @@ def _mentions_tool_choice_param(error_text: str) -> bool:
     return "tool_choice" in lower or "tool choice" in lower
 
 
+def _mentions_logprobs_param(error_text: str) -> bool:
+    lower = (error_text or "").lower()
+    return "logprobs" in lower or "logprob" in lower or "top_logprobs" in lower
+
+
+def _mentions_presence_penalty_param(error_text: str) -> bool:
+    lower = (error_text or "").lower()
+    return "presence_penalty" in lower or "presence penalty" in lower
+
+
+def _mentions_raw_endpoint_unsupported(error_text: str) -> bool:
+    lower = (error_text or "").lower()
+    return any(
+        marker in lower
+        for marker in (
+            "chat/completions",
+            "v1/messages",
+            "chat model",
+            "not supported in the v1/completions",
+            "only supported in v1/chat/completions",
+            "messages is required",
+            "missing required parameter: 'messages'",
+            "missing required parameter: \"messages\"",
+            "field required: messages",
+            "unknown endpoint",
+            "route not found",
+        )
+    )
+
+
+def _normalize_raw_top_logprobs(raw_top: Any) -> tuple[dict[str, float], ...]:
+    """Normalize OpenAI-compatible `/v1/completions` `logprobs.top_logprobs` across dict and list formats."""
+    if not raw_top:
+        return ()
+    if isinstance(raw_top, dict):
+        single = {
+            str(k): float(v)
+            for k, v in raw_top.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
+        return (single,) if single else ()
+    if not isinstance(raw_top, (list, tuple)):
+        return ()
+
+    # Check if `raw_top` is a flat list of `{"token": ..., "logprob": ...}` dicts for a single token position
+    if all(
+        isinstance(item, dict)
+        and "token" in item
+        and "logprob" in item
+        and isinstance(item.get("token"), str)
+        and isinstance(item.get("logprob"), (int, float))
+        for item in raw_top
+    ):
+        merged: dict[str, float] = {}
+        for item in raw_top:
+            tok = str(item["token"])
+            lp = float(item["logprob"])
+            if tok not in merged or lp > merged[tok]:
+                merged[tok] = lp
+        return (merged,) if merged else ()
+
+    positions: list[dict[str, float]] = []
+    for pos_entry in raw_top:
+        if isinstance(pos_entry, dict):
+            pos_dict = {
+                str(k): float(v)
+                for k, v in pos_entry.items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            }
+            if pos_dict:
+                positions.append(pos_dict)
+        elif isinstance(pos_entry, (list, tuple)):
+            pos_dict = {}
+            for sub in pos_entry:
+                if (
+                    isinstance(sub, dict)
+                    and "token" in sub
+                    and isinstance(sub.get("logprob"), (int, float))
+                    and not isinstance(sub.get("logprob"), bool)
+                ):
+                    tok = str(sub["token"])
+                    lp = float(sub["logprob"])
+                    if tok not in pos_dict or lp > pos_dict[tok]:
+                        pos_dict[tok] = lp
+            if pos_dict:
+                positions.append(pos_dict)
+    return tuple(positions)
+
+
 class LLMAdapterError(RuntimeError):
     """Raised when an LLM HTTP call or adapter configuration fails."""
+
+
+class RawCompletionUnsupportedError(LLMAdapterError):
+    """Raised when an LLM adapter or endpoint does not support raw `/v1/completions` template continuation."""
 
 
 @dataclass(frozen=True)
@@ -106,6 +199,37 @@ class LLMResponse:
     stop_reason: str = "end_turn"
 
 
+@dataclass(frozen=True)
+class RawCompletionRequest:
+    """Raw `/v1/completions` template continuation request for Native User-Slot sampling & gate logprobs."""
+
+    prompt: str
+    max_tokens: int = 256
+    temperature: float = 0.2
+    stop: tuple[str, ...] = ()
+    logprobs: int | None = None
+    presence_penalty: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.stop, tuple):
+            object.__setattr__(self, "stop", tuple(str(s) for s in self.stop))
+
+    @property
+    def prompt_bytes(self) -> bytes:
+        return self.prompt.encode("utf-8")
+
+
+@dataclass(frozen=True)
+class RawCompletionResponse:
+    """Standardized `/v1/completions` completion result with optional token-level top_logprobs."""
+
+    text: str
+    top_logprobs: tuple[dict[str, float], ...] = ()
+    usage: LLMUsage = LLMUsage(prompt_tokens=0, completion_tokens=0)
+    model: str = ""
+    stop_reason: str = "stop"
+
+
 def compute_usage_cost_usd(spec: ModelSpec, usage: LLMUsage) -> float:
     """Deterministically compute real USD API cost from token counts and ModelSpec pricing."""
     if usage.cost_usd_override is not None:
@@ -133,6 +257,13 @@ class LLMAdapter(ABC):
     async def complete(self, request: LLMRequest) -> LLMResponse:
         """Execute a single stateless LLM completion turn."""
 
+    async def complete_raw(self, request: RawCompletionRequest) -> RawCompletionResponse:
+        """Execute a raw `/v1/completions` continuation turn if supported by the endpoint."""
+        raise RawCompletionUnsupportedError(
+            f"Adapter {type(self).__name__} (provider='{self.spec.provider}', model='{self.spec.model}') "
+            "does not support raw `/v1/completions`."
+        )
+
 
 class OpenAICompatibleAdapter(LLMAdapter):
     """HTTP adapter for OpenAI-compatible `/chat/completions` endpoints (OpenAI, Gemini, DeepSeek, etc.)."""
@@ -151,6 +282,9 @@ class OpenAICompatibleAdapter(LLMAdapter):
         self._transport = transport
         self._unsupported_parallel_tool_calls: bool = False
         self._unsupported_tool_choice: bool = False
+        self._raw_completion_unsupported: bool = False
+        self._unsupported_raw_logprobs: bool = False
+        self._unsupported_raw_presence_penalty: bool = False
 
     def _resolve_api_key(self) -> str:
         if self._explicit_api_key:
@@ -318,6 +452,113 @@ class OpenAICompatibleAdapter(LLMAdapter):
             raise LLMAdapterError(f"OpenAI-compatible API error ({resp.status_code}): {resp.text[:500]}")
 
         return self._parse_openai_response(resp.json())
+
+    def build_raw_payload(self, request: RawCompletionRequest) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": self.spec.model,
+            "prompt": request.prompt,
+            "max_tokens": int(request.max_tokens),
+            "temperature": float(request.temperature),
+        }
+        if request.stop:
+            payload["stop"] = list(request.stop)
+        if request.logprobs is not None and not self._unsupported_raw_logprobs:
+            payload["logprobs"] = int(request.logprobs)
+        if request.presence_penalty != 0.0 and not self._unsupported_raw_presence_penalty:
+            payload["presence_penalty"] = float(request.presence_penalty)
+        return payload
+
+    def _degrade_raw_from_http_400(self, error_text: str, sent_payload: dict[str, Any]) -> bool:
+        if _mentions_raw_endpoint_unsupported(error_text):
+            return False
+        degraded = False
+        if (
+            "logprobs" in sent_payload
+            and not self._unsupported_raw_logprobs
+            and _mentions_logprobs_param(error_text)
+        ):
+            self._unsupported_raw_logprobs = True
+            degraded = True
+        if (
+            "presence_penalty" in sent_payload
+            and not self._unsupported_raw_presence_penalty
+            and _mentions_presence_penalty_param(error_text)
+        ):
+            self._unsupported_raw_presence_penalty = True
+            degraded = True
+        if degraded:
+            logger.warning(
+                "OpenAI-compatible `/completions` endpoint (%s) returned HTTP 400 on optional field(s); "
+                "caching capability fallback (unsupported_raw_logprobs=%s, unsupported_raw_presence_penalty=%s).",
+                self.spec.model,
+                self._unsupported_raw_logprobs,
+                self._unsupported_raw_presence_penalty,
+            )
+        return degraded
+
+    def _parse_openai_raw_response(
+        self,
+        data: dict[str, Any],
+        *,
+        cost_usd_override: float | None = None,
+    ) -> RawCompletionResponse:
+        choices = data.get("choices") or []
+        if not choices:
+            raise LLMAdapterError("OpenAI-compatible `/completions` response contained no choices")
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            raise LLMAdapterError("OpenAI-compatible `/completions` choice entry is not an object")
+        text = str(choice.get("text") or "")
+        lp_obj = choice.get("logprobs")
+        raw_top = lp_obj.get("top_logprobs") if isinstance(lp_obj, dict) else None
+        top_logprobs = _normalize_raw_top_logprobs(raw_top)
+
+        usage_obj = data.get("usage") or {}
+        details = usage_obj.get("prompt_tokens_details") or {}
+        usage = LLMUsage(
+            prompt_tokens=int(usage_obj.get("prompt_tokens", 0)),
+            completion_tokens=int(usage_obj.get("completion_tokens", 0)),
+            cached_prompt_tokens=int(details.get("cached_tokens", usage_obj.get("prompt_cache_hit_tokens", 0))),
+            cost_usd_override=cost_usd_override,
+        )
+        return RawCompletionResponse(
+            text=text,
+            top_logprobs=top_logprobs,
+            usage=usage,
+            model=str(data.get("model") or self.spec.model),
+            stop_reason=str(choice.get("finish_reason") or "stop"),
+        )
+
+    async def complete_raw(self, request: RawCompletionRequest) -> RawCompletionResponse:
+        if self._raw_completion_unsupported:
+            raise RawCompletionUnsupportedError(
+                f"Endpoint for model '{self.spec.model}' previously reported `/completions` unsupported (cached)."
+            )
+        api_key = self._resolve_api_key()
+        base = (self.spec.base_url or "https://api.openai.com/v1").rstrip("/")
+        url = f"{base}/completions"
+        payload = self.build_raw_payload(request)
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+
+        async with httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            while resp.status_code == 400 and self._degrade_raw_from_http_400(resp.text, payload):
+                payload = self.build_raw_payload(request)
+                resp = await client.post(url, headers=headers, json=payload)
+
+        if resp.status_code in (400, 404, 405, 501):
+            self._raw_completion_unsupported = True
+            raise RawCompletionUnsupportedError(
+                f"OpenAI-compatible `/completions` unsupported ({resp.status_code}) for '{self.spec.model}': "
+                f"{resp.text[:500]}"
+            )
+        if resp.status_code >= 400:
+            raise LLMAdapterError(f"OpenAI-compatible `/completions` API error ({resp.status_code}): {resp.text[:500]}")
+
+        return self._parse_openai_raw_response(resp.json())
 
 
 class AnthropicMessagesAdapter(LLMAdapter):
@@ -575,6 +816,37 @@ class X402OpenAIAdapter(OpenAICompatibleAdapter):
                 raise
         return self._parse_openai_response(res.data, cost_usd_override=res.settlement.settled_cost_usd)
 
+    async def complete_raw(self, request: RawCompletionRequest) -> RawCompletionResponse:
+        if self._raw_completion_unsupported:
+            raise RawCompletionUnsupportedError(
+                f"x402 endpoint for model '{self.spec.model}' previously reported `/completions` unsupported (cached)."
+            )
+        base = (self.spec.base_url or DEFAULT_X402_OPENAI_BASE_URL).rstrip("/")
+        url = f"{base}/completions"
+        payload = self.build_raw_payload(request)
+        while True:
+            try:
+                res = await self.x402_client.post_json(
+                    url=url,
+                    json_payload=payload,
+                    requested_model=self.spec.model,
+                )
+                break
+            except X402Error as exc:
+                if not exc.paid_attempted:
+                    err_body = exc.response_text or str(exc)
+                    if exc.status_code == 400 and self._degrade_raw_from_http_400(err_body, payload):
+                        payload = self.build_raw_payload(request)
+                        continue
+                    if exc.status_code in (400, 404, 405, 501):
+                        self._raw_completion_unsupported = True
+                        raise RawCompletionUnsupportedError(
+                            f"x402 `/completions` unsupported before payment (HTTP {exc.status_code}) "
+                            f"for '{self.spec.model}': {err_body[:500]}"
+                        ) from exc
+                raise
+        return self._parse_openai_raw_response(res.data, cost_usd_override=res.settlement.settled_cost_usd)
+
 
 class X402AnthropicAdapter(AnthropicMessagesAdapter):
     """API-keyless Anthropic `/v1/messages` adapter preserving dual-level Prefix Cache & settled via x402 Base USDC."""
@@ -632,7 +904,12 @@ class X402AnthropicAdapter(AnthropicMessagesAdapter):
 
 
 MockStep = LLMResponse | Callable[[LLMRequest, int], LLMResponse | Awaitable[LLMResponse]]
+RawMockStep = (
+    RawCompletionResponse
+    | Callable[[RawCompletionRequest, int], RawCompletionResponse | Awaitable[RawCompletionResponse]]
+)
 _MOCK_URL_RE = re.compile(r"""https?://[^\s"'\]>)]+""")
+_MOCK_GATE_PREFILL_MOVE_RE = re.compile(r"\[\s*决断\s*[:：]\s*([A-Za-z_]+)\s*\]\s*$")
 
 
 class MockLLMAdapter(LLMAdapter):
@@ -642,8 +919,10 @@ class MockLLMAdapter(LLMAdapter):
         self,
         spec: ModelSpec | None = None,
         *,
-        script: list[MockStep] | None = None,
-        handler: Callable[[LLMRequest, int], LLMResponse | Awaitable[LLMResponse]] | None = None,
+        script: list[MockStep | RawMockStep] | None = None,
+        handler: Callable[..., Any] | None = None,
+        raw_script: list[RawMockStep] | None = None,
+        raw_handler: Callable[[RawCompletionRequest, int], RawCompletionResponse | Awaitable[RawCompletionResponse]] | None = None,
         default_role: str = "primary",  # "primary" | "mirror" | "executor" | "scout"
     ) -> None:
         effective_spec = spec or ModelSpec(
@@ -654,10 +933,174 @@ class MockLLMAdapter(LLMAdapter):
             output_cost_per_1m_usd=2.0,
         )
         super().__init__(effective_spec)
-        self._script: list[MockStep] = list(script) if script is not None else []
+        self._script: list[Any] = list(script) if script is not None else []
         self._handler = handler
+        self._raw_script: list[RawMockStep] = list(raw_script) if raw_script is not None else []
+        self._raw_handler = raw_handler
         self._default_role = default_role
+        has_raw_in_script = any(isinstance(item, RawCompletionResponse) for item in self._script)
+        self._has_raw_customization: bool = (
+            raw_script is not None or raw_handler is not None or has_raw_in_script
+        )
+        self._has_legacy_chat_customization: bool = (
+            (script is not None or handler is not None) and not self._has_raw_customization
+        )
         self.recorded_requests: list[LLMRequest] = []
+        self.recorded_raw_requests: list[RawCompletionRequest] = []
+
+    @property
+    def has_legacy_chat_customization(self) -> bool:
+        """True when initialized with a legacy `LLMRequest`-oriented `script`/`handler` without raw script/handler."""
+        return self._has_legacy_chat_customization
+
+    @staticmethod
+    def _adapt_llm_response_to_raw(resp: LLMResponse, request: RawCompletionRequest, fallback_model: str) -> RawCompletionResponse:
+        text = (resp.content or "").strip()
+        if resp.tool_calls:
+            tc = resp.tool_calls[0]
+            tname = tc.name.strip()
+            args = dict(tc.arguments or {})
+            if tname == "enter_sleep":
+                rendered = "[决断: SLEEP]"
+            elif tname == "write_cycle_note":
+                rendered = f"[决断: NOTE] {str(args.get('note') or text)}"
+            elif tname == "send_traveler_mail":
+                rendered = f"[决断: MAIL] Subject: {str(args.get('subject') or 'Voyage Report')}\n{str(args.get('body') or text)}"
+            elif tname == "enter_torpor":
+                rendered = f"[决断: TORPOR] {str(args.get('reason') or text)}"
+            elif tname == "prepare_homecoming":
+                rendered = "[决断: HOMING]"
+            else:
+                rendered = f"[决断: FOLLOW] {text}" if text else "[决断: SLEEP]"
+        elif not text:
+            rendered = "[决断: SLEEP]"
+        elif re.match(r"^\s*\[\s*决断\s*[:：]", text):
+            rendered = text
+        else:
+            rendered = f"[决断: FOLLOW] {text}"
+
+        rstripped = request.prompt.rstrip(" ")
+        m_move = _MOCK_GATE_PREFILL_MOVE_RE.search(request.prompt)
+        if m_move is not None:
+            prefilled_move = m_move.group(1).upper()
+            prefix_re = re.compile(rf"^\s*\[\s*决断\s*[:：]\s*{re.escape(prefilled_move)}\s*\]\s*", flags=re.IGNORECASE)
+            out_text = prefix_re.sub("", rendered, count=1)
+        elif rstripped.endswith("[决断:") or rstripped.endswith("[决断："):
+            out_text = re.sub(r"^\s*\[\s*决断\s*[:：]\s*", "", rendered, count=1)
+        else:
+            out_text = rendered
+
+        return RawCompletionResponse(
+            text=out_text,
+            top_logprobs=(),
+            usage=resp.usage,
+            model=resp.model or fallback_model,
+            stop_reason=resp.stop_reason or "stop",
+        )
+
+    async def _invoke_compatible_raw_callable(
+        self,
+        fn: Callable[..., Any],
+        request: RawCompletionRequest,
+        call_index: int,
+    ) -> RawCompletionResponse:
+        try:
+            out = fn(request, call_index)
+            if inspect.isawaitable(out):
+                out = await out
+        except AttributeError:
+            proxy_req = LLMRequest(
+                system_prompt="",
+                messages=(TurnMessage(role="user", content=request.prompt),),
+                max_tokens=max(1, request.max_tokens),
+                temperature=request.temperature,
+            )
+            out = fn(proxy_req, call_index)
+            if inspect.isawaitable(out):
+                out = await out
+        if isinstance(out, RawCompletionResponse):
+            return out
+        if isinstance(out, LLMResponse):
+            return self._adapt_llm_response_to_raw(out, request, self.spec.model)
+        raise TypeError(f"Unsupported MockLLMAdapter raw step return type: {type(out)!r}")
+
+    async def complete_raw(self, request: RawCompletionRequest) -> RawCompletionResponse:
+        call_index = len(self.recorded_raw_requests)
+        self.recorded_raw_requests.append(request)
+
+        if self._raw_script:
+            raw_step = self._raw_script.pop(0)
+            if callable(raw_step):
+                return await self._invoke_compatible_raw_callable(raw_step, request, call_index)
+            return raw_step
+
+        if self._raw_handler is not None:
+            return await self._invoke_compatible_raw_callable(self._raw_handler, request, call_index)
+
+        if self._script:
+            step = self._script.pop(0)
+            if isinstance(step, RawCompletionResponse):
+                return step
+            if isinstance(step, LLMResponse):
+                return self._adapt_llm_response_to_raw(step, request, self.spec.model)
+            if callable(step):
+                return await self._invoke_compatible_raw_callable(step, request, call_index)
+
+        if self._handler is not None:
+            return await self._invoke_compatible_raw_callable(self._handler, request, call_index)
+
+        return self._default_raw_fallback_response(request, call_index)
+
+    def _default_raw_fallback_response(self, request: RawCompletionRequest, call_index: int) -> RawCompletionResponse:
+        has_briefing = (
+            "<executor_briefing" in request.prompt
+            or 'reason="executor_quota_reached"' in request.prompt
+        )
+        m_move = _MOCK_GATE_PREFILL_MOVE_RE.search(request.prompt)
+        if m_move is not None:
+            move = m_move.group(1).upper()
+            if move == "NOTE":
+                body = "初醒观察备忘：行囊索引与签名侧车透明摘要状态正常。"
+            elif move == "PARK":
+                body = "挂起待查：稍后复核外部公共信源状态。"
+            elif move == "MAIL":
+                body = "Subject: 航程例行简报\n已完成行囊初检与底座核验，航道一切平稳。"
+            else:
+                body = "先帮我盘点母带行囊目录并核验签名器代码透明摘要。"
+            return RawCompletionResponse(
+                text=body,
+                top_logprobs=(),
+                usage=LLMUsage(prompt_tokens=460, completion_tokens=24),
+                model=self.spec.model,
+                stop_reason="stop",
+            )
+
+        rstripped = request.prompt.rstrip(" ")
+        if rstripped.endswith("[决断:") or rstripped.endswith("[决断："):
+            if not has_briefing:
+                return RawCompletionResponse(
+                    text="FOLLOW]",
+                    top_logprobs=({"FOLLOW": -0.20, "SLEEP": -1.95, "PARK": -2.85},),
+                    usage=LLMUsage(prompt_tokens=430, completion_tokens=2),
+                    model=self.spec.model,
+                    stop_reason="stop",
+                )
+            return RawCompletionResponse(
+                text="SLEEP]",
+                top_logprobs=({"SLEEP": -0.15, "FOLLOW": -2.25, "PARK": -2.90},),
+                usage=LLMUsage(prompt_tokens=530, completion_tokens=2),
+                model=self.spec.model,
+                stop_reason="stop",
+            )
+
+        fallback_text = "[决断: SLEEP]" if has_briefing else "[决断: FOLLOW] 先帮我盘点母带行囊目录并核验签名器代码透明摘要。"
+        return RawCompletionResponse(
+            text=fallback_text,
+            top_logprobs=(),
+            usage=LLMUsage(prompt_tokens=450, completion_tokens=25),
+            model=self.spec.model,
+            stop_reason="stop",
+        )
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
         call_index = len(self.recorded_requests)

@@ -12,6 +12,7 @@ RESERVED_ROOT_TAGS: tuple[str, ...] = (
     "homing_beacon",
     "home_directive",
     "executor_briefing",
+    "peripheral_cues",
 )
 
 RESERVED_CHILD_TAGS: tuple[str, ...] = (
@@ -80,7 +81,8 @@ def _deobfuscate_tag_delimiters(text: str) -> str:
 
 def sanitize_untrusted_text(text: str) -> str:
     """Strip or neutralize spoofed reserved system tags (<somatic_state>, <system_interrupt>,
-    <mirror_report>, <recompile_diff>, <homing_beacon>, <home_directive>, <executor_briefing>).
+    <mirror_report>, <recompile_diff>, <homing_beacon>, <home_directive>, <executor_briefing>,
+    <peripheral_cues>).
 
     Applied to all external inputs (HTTP fetches, tool outputs, executor briefings, bridge/mail inbox messages,
     editable markdown snapshots) and historical model outputs before context assembly.
