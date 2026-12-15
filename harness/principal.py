@@ -684,6 +684,15 @@ def extract_raw_move_probabilities(
         if not valid_entries:
             continue
 
+        top1_raw, _top1_lp = max(valid_entries, key=lambda item: item[1])
+        top1_norm = top1_raw.lstrip(" \t\r\n[").split("]", 1)[0].strip().upper()
+        if not top1_norm or not re.match(r"^[A-Z]+$", top1_norm):
+            # Leading punctuation / Chinese `[决断:` prefix token position; inspect subsequent move token position.
+            continue
+        if not any(m.startswith(top1_norm) or top1_norm.startswith(m) for m in allowed_upper):
+            # Subword continuation suffix (e.g. `'EP'` in `'SLE'+'EP'`) or non-move word; do not misattribute tail logprobs.
+            continue
+
         max_lp = max(lp for _tok, lp in valid_entries)
         move_weights: dict[str, float] = {m: 0.0 for m in allowed_upper}
         matched_any = False
@@ -944,7 +953,7 @@ async def execute_native_user_slot_wake_turn(
     )
     req_step1 = RawCompletionRequest(
         prompt=rendered_step1.prompt,
-        max_tokens=4,
+        max_tokens=8,
         temperature=config.primary_model.temperature,
         stop=rendered_step1.stop,
         logprobs=5,
@@ -975,8 +984,13 @@ async def execute_native_user_slot_wake_turn(
         selected_move = sample_calibrated_move(calibrated_probs, rng=rng)
     else:
         calibrated_probs = {}
+        s1_input = (
+            resp_step1.text
+            if re.match(r"^\s*(?:\[\s*状态\s*[:：][^\]]*\]\s*)*\[\s*决断\s*[:：]", resp_step1.text)
+            else f"[决断: {resp_step1.text}"
+        )
         parsed_s1 = parse_principal_move_output(
-            f"[决断: {resp_step1.text}",
+            s1_input,
             allowed_moves=allowed_moves,
             has_prior_dispatch=dispatches_so_far >= 1,
             allow_bare_pivot_for_step2=True,
@@ -1001,8 +1015,8 @@ async def execute_native_user_slot_wake_turn(
             empty_pivot_to_sleep=empty_pivot_to_sleep,
         )
 
-    # If endpoint omitted logprobs AND already produced `[决断: MOVE] <non-empty payload>` in Step 1, reuse directly
-    if not raw_probs and one_shot_payload:
+    # If endpoint omitted logprobs AND already produced complete `[决断: MOVE] <non-empty payload>` in Step 1, reuse directly
+    if not raw_probs and one_shot_payload and resp_step1.stop_reason != "length":
         clean_one_shot = sanitize_untrusted_text(one_shot_payload).strip()
         return PrincipalNativeGateOutcome(
             selected_move=selected_move,
@@ -1058,8 +1072,11 @@ async def execute_native_user_slot_wake_turn(
         resp_step2 = await primary_adapter.complete_raw(req_step2)
 
     clean_payload = sanitize_untrusted_text(resp_step2.text).strip()
-    # Strip accidental duplicate `[决断: MOVE]` if model echoed it
-    dup_prefix_re = re.compile(rf"^\[\s*决断\s*[:：]\s*{re.escape(selected_move)}\s*\]\s*", flags=re.IGNORECASE)
+    # Strip accidental duplicate `[状态: ...]` / `[决断: MOVE]` if model echoed it
+    dup_prefix_re = re.compile(
+        rf"^(?:\[\s*状态\s*[:：][^\]]*\]\s*)*\[\s*决断\s*[:：]\s*{re.escape(selected_move)}\s*\]\s*",
+        flags=re.IGNORECASE,
+    )
     clean_payload = dup_prefix_re.sub("", clean_payload, count=1).strip()
 
     if selected_move == "PIVOT" and is_empty_pivot_target(clean_payload):

@@ -54,7 +54,7 @@ USDC_DECIMALS = 6
 USDC_ATOMIC_PER_UNIT = 1_000_000
 
 DEFAULT_BASE_RPC_URL = "https://mainnet.base.org"
-DEFAULT_POLYGON_RPC_URL = "https://polygon-rpc.com"
+DEFAULT_POLYGON_RPC_URL = "https://polygon-bor-rpc.publicnode.com"
 
 DEFAULT_RPC_URL_BY_CHAIN_ID: dict[int, str] = {
     POLYGON_MAINNET_CHAIN_ID: DEFAULT_POLYGON_RPC_URL,

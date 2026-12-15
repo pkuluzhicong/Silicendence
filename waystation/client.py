@@ -927,7 +927,7 @@ class WaystationOpenAIAdapter(OpenAICompatibleAdapter):
                     if exc.status_code == 400 and self._degrade_raw_from_http_400(err_body, payload):
                         payload = self.build_raw_payload(request)
                         continue
-                    if exc.status_code in (400, 404, 405, 501):
+                    if exc.status_code in (400, 404, 405, 422, 501):
                         self._raw_completion_unsupported = True
                         raise RawCompletionUnsupportedError(
                             f"Waystation `/v1/completions` unsupported (HTTP {exc.status_code}) for "

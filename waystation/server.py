@@ -1081,6 +1081,22 @@ class WaystationApp:
         else:
             upstream_payload["usage"] = {"include": True}
 
+        if endpoint == "/v1/completions" and "openrouter.ai" in self.openrouter_base_url.lower():
+            raw_lp = upstream_payload.get("logprobs")
+            if isinstance(raw_lp, int) and not isinstance(raw_lp, bool):
+                if raw_lp > 0:
+                    upstream_payload["logprobs"] = True
+                    upstream_payload.setdefault("top_logprobs", max(1, min(20, int(raw_lp))))
+                else:
+                    upstream_payload["logprobs"] = False
+            if upstream_payload.get("logprobs") is True:
+                prov_obj = upstream_payload.get("provider")
+                if isinstance(prov_obj, dict):
+                    upstream_payload["provider"] = {**prov_obj, "require_parameters": True}
+                elif prov_obj is None:
+                    upstream_payload["provider"] = {"require_parameters": True}
+            upstream_payload.setdefault("reasoning", {"enabled": False})
+
         upstream_suffix = "/completions" if endpoint == "/v1/completions" else "/chat/completions"
         upstream_url = f"{self.openrouter_base_url}{upstream_suffix}"
         upstream_headers = {

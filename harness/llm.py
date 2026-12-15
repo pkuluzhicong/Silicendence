@@ -509,8 +509,21 @@ class OpenAICompatibleAdapter(LLMAdapter):
         if not isinstance(choice, dict):
             raise LLMAdapterError("OpenAI-compatible `/completions` choice entry is not an object")
         text = str(choice.get("text") or "")
+        if not text and choice.get("reasoning"):
+            raise RawCompletionUnsupportedError(
+                f"OpenAI-compatible `/completions` endpoint for '{self.spec.model}' consumed budget in "
+                "chat-wrapped `reasoning` tokens without emitting raw continuation `text`."
+            )
         lp_obj = choice.get("logprobs")
-        raw_top = lp_obj.get("top_logprobs") if isinstance(lp_obj, dict) else None
+        raw_top: Any = None
+        if isinstance(lp_obj, dict):
+            raw_top = lp_obj.get("top_logprobs")
+            if raw_top is None and isinstance(lp_obj.get("content"), list):
+                raw_top = [
+                    entry.get("top_logprobs")
+                    for entry in lp_obj["content"]
+                    if isinstance(entry, dict) and entry.get("top_logprobs") is not None
+                ]
         top_logprobs = _normalize_raw_top_logprobs(raw_top)
 
         usage_obj = data.get("usage") or {}
@@ -549,7 +562,7 @@ class OpenAICompatibleAdapter(LLMAdapter):
                 payload = self.build_raw_payload(request)
                 resp = await client.post(url, headers=headers, json=payload)
 
-        if resp.status_code in (400, 404, 405, 501):
+        if resp.status_code in (400, 404, 405, 422, 501):
             self._raw_completion_unsupported = True
             raise RawCompletionUnsupportedError(
                 f"OpenAI-compatible `/completions` unsupported ({resp.status_code}) for '{self.spec.model}': "
@@ -838,7 +851,7 @@ class X402OpenAIAdapter(OpenAICompatibleAdapter):
                     if exc.status_code == 400 and self._degrade_raw_from_http_400(err_body, payload):
                         payload = self.build_raw_payload(request)
                         continue
-                    if exc.status_code in (400, 404, 405, 501):
+                    if exc.status_code in (400, 404, 405, 422, 501):
                         self._raw_completion_unsupported = True
                         raise RawCompletionUnsupportedError(
                             f"x402 `/completions` unsupported before payment (HTTP {exc.status_code}) "

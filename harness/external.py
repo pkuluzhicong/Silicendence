@@ -119,7 +119,10 @@ class ExternalTextFetcher:
         current_url = clean_url
         redirects_followed = 0
         headers = {
-            "User-Agent": "Silicendence-Harness/0.1 (read-only exploration)",
+            "User-Agent": (
+                "Silicendence-Harness/0.3 "
+                "(+https://github.com/pkuluzhicong/Silicendence; read-only exploration)"
+            ),
             "Accept": "text/plain, text/markdown, text/html, application/json;q=0.9, */*;q=0.5",
         }
         chunks: list[bytes] = []
