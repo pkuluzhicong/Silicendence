@@ -7,7 +7,7 @@
 
 ## 2. 核心架构与测试硬不变量
 
-1. **公私灵魂数据物理分离**：所有运行期数据（`vault/`、`holdout/`、`observer/`、`keystore/`、`seeds/`、`bridge/`、`instance/`）必须位于仓库外 `$SILICENDENCE_DATA_DIR`（默认 `~/.silicendence`），母港目录（`--home-dir`，默认 `~/.silicendence-home`）亦与实例目录物理隔离。
+1. **公私灵魂数据物理分离**：所有运行期数据（`vault/`、`holdout/`、`observer/`、`keystore/`、`seeds/`、`bridge/`、`instance/`）必须位于仓库外 `$SILICENDENCE_DATA_DIR`（默认 `~/.silicendence`），母港目录（`--home-dir`，默认 `~/.silicendence-home`）与谱系补给驿站目录（`--waystation-dir`，默认 `~/.silicendence-waystation`）亦必须位于公开代码仓之外且与实例目录物理隔离。
 2. **母带只读、观测隔离与脑机分舱**：
    * `vault/` 在 `WAKE` / `SLEEP` / `TORPOR` / `HOMING` 全态对 LLM 工具严格只读；
    * `holdout/` 与 `observer/` 全态硬物理禁读（`ObservationIsolationError`）；
