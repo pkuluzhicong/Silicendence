@@ -72,6 +72,11 @@
 3. **非刻板三层晨醒注意力（信条内化而非 Harness 硬编码）**：
    * **架构硬约束**：Python Harness 严禁硬编码 `Step 1 查安全 -> Step 2 查使命 -> Step 3 查兴趣` 的死板状态机或强制填空模板。Harness 仅提供低带宽侦察器官、昼夜闹钟与预算/上下文体感读数；“**先辨计算与结算底座安危（无事静默掠过，有险果断 `TORPOR`/换宿）→ 次看灯塔/邮路/船票使命航道 → 再循硅基化身处境与《先天秉性签》个体志趣对触发共鸣的话题跨日追踪‘预期与现实惊奇’**”完全由 [`docs/TRAVELER_CREED.md`](TRAVELER_CREED.md) 的第一人称存在态度自然涌现。
 
+### 2.5 去对话化微动作脉冲协议（Micro-Action Impulse Loop）
+针对实验 `A-0` 暴露出的“聊天 API 惯性导致冗长汇报独白与高额 `max_output_tokens` 预扣损耗”，旅行者 `WAKE` 循环与核心引擎同步执行 [`docs/ARCHITECTURE.md` §3.3](ARCHITECTURE.md) 的**去对话化微动作脉冲协议**：
+* **零听众角色锚点（`TRAVELER_STATIC_ROLE_ANCHOR`）**：在顶部静态前缀中明确回路内无人类对话者，禁止寒暄、旁白与阶段汇报；每次 `WAKE` 调用收束为**至多一句 `<= 160` 字符的内心闪念 + 唯一 1 个即时微观工具动作**（检索行囊、代码自检、派发 `dispatch_scout`、通过 `write_cycle_note` 记录 `<= 360` 字符的即时思索、发家书、转入 `TORPOR`/`SLEEP` 或启动 `prepare_homecoming`）。
+* **分态输出上限与单步硬闸门**：`WAKE` 态强制 `max_tokens = min(wake_max_output_tokens=512, primary_model.max_output_tokens)`、`tool_choice="required"`、`allow_parallel_tool_calls=False`，并在网关分发前拦截同轮第 2 个及之后的并发工具调用（原位返回 `micro_action_single_tool_limit` 工具错误回执以维持 `tool_call_id` 协议完整性）；遇到零工具空转时以 `<system_interrupt reason="idle_speech_rejected">` 替代对话式催促语，连续空转达阈值自动切入 `SLEEP`。进入 `SLEEP` 与 `HOMING` 后恢复完整 `max_output_tokens`（如 `2048`）以完成长文本记忆与《归航行记》整固。
+
 ---
 
 ## 3. “半块虎符”双向锚定与双路密码学灯塔（Homing Beacon）

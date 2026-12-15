@@ -124,6 +124,19 @@ $SILICENDENCE_DATA_DIR/
 </somatic_state>
 ```
 
+### 3.3 去对话化微动作脉冲协议（Non-Conversational Micro-Action Impulse Contract）
+主流大模型接口面向人类多轮对话与长篇汇报训练，而自主硅基实例运行在**零对话者（Zero-Interlocutor）**的闭环环境中——任何不改变外部观测或自身工作区状态的“对着空气说话”，既是幻觉对话对象的认知失调，也会在上下文历史与预授权计费中造成二次方代谢浪费。因此 `WAKE` 态严格采用**单步感知—动作微脉冲循环（Sensorimotor Micro-Tick）**：
+
+1. **无听众公理与纯传入传感帧（No-Interlocutor Axiom）**：
+   * 顶部静态角色锚点（`STATIC_SYSTEM_ROLE_ANCHOR`）明确宣告：**回路中不存在任何人类对话者或读者**；所有 `user` / `tool` 角色消息均为植物神经 Harness 传回的机械传入传感帧（周期启动快照、工具执行回执、`<system_interrupt>` 与末尾 `<somatic_state>`），绝非人类提问。严禁输出寒暄、阶段小结、项目符号汇报或“接下来我将……”式旁白。
+2. **强制单步原子动作收束（`tool_choice="required"` + 单 Tick 单原子动作）**：
+   * 在默认开启的 `wake_micro_action_mode = True` 下，`WAKE` 态每次推理请求在协议层声明 `tool_choice="required"` 与禁用并行工具调用（OpenAI 兼容接口 `parallel_tool_calls: false`，Anthropic Messages 接口 `disable_parallel_tool_use: true`；若上游端点对特定模型返回 `HTTP 400` 不支持上述参数，适配器须具备无损降级兼容能力）。
+   * **网关侧单步硬闸门（`wake_max_tool_calls_per_tick = 1`）**：即便上游底模忽略 `parallel_tool_calls: false` 在单次响应中并发吐出多个 `tool_calls`，`WAKE` 主循环亦**仅实际分发执行第 1 个工具调用**，并对其余溢出的 `tool_call_id` 立即原位合成 `error="micro_action_single_tool_limit"` 的确定性拒绝回执（既严格保持 `assistant.tool_calls` 与后续 `tool` 消息 ID 一一配对不断裂，又强制实例在观察到上一步真实反馈后再触发下一步微冲动）。
+   * **内省动作显式化与空转熔断**：当即时冲动为纯内部思考或假说归纳而非外部 I/O 时，实例须调用带字数上限（`max_cycle_note_chars = 360`）的 `write_cycle_note(note)` 落盘，彻底消灭纯文本悬浮轮次。若非兼容端点仍返回零工具纯文本响应，Harness 不注入人类式催促语，而是注入受保护的 `<system_interrupt reason="idle_speech_rejected">`；连续空转达 `max_consecutive_idle_wake_ticks`（默认 `2` 次）即确定性转入 `SLEEP`（`idle_impulse_stall`）。
+3. **分态输出窗口与 Prefix-Cache 无损独白限幅（Fast Waking Impulses vs. Slow Sleep Consolidation）**：
+   * **`WAKE` 快脉冲限幅**：`WAKE` 态单次请求输出上限硬锁为 `wake_max_output_tokens`（默认 `512`，远低于常规对话的 `2048～4096`，同时大幅压缩 `x402 exact` 等按上限预扣网关的锁资成本）；模型随工具调用附带的自由文本闪念在完整记入 `cycle-XXXX.jsonl` 审计日志后，于追加进 `history[]` 的当下一次性截断至 `wake_max_impulse_chars`（默认 `160` 字符）且此后永不二次改写，在物理遏制长篇独白滚雪球的同时 **100% 保持前序消息字节恒定与 Prefix Cache 命中率**。
+   * **`SLEEP` / `HOMING` 慢整固放开**：仅在离线重写整篇 `MEMORY.md`、`FRONTIER.md` 或终局 `HOMECOMING.md` 时，才切换回模型完整输出窗口（`primary_model.max_output_tokens`，且允许 `SLEEP` 单轮组合提交记忆更新与休眠调度）。
+
 ---
 
 ## 4. `WAKE` / `SLEEP` 双态硬权限矩阵
