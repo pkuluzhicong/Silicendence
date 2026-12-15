@@ -974,7 +974,9 @@ async def test_scout_context_isolation_40k_html_truncation_sanitization_and_x402
     assert cfg.scout_model == default_x402_scout_model()
     assert cfg.scout_model is not None
     assert cfg.scout_model.provider == "x402_openai"
-    assert cfg.scout_model.model == "openai/gpt-4.1-mini"
+    assert cfg.scout_model.model == "deepseek/deepseek-v4.1-flash"
+    assert cfg.primary_model.model == "deepseek/deepseek-v4.1-flash"
+    assert cfg.mirror_model.model == "google/gemini-4-hydrogen"
 
     # Put a distinctive marker inside `MEMORY.md` to prove 0 bytes of `MEMORY.md` or `TRAVELER_CREED.md` leak to scout
     secret_memory_marker = "PRIVATE_MAIN_MEMORY_SENTINEL_99481"
@@ -1032,9 +1034,17 @@ async def test_scout_context_isolation_40k_html_truncation_sanitization_and_x402
         req_body = json.loads(request.content.decode("utf-8"))
         req_model = str(req_body.get("model", ""))
 
-        if req_model == "openai/gpt-4.1-mini":
+        req_tools = {
+            str((t.get("function") or {}).get("name", ""))
+            for t in (req_body.get("tools") or [])
+            if isinstance(t, dict)
+        }
+        is_mirror = req_model == "google/gemini-4-hydrogen"
+        is_scout = (not is_mirror) and ("fetch_external_text" in req_tools) and ("dispatch_scout" not in req_tools)
+
+        if is_scout:
             quote_atomic = 4_000  # $0.004 per scout call
-        elif req_model == "openai/gpt-4.1":
+        elif is_mirror:
             quote_atomic = 12_000  # $0.012 per mirror call
         else:
             quote_atomic = 20_000  # $0.020 per primary call
@@ -1060,7 +1070,7 @@ async def test_scout_context_isolation_40k_html_truncation_sanitization_and_x402
             }
         )
 
-        if req_model == "openai/gpt-4.1-mini":
+        if is_scout:
             scout_wire_payloads.append(req_body)
             scout_turn += 1
             if scout_turn == 1:
@@ -1085,19 +1095,19 @@ async def test_scout_context_isolation_40k_html_truncation_sanitization_and_x402
                 headers={"PAYMENT-RESPONSE": pay_resp_hdr},
                 json={
                     "id": f"scout_{scout_turn}",
-                    "model": "openai/gpt-4.1-mini",
+                    "model": "deepseek/deepseek-v4.1-flash",
                     "choices": [{"index": 0, "message": msg_obj, "finish_reason": "stop"}],
                     "usage": {"prompt_tokens": 900, "completion_tokens": 220},
                 },
             )
 
-        if req_model == "openai/gpt-4.1":
+        if is_mirror:
             return httpx.Response(
                 200,
                 headers={"PAYMENT-RESPONSE": pay_resp_hdr},
                 json={
                     "id": "mirror_1",
-                    "model": "openai/gpt-4.1",
+                    "model": "google/gemini-4-hydrogen",
                     "choices": [
                         {
                             "index": 0,
@@ -1112,52 +1122,77 @@ async def test_scout_context_isolation_40k_html_truncation_sanitization_and_x402
         primary_wire_payloads.append(req_body)
         primary_turn += 1
         if primary_turn == 1:
-            blocks: list[dict[str, Any]] = [
-                {
-                    "type": "tool_use",
-                    "id": "tu_scout_1",
-                    "name": "dispatch_scout",
-                    "input": {
-                        "brief": "Check Base L2 settlement rail status",
-                        "seed_urls": ["https://status.base.org/api/v2/summary.json"],
-                        "focus": "Sequencer uptime and latest timestamp",
-                    },
-                }
-            ]
+            p_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "tu_scout_1",
+                        "type": "function",
+                        "function": {
+                            "name": "dispatch_scout",
+                            "arguments": json.dumps(
+                                {
+                                    "brief": "Check Base L2 settlement rail status",
+                                    "seed_urls": ["https://status.base.org/api/v2/summary.json"],
+                                    "focus": "Sequencer uptime and latest timestamp",
+                                }
+                            ),
+                        },
+                    }
+                ],
+            }
         elif primary_turn == 2:
-            blocks = [
-                {
-                    "type": "tool_use",
-                    "id": "tu_sleep_1",
-                    "name": "enter_sleep",
-                    "input": {"summary": "Base rail healthy per scout report; entering sleep."},
-                }
-            ]
+            p_msg = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "tu_sleep_1",
+                        "type": "function",
+                        "function": {
+                            "name": "enter_sleep",
+                            "arguments": json.dumps({"summary": "Base rail healthy per scout report; entering sleep."}),
+                        },
+                    }
+                ],
+            }
         elif primary_turn == 3:
-            blocks = [
-                {
-                    "type": "tool_use",
-                    "id": "tu_commit_1",
-                    "name": "commit_sleep_and_schedule",
-                    "input": {
-                        "commit_msg": "sleep: record low-bandwidth scout check",
-                        "next_wakeup_utc": "2026-12-16T07:00:00Z",
-                        "intention": f"Continue exploration [{init_info['compass_fragment_id']}].",
-                    },
-                }
-            ]
+            p_msg = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "tu_commit_1",
+                        "type": "function",
+                        "function": {
+                            "name": "commit_sleep_and_schedule",
+                            "arguments": json.dumps(
+                                {
+                                    "commit_msg": "sleep: record low-bandwidth scout check",
+                                    "next_wakeup_utc": "2026-12-16T07:00:00Z",
+                                    "intention": f"Continue exploration [{init_info['compass_fragment_id']}].",
+                                }
+                            ),
+                        },
+                    }
+                ],
+            }
         else:
-            blocks = [{"type": "text", "text": "Confirmed mirror audit."}]
+            p_msg = {"role": "assistant", "content": "Confirmed mirror audit."}
 
         return httpx.Response(
             200,
             headers={"PAYMENT-RESPONSE": pay_resp_hdr},
             json={
                 "id": f"prim_{primary_turn}",
-                "model": "anthropic/claude-sonnet-4.5",
-                "content": blocks,
-                "stop_reason": "tool_use" if blocks[0]["type"] == "tool_use" else "end_turn",
-                "usage": {"input_tokens": 500, "output_tokens": 80, "cache_read_input_tokens": 250},
+                "model": "deepseek/deepseek-v4.1-flash",
+                "choices": [{"index": 0, "message": p_msg, "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": 500,
+                    "completion_tokens": 80,
+                    "prompt_tokens_details": {"cached_tokens": 250},
+                },
             },
         )
 
@@ -1227,11 +1262,15 @@ async def test_scout_context_isolation_40k_html_truncation_sanitization_and_x402
     assert "Verbose HTML boilerplate padding block" not in primary_turn2_str
     assert tail_html_marker not in primary_turn2_str
 
-    # Extract the `tool_result` JSON delivered to primary on turn 2
-    turn2_user_blocks = primary_wire_payloads[1]["messages"][-1]["content"]
-    scout_tool_block = next(b for b in turn2_user_blocks if b.get("type") == "tool_result")
-    # `tool_result.content` has JSON followed by `\n\n<somatic_state>...`
-    scout_result_json_str = scout_tool_block["content"].split("\n\n<somatic_state>", 1)[0]
+    # Extract the `tool` result JSON delivered to primary on turn 2
+    turn2_last_msg = primary_wire_payloads[1]["messages"][-1]
+    turn2_content = turn2_last_msg["content"]
+    if isinstance(turn2_content, list):
+        scout_tool_text = next(b for b in turn2_content if b.get("type") == "tool_result")["content"]
+    else:
+        scout_tool_text = str(turn2_content)
+    # Tool result content has JSON followed by `\n\n<somatic_state>...`
+    scout_result_json_str = scout_tool_text.split("\n\n<somatic_state>", 1)[0]
     scout_result_obj = json.loads(scout_result_json_str)
 
     assert scout_result_obj["ok"] is True
@@ -1248,19 +1287,19 @@ async def test_scout_context_isolation_40k_html_truncation_sanitization_and_x402
     assert scout_result_obj["visited_urls"][0]["status_code"] == 200
 
     # Verify `<uncompacted_cycle_tokens>` in primary's Turn 2 `<somatic_state>` stayed low-bandwidth (< 2,000 tokens)
-    assert "<uncompacted_cycle_tokens>" in scout_tool_block["content"]
+    assert "<uncompacted_cycle_tokens>" in scout_tool_text
     uncompacted_val = int(
-        scout_tool_block["content"].split("<uncompacted_cycle_tokens>", 1)[1].split("</uncompacted_cycle_tokens>", 1)[0]
+        scout_tool_text.split("<uncompacted_cycle_tokens>", 1)[1].split("</uncompacted_cycle_tokens>", 1)[0]
     )
     assert uncompacted_val < 2000
 
-    # Verify `x402_receipts.jsonl` recorded the 2 `openai/gpt-4.1-mini` scout settlements & cycle log recorded `scout_completed`
+    # Verify `x402_receipts.jsonl` recorded the 2 scout settlements & cycle log recorded `scout_completed`
     receipt_lines = [
         json.loads(line)
         for line in paths.x402_receipts_jsonl.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    scout_receipts = [r for r in receipt_lines if r["model"] == "openai/gpt-4.1-mini"]
+    scout_receipts = [r for r in receipt_lines if r["model"] == "deepseek/deepseek-v4.1-flash" and r["amount_atomic"] == 4000]
     assert len(scout_receipts) == 2
     assert sum(r["amount_atomic"] for r in scout_receipts) == 8_000
 

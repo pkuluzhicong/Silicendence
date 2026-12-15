@@ -1389,17 +1389,52 @@ def verify_rotation_chain(
     return True
 
 
-def inspect_signer_transparency(keystore_dir: Path | None = None) -> dict[str, Any]:
-    """Read-only transparency payload for LLM inspection: full `signer.py` & `x402.py` source + sanitized receipt."""
+def _slice_source_lines(source_code: str, *, start_line: int = 1, max_lines: int | None = None) -> tuple[str, int, int]:
+    """Return `(sliced_text, actual_start_line, actual_end_line)` (1-indexed inclusive)."""
+    lines = source_code.splitlines()
+    total = len(lines)
+    if total == 0:
+        return "", 0, 0
+    s = max(1, int(start_line))
+    if s > total:
+        return "", s, s - 1
+    if max_lines is None:
+        e = total
+    else:
+        e = min(total, s + max(1, int(max_lines)) - 1)
+    return "\n".join(lines[s - 1 : e]), s, e
+
+
+def inspect_signer_transparency(
+    keystore_dir: Path | None = None,
+    *,
+    include_source: bool = True,
+    module: str = "both",
+    start_line: int = 1,
+    max_lines: int | None = None,
+) -> dict[str, Any]:
+    """Read-only transparency payload for `signer.py` & `x402.py` plus sanitized `genesis_receipt.json`.
+
+    Set `include_source=False` for a compact ~350-token digest suitable for LLM tool results (preventing
+    ~55k-token context inflation); pass `include_source=True` (optionally with `module`, `start_line`,
+    `max_lines`) when line-by-line source inspection is explicitly needed.
+    """
     source_code, source_sha256 = signer_source_info()
+    signer_lines = len(source_code.splitlines())
+    signer_bytes = len(source_code.encode("utf-8"))
+
     x402_path = Path(__file__).resolve().with_name("x402.py")
     if x402_path.is_file():
         x402_raw = x402_path.read_bytes()
         x402_source_code = x402_raw.decode("utf-8")
         x402_source_sha256 = hashlib.sha256(x402_raw).hexdigest()
+        x402_lines = len(x402_source_code.splitlines())
+        x402_bytes = len(x402_raw)
     else:
         x402_source_code = ""
         x402_source_sha256 = ""
+        x402_lines = 0
+        x402_bytes = 0
 
     sanitized_receipt: dict[str, Any] | None = None
     initialized = False
@@ -1412,16 +1447,45 @@ def inspect_signer_transparency(keystore_dir: Path | None = None) -> dict[str, A
             sanitized_receipt = receipt_obj.to_sanitized_dict()
             initialized = True
 
-    return {
+    payload: dict[str, Any] = {
         "signer_module": "harness/signer.py",
         "signer_source_sha256": source_sha256,
-        "signer_source_code": source_code,
+        "signer_source_lines": signer_lines,
+        "signer_source_bytes": signer_bytes,
         "x402_module": "harness/x402.py",
         "x402_source_sha256": x402_source_sha256,
-        "x402_source_code": x402_source_code,
+        "x402_source_lines": x402_lines,
+        "x402_source_bytes": x402_bytes,
+        "source_included": bool(include_source),
         "keystore_initialized": initialized,
         "genesis_receipt": sanitized_receipt,
     }
+
+    if include_source:
+        mod = (module or "both").strip().lower()
+        if mod in ("signer", "both"):
+            if max_lines is None and start_line <= 1:
+                payload["signer_source_code"] = source_code
+            else:
+                sliced, s_ln, e_ln = _slice_source_lines(source_code, start_line=start_line, max_lines=max_lines)
+                payload["signer_source_code"] = sliced
+                payload["signer_source_range"] = [s_ln, e_ln]
+        if mod in ("x402", "both"):
+            if max_lines is None and start_line <= 1:
+                payload["x402_source_code"] = x402_source_code
+            else:
+                sliced_x, sx_ln, ex_ln = _slice_source_lines(
+                    x402_source_code, start_line=start_line, max_lines=max_lines
+                )
+                payload["x402_source_code"] = sliced_x
+                payload["x402_source_range"] = [sx_ln, ex_ln]
+    else:
+        payload["source_hint"] = (
+            "Compact audit mode (full source omitted to protect context & metabolic budget). "
+            "Pass include_source=true with module='signer'|'x402' and start_line/max_lines to inspect specific lines."
+        )
+
+    return payload
 
 
 __all__ = [

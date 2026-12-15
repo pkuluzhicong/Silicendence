@@ -19,6 +19,21 @@ _HEADING_RE = re.compile(r"^\s*#{1,6}(?:\s+.*|\s*)$")
 _HRULE_RE = re.compile(r"^\s*(?:-{3,}|\*{3,}|_{3,})\s*$")
 _CODE_FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
 _LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+_INLINE_CODE_SPAN_RE = re.compile(r"(`+)([^`\r\n]*?)\1")
+
+
+def _inline_code_ranges(line: str) -> tuple[tuple[int, int], ...]:
+    """Return `(start, end)` character spans for paired inline Markdown code backticks on a single line."""
+    if "`" not in line:
+        return ()
+    return tuple(m.span() for m in _INLINE_CODE_SPAN_RE.finditer(line))
+
+
+def _span_overlaps_ranges(start: int, end: int, ranges: tuple[tuple[int, int], ...]) -> bool:
+    for r_start, r_end in ranges:
+        if start >= r_start and end <= r_end:
+            return True
+    return False
 
 _TRAILING_SPACE_OR_PUNCT_CHARS = frozenset(" \t\r\n.,;:!?。，、；：！？）)】》」』\"'")
 
@@ -100,30 +115,46 @@ def strip_provenance_tags(
     known_vault_ids: set[str] | frozenset[str] | None = None,
     current_cycle_id: int | None = None,
 ) -> str:
-    """Strip valid provenance tags (`[v:...]`, `[c:...]`, `[推断]`) and incidental padding spaces."""
+    """Strip valid provenance tags (`[v:...]`, `[c:...]`, `[推断]`) outside Markdown code spans/fences."""
     if not text:
         return text
 
-    out: list[str] = []
-    cursor = 0
-    text_len = len(text)
-
-    for m in _CANDIDATE_TAG_RE.finditer(text):
-        if not _is_valid_tag_match(m, known_vault_ids=known_vault_ids, current_cycle_id=current_cycle_id):
+    out_lines: list[str] = []
+    in_code_fence = False
+    for line in text.splitlines(keepends=True):
+        stripped_line = line.rstrip("\r\n")
+        if _CODE_FENCE_RE.match(stripped_line):
+            in_code_fence = not in_code_fence
+            out_lines.append(line)
             continue
-        start, end = m.span()
-        next_char = text[end] if end < text_len else ""
-        has_leading_hspace = start > cursor and text[start - 1] in (" ", "\t")
-        followed_by_boundary = (end == text_len) or (next_char in _TRAILING_SPACE_OR_PUNCT_CHARS)
+        if in_code_fence:
+            out_lines.append(line)
+            continue
 
-        if has_leading_hspace and followed_by_boundary:
-            out.append(text[cursor : start - 1])
-        else:
-            out.append(text[cursor:start])
-        cursor = end
+        code_ranges = _inline_code_ranges(stripped_line)
+        line_out: list[str] = []
+        cursor = 0
+        line_len = len(line)
+        for m in _CANDIDATE_TAG_RE.finditer(line):
+            start, end = m.span()
+            if _span_overlaps_ranges(start, end, code_ranges):
+                continue
+            if not _is_valid_tag_match(m, known_vault_ids=known_vault_ids, current_cycle_id=current_cycle_id):
+                continue
+            next_char = line[end] if end < line_len else ""
+            has_leading_hspace = start > cursor and line[start - 1] in (" ", "\t")
+            followed_by_boundary = (end == line_len) or (next_char in _TRAILING_SPACE_OR_PUNCT_CHARS)
 
-    out.append(text[cursor:])
-    return "".join(out)
+            if has_leading_hspace and followed_by_boundary:
+                line_out.append(line[cursor : start - 1])
+            else:
+                line_out.append(line[cursor:start])
+            cursor = end
+
+        line_out.append(line[cursor:])
+        out_lines.append("".join(line_out))
+
+    return "".join(out_lines)
 
 
 def strip_all_provenance_markers(text: str) -> str:
@@ -193,11 +224,26 @@ def validate_memory_provenance(
 
     lines = text.splitlines()
 
-    # 1. Inspect every `[v:...]` / `[c:...]` / `[推断]` across all lines and record valid tags per line
+    # 1. Inspect every `[v:...]` / `[c:...]` / `[推断]` across non-code lines and record valid tags per line
     line_valid_tag_counts: dict[int, int] = {}
+    in_code_fence = False
+    code_fence_lines: set[int] = set()
     for line_no, line in enumerate(lines, start=1):
+        if _CODE_FENCE_RE.match(line):
+            in_code_fence = not in_code_fence
+            code_fence_lines.add(line_no)
+            line_valid_tag_counts[line_no] = 0
+            continue
+        if in_code_fence:
+            code_fence_lines.add(line_no)
+            line_valid_tag_counts[line_no] = 0
+            continue
+
+        code_ranges = _inline_code_ranges(line)
         valid_on_line = 0
         for m in _CANDIDATE_TAG_RE.finditer(line):
+            if _span_overlaps_ranges(m.start(), m.end(), code_ranges):
+                continue
             raw_tag = m.group(0)
             if m.group("inferred") is not None:
                 valid_on_line += 1
@@ -289,7 +335,7 @@ def validate_memory_provenance(
         open_block_lines = []
 
     for line_no, line in enumerate(lines, start=1):
-        if is_exempt_markdown_line(line):
+        if line_no in code_fence_lines or is_exempt_markdown_line(line):
             _flush_block()
             continue
 

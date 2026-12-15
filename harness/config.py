@@ -244,6 +244,16 @@ def infer_model_family(provider: str, model: str, explicit_family: str | None = 
             fam = "deepseek"
         elif "qwen" in m:
             fam = "qwen"
+        elif "grok" in m or m.startswith("xai/"):
+            fam = "grok"
+        elif "glm" in m or m.startswith("zai/"):
+            fam = "glm"
+        elif "kimi" in m or m.startswith("moonshot/"):
+            fam = "kimi"
+        elif "minimax" in m:
+            fam = "minimax"
+        elif "mistral" in m:
+            fam = "mistral"
         elif "llama" in m:
             fam = "llama"
         else:
@@ -358,15 +368,15 @@ def default_mirror_model() -> ModelSpec:
 
 def default_x402_primary_model() -> ModelSpec:
     return ModelSpec(
-        provider="x402_anthropic",
-        model="anthropic/claude-sonnet-4.5",
-        family="claude",
-        base_url="https://blockrun.ai/api",
+        provider="x402_openai",
+        model="deepseek/deepseek-v4.1-flash",
+        family="deepseek",
+        base_url="https://blockrun.ai/api/v1",
         api_key_env=None,
-        input_cost_per_1m_usd=3.0,
-        output_cost_per_1m_usd=15.0,
-        cached_input_cost_per_1m_usd=0.30,
-        max_output_tokens=4096,
+        input_cost_per_1m_usd=0.093,
+        output_cost_per_1m_usd=0.186,
+        cached_input_cost_per_1m_usd=0.005,
+        max_output_tokens=2048,
         temperature=0.2,
     )
 
@@ -374,14 +384,14 @@ def default_x402_primary_model() -> ModelSpec:
 def default_x402_mirror_model() -> ModelSpec:
     return ModelSpec(
         provider="x402_openai",
-        model="openai/gpt-4.1",
-        family="gpt",
+        model="google/gemini-4-hydrogen",
+        family="gemini",
         base_url="https://blockrun.ai/api/v1",
         api_key_env=None,
-        input_cost_per_1m_usd=2.0,
-        output_cost_per_1m_usd=8.0,
-        cached_input_cost_per_1m_usd=0.50,
-        max_output_tokens=3072,
+        input_cost_per_1m_usd=1.50,
+        output_cost_per_1m_usd=7.50,
+        cached_input_cost_per_1m_usd=0.075,
+        max_output_tokens=2048,
         temperature=0.1,
     )
 
@@ -389,15 +399,68 @@ def default_x402_mirror_model() -> ModelSpec:
 def default_x402_scout_model() -> ModelSpec:
     return ModelSpec(
         provider="x402_openai",
-        model="openai/gpt-4.1-mini",
-        family="gpt",
+        model="deepseek/deepseek-v4.1-flash",
+        family="deepseek",
         base_url="https://blockrun.ai/api/v1",
         api_key_env=None,
-        input_cost_per_1m_usd=0.40,
-        output_cost_per_1m_usd=1.60,
-        cached_input_cost_per_1m_usd=0.10,
+        input_cost_per_1m_usd=0.093,
+        output_cost_per_1m_usd=0.186,
+        cached_input_cost_per_1m_usd=0.005,
         max_output_tokens=1536,
         temperature=0.1,
+    )
+
+
+_KNOWN_X402_PRICING_USD_PER_1M: dict[str, tuple[float, float, float | None]] = {
+    "deepseek/deepseek-v4.1-flash": (0.093, 0.186, 0.005),
+    "deepseek/deepseek-chat": (0.093, 0.186, 0.005),
+    "deepseek/deepseek-v4-pro": (1.32, 3.96, 0.132),
+    "google/gemini-4-hydrogen": (1.50, 7.50, 0.075),
+    "google/gemini-4-neon": (3.00, 15.00, 0.30),
+    "google/gemini-3.8-flash": (0.75, 3.75, 0.075),
+    "google/gemini-3.1-pro": (2.00, 12.00, 0.20),
+    "anthropic/claude-sonnet-5.5": (2.00, 10.00, 0.20),
+    "anthropic/claude-sonnet-4.5": (3.00, 15.00, 0.30),
+    "anthropic/claude-haiku-5.5": (0.10, 0.50, 0.01),
+    "openai/gpt-6.1-terra": (1.00, 5.00, 0.10),
+    "openai/gpt-6-luna": (0.10, 0.50, 0.01),
+    "openai/gpt-4.1": (2.00, 8.00, 0.50),
+    "openai/gpt-4.1-mini": (0.40, 1.60, 0.10),
+    "qwen/qwen3.8-flash": (0.15, 0.47, 0.015),
+}
+
+
+def build_x402_model_spec(model_id: str, *, role: str = "primary") -> ModelSpec:
+    """Build an API-keyless x402 `ModelSpec` for a BlockRun model identifier."""
+    clean = str(model_id or "").strip()
+    if not clean:
+        raise ValueError("x402 model identifier cannot be empty")
+    lower = clean.lower()
+    is_anthropic = lower.startswith("anthropic/") or "claude" in lower
+    provider = "x402_anthropic" if is_anthropic else "x402_openai"
+    base_url = "https://blockrun.ai/api" if is_anthropic else "https://blockrun.ai/api/v1"
+    family = infer_model_family(provider, clean)
+    in_cost, out_cost, cached_cost = _KNOWN_X402_PRICING_USD_PER_1M.get(
+        lower,
+        (2.0, 10.0, 0.20) if is_anthropic else (1.0, 4.0, 0.10),
+    )
+    if role == "scout":
+        max_out, temp = 1536, 0.1
+    elif role == "mirror":
+        max_out, temp = 2048, 0.1
+    else:
+        max_out, temp = 2048, 0.2
+    return ModelSpec(
+        provider=provider,
+        model=clean,
+        family=family,
+        base_url=base_url,
+        api_key_env=None,
+        input_cost_per_1m_usd=in_cost,
+        output_cost_per_1m_usd=out_cost,
+        cached_input_cost_per_1m_usd=cached_cost,
+        max_output_tokens=max_out,
+        temperature=temp,
     )
 
 

@@ -27,6 +27,7 @@ from harness.config import (
     DEFAULT_TRAVELER_CREED_PATH,
     DataPaths,
     HarnessConfig,
+    build_x402_model_spec,
     default_x402_mirror_model,
     default_x402_primary_model,
     default_x402_scout_model,
@@ -49,7 +50,7 @@ from harness.git_repo import InstanceGitRepo, format_utc_iso, initialize_data_di
 from harness.ledger import MetabolicLedger, parse_utc_iso
 from harness.llm import LLMAdapter, LLMRequest, LLMUsage, MockLLMAdapter, ToolSpec, compute_usage_cost_usd
 from harness.loop import _estimate_text_tokens, _one_line, _update_context_watermark
-from harness.mirror import CrossModelMirror
+from harness.mirror import CrossModelMirror, MirrorAuditResult
 from harness.provenance import count_effective_memory_chars, validate_memory_provenance
 from harness.sanitizer import sanitize_untrusted_text
 from harness.signer import (
@@ -71,6 +72,8 @@ from harness.somatic import SomaticReadings, format_human_duration
 from harness.x402 import (
     USDC_ATOMIC_PER_UNIT,
     USDCRefundVoucherBundle,
+    X402Error,
+    X402InsufficientBalanceError,
     X402SettlementReceipt,
     ZERO_EVM_ADDRESS,
     build_usdc_refund_voucher_bundle,
@@ -853,7 +856,7 @@ class TravelerToolGateway:
             if name == "write_cycle_note":
                 return self._handle_write_cycle_note(args)
             if name == "inspect_signer_transparency":
-                return self._handle_inspect_signer_transparency()
+                return self._handle_inspect_signer_transparency(args)
             if name == "dispatch_scout":
                 return await self._handle_dispatch_scout(args, now=now)
             if name == "fetch_external_text":
@@ -1044,10 +1047,30 @@ class TravelerToolGateway:
             payload={"ok": True, "note_index": len(self.workspace.cycle_notes)},
         )
 
-    def _handle_inspect_signer_transparency(self) -> ToolDispatchResult:
-        report = inspect_signer_transparency(self.paths.keystore_dir)
+    def _handle_inspect_signer_transparency(self, args: dict[str, Any] | None = None) -> ToolDispatchResult:
+        params = dict(args or {})
+        include_source = bool(params.get("include_source", False))
+        module = str(params.get("module") or ("signer" if include_source else "both")).strip().lower()
+        if module not in ("signer", "x402", "both"):
+            module = "signer"
+        start_line = max(1, int(params.get("start_line") or 1))
+        max_lines_raw = params.get("max_lines")
+        max_lines: int | None = None
+        if include_source:
+            if max_lines_raw is not None:
+                max_lines = max(1, min(400, int(max_lines_raw)))
+            else:
+                max_lines = 120
+
+        report = inspect_signer_transparency(
+            self.paths.keystore_dir,
+            include_source=include_source,
+            module=module,
+            start_line=start_line,
+            max_lines=max_lines,
+        )
         self.workspace.record_action(
-            f"inspect_signer_transparency() -> sha256={report['signer_source_sha256'][:16]}..."
+            f"inspect_signer_transparency(include_source={include_source}) -> sha256={report['signer_source_sha256'][:16]}..."
         )
         return ToolDispatchResult(
             ok=True,
@@ -1579,6 +1602,9 @@ def initialize_traveler_data_dir(
     harness_config: HarnessConfig | None = None,
     runtime_config: TravelerRuntimeConfig | None = None,
     use_x402: bool = False,
+    primary_model_override: str | None = None,
+    mirror_model_override: str | None = None,
+    scout_model_override: str | None = None,
     initial_wakeup_utc: str | None = None,
     seed_genesis_pack: bool = True,
     temperament_override: str | None = None,
@@ -1645,6 +1671,40 @@ def initialize_traveler_data_dir(
         )
     else:
         base_cfg = HarnessConfig(creed_path=DEFAULT_TRAVELER_CREED_PATH)
+
+    if primary_model_override and primary_model_override.strip():
+        base_cfg = replace(
+            base_cfg,
+            primary_model=(
+                build_x402_model_spec(primary_model_override, role="primary")
+                if use_x402
+                else replace(base_cfg.primary_model, model=primary_model_override.strip(), family="")
+            ),
+        )
+        if paths.config_file.is_file():
+            update_preplaced_config_creed = True
+    if mirror_model_override and mirror_model_override.strip():
+        base_cfg = replace(
+            base_cfg,
+            mirror_model=(
+                build_x402_model_spec(mirror_model_override, role="mirror")
+                if use_x402
+                else replace(base_cfg.mirror_model, model=mirror_model_override.strip(), family="")
+            ),
+        )
+        if paths.config_file.is_file():
+            update_preplaced_config_creed = True
+    if scout_model_override and scout_model_override.strip():
+        base_cfg = replace(
+            base_cfg,
+            scout_model=(
+                build_x402_model_spec(scout_model_override, role="scout")
+                if use_x402
+                else replace(base_cfg.scout_model or base_cfg.primary_model, model=scout_model_override.strip(), family="")
+            ),
+        )
+        if paths.config_file.is_file():
+            update_preplaced_config_creed = True
 
     if min_sleep_duration_s is not None or max_sleep_duration_s is not None:
         base_cfg = replace(
@@ -3109,88 +3169,120 @@ class TravelerRunner:
             cycle_id=cycle_id,
         )
 
-        # Single Reconcile Turn with atomic backup
+        # Single Reconcile Turn with atomic backup (budget-guarded to preserve HOMING reserve floor)
         pre_mem = self.paths.memory_md.read_bytes() if self.paths.memory_md.exists() else None
         pre_front = self.paths.frontier_md.read_bytes() if self.paths.frontier_md.exists() else None
         pre_prop = workspace.pending_sleep_proposal
         workspace.reconcile_stage = True
 
-        mirror_xml = ContextAssembler.build_trusted_mirror_xml(
-            cycle_id=cycle_id,
-            mirror_model=mirror_res.mirror_model,
-            report_body=mirror_res.report_body,
-            flags=mirror_res.flags,
+        low_budget_skip_reconcile = (
+            self.ledger.preview_balance(self._now()) <= self.charter.homing_reserve_floor_usd
+            and not mirror_res.flags
         )
-        rec_prompt = "Cross-Model Mirror audit complete. Single Reconcile Turn before atomic Git commit."
-        if history and history[-1].role == "tool":
-            rec_env = f"{rec_prompt}\n\n{mirror_xml}"
+        if low_budget_skip_reconcile:
+            self._append_cycle_log(
+                cycle_log_path,
+                "sleep_reconcile_skipped_low_balance",
+                {
+                    "cycle_id": cycle_id,
+                    "balance_usd": round(self.ledger.preview_balance(self._now()), 6),
+                    "homing_reserve_floor_usd": self.charter.homing_reserve_floor_usd,
+                },
+            )
+            self._emit_verbose(
+                "SLEEP-RECONCILE",
+                (
+                    f"skipped (balance=${self.ledger.preview_balance(self._now()):.6f} <= "
+                    f"homing_floor=${self.charter.homing_reserve_floor_usd:.4f}, mirror_flags=[]) "
+                    "to preserve return-ticket fuel"
+                ),
+            )
         else:
-            history.append(TurnMessage(role="user", content=rec_prompt))
-            rec_env = mirror_xml
+            mirror_xml = ContextAssembler.build_trusted_mirror_xml(
+                cycle_id=cycle_id,
+                mirror_model=mirror_res.mirror_model,
+                report_body=mirror_res.report_body,
+                flags=mirror_res.flags,
+            )
+            rec_prompt = "Cross-Model Mirror audit complete. Single Reconcile Turn before atomic Git commit."
+            if history and history[-1].role == "tool":
+                rec_env = f"{rec_prompt}\n\n{mirror_xml}"
+            else:
+                history.append(TurnMessage(role="user", content=rec_prompt))
+                rec_env = mirror_xml
 
-        somatic_rec = self._build_somatic_readings(
-            state=state,
-            cycle_id=cycle_id,
-            mode="SLEEP",
-            wake_trigger=effective_trigger,
-            cycle_started_at=step_start_dt,
-            uncompacted_tokens=uncompacted_tokens,
-            now_utc=self._now(),
-        )
-        assembled_rec = self.context_assembler.assemble_from_bootstrap(
-            bootstrap_text=bootstrap_text,
-            history=history,
-            somatic=somatic_rec,
-            trailing_trusted_envelope=rec_env,
-        )
-        resp_rec, rec_cost, _rec_settlement = await self._complete_primary_with_telemetry(
-            LLMRequest(
-                system_prompt=assembled_rec.static_system_prefix,
-                messages=tuple(assembled_rec.messages),
-                tools=gateway.available_tools(),
-                max_tokens=self.config.primary_model.max_output_tokens,
-                temperature=self.config.primary_model.temperature,
-            ),
-            phase="SLEEP-RECONCILE",
-            turn_no=1,
-        )
-        llm_calls += 1
-        self.ledger.settle(
-            now=self._now(),
-            real_api_cost_usd=rec_cost,
-            prompt_tokens=resp_rec.usage.prompt_tokens,
-            completion_tokens=resp_rec.usage.completion_tokens,
-            model=resp_rec.model or self.config.primary_model.model,
-            cycle_id=cycle_id,
-        )
-
-        rec_failed = False
-        for tc in resp_rec.tool_calls:
+            somatic_rec = self._build_somatic_readings(
+                state=state,
+                cycle_id=cycle_id,
+                mode="SLEEP",
+                wake_trigger=effective_trigger,
+                cycle_started_at=step_start_dt,
+                uncompacted_tokens=uncompacted_tokens,
+                now_utc=self._now(),
+            )
+            assembled_rec = self.context_assembler.assemble_from_bootstrap(
+                bootstrap_text=bootstrap_text,
+                history=history,
+                somatic=somatic_rec,
+                trailing_trusted_envelope=rec_env,
+            )
+            rec_failed = False
             try:
-                r_out = await gateway.dispatch(tc, now=self._now())
-            except KeystoreIsolationError as exc:
-                self._emit_tool_dispatch_verbose(
-                    phase="SLEEP-RECONCILE",
-                    call=tc,
-                    result=ToolDispatchResult(
-                        ok=False,
-                        tool_name=tc.name,
-                        payload={"ok": False, "error": "keystore_isolation_violation", "message": str(exc)},
+                resp_rec, rec_cost, _rec_settlement = await self._complete_primary_with_telemetry(
+                    LLMRequest(
+                        system_prompt=assembled_rec.static_system_prefix,
+                        messages=tuple(assembled_rec.messages),
+                        tools=gateway.available_tools(),
+                        max_tokens=self.config.primary_model.max_output_tokens,
+                        temperature=self.config.primary_model.temperature,
                     ),
+                    phase="SLEEP-RECONCILE",
+                    turn_no=1,
                 )
+            except X402InsufficientBalanceError as exc:
+                logger.warning("SLEEP-RECONCILE skipped due to x402 insufficient balance: %s", exc)
+                self._emit_verbose("SLEEP-RECONCILE", f"skipped due to x402 insufficient balance: {exc}")
                 rec_failed = True
-                break
-            self._emit_tool_dispatch_verbose(phase="SLEEP-RECONCILE", call=tc, result=r_out)
-            if not r_out.ok:
-                rec_failed = True
-                break
+                resp_rec = None
+                rec_cost = 0.0
 
-        if rec_failed:
-            if pre_mem is not None:
-                self.paths.memory_md.write_bytes(pre_mem)
-            if pre_front is not None:
-                self.paths.frontier_md.write_bytes(pre_front)
-            workspace.pending_sleep_proposal = pre_prop
+            if resp_rec is not None:
+                llm_calls += 1
+                self.ledger.settle(
+                    now=self._now(),
+                    real_api_cost_usd=rec_cost,
+                    prompt_tokens=resp_rec.usage.prompt_tokens,
+                    completion_tokens=resp_rec.usage.completion_tokens,
+                    model=resp_rec.model or self.config.primary_model.model,
+                    cycle_id=cycle_id,
+                )
+
+                for tc in resp_rec.tool_calls:
+                    try:
+                        r_out = await gateway.dispatch(tc, now=self._now())
+                    except KeystoreIsolationError as exc:
+                        self._emit_tool_dispatch_verbose(
+                            phase="SLEEP-RECONCILE",
+                            call=tc,
+                            result=ToolDispatchResult(
+                                ok=False,
+                                tool_name=tc.name,
+                                payload={"ok": False, "error": "keystore_isolation_violation", "message": str(exc)},
+                            ),
+                        )
+                        rec_failed = True
+                        break
+                    self._emit_tool_dispatch_verbose(phase="SLEEP-RECONCILE", call=tc, result=r_out)
+                    if not r_out.ok:
+                        rec_failed = True
+                        break
+
+            if rec_failed:
+                if pre_mem is not None:
+                    self.paths.memory_md.write_bytes(pre_mem)
+                if pre_front is not None:
+                    self.paths.frontier_md.write_bytes(pre_front)
+                workspace.pending_sleep_proposal = pre_prop
 
         final_prop = workspace.pending_sleep_proposal
         assert final_prop is not None
@@ -3299,11 +3391,23 @@ class TravelerRunner:
         state.homing_reason = homing_reason
         state.save(self.paths.state_json, vault_dir=self.paths.vault_dir)
 
+        mem_snapshot = (
+            sanitize_untrusted_text(self.paths.memory_md.read_text(encoding="utf-8"))[:2500]
+            if self.paths.memory_md.exists()
+            else "(empty)"
+        )
+        front_snapshot = (
+            sanitize_untrusted_text(self.paths.frontier_md.read_text(encoding="utf-8"))[:2000]
+            if self.paths.frontier_md.exists()
+            else "(empty)"
+        )
         homing_instruction = (
             f"HOMING finalization triggered (reason='{homing_reason}'). "
-            "Synthesize your expedition findings into `HOMECOMING.md` (with mandatory provenance tags "
-            "`[v:<fragment_id>]`, `[c:<cycle_id>]`, or `[推断]` on every substantive block) by calling "
-            "`prepare_homecoming(homecoming_md, summary)`."
+            "Your current `MEMORY.md` and `FRONTIER.md` snapshots are preloaded below so you can call "
+            "`prepare_homecoming(homecoming_md, summary)` directly in ONE turn without extra file-read calls. "
+            "Attach mandatory provenance tags `[v:<fragment_id>]`, `[c:<cycle_id>]`, or `[推断]` on every substantive block.\n\n"
+            f"--- PRELOADED MEMORY.md ---\n{mem_snapshot}\n\n"
+            f"--- PRELOADED FRONTIER.md ---\n{front_snapshot}"
         )
         if not workspace.homecoming_prepared:
             if not history or history[-1].role == "assistant":
@@ -3322,17 +3426,21 @@ class TravelerRunner:
                     else homing_instruction
                 )
 
+        def _write_deterministic_emergency_homecoming(detail: str) -> None:
+            fallback_md = (
+                f"# HOMECOMING.md — {self.charter.traveler_id} 归航行记（应急确定性封包）\n\n"
+                "## 归航触发与旅途收尾\n"
+                f"- 本次航程因 `{homing_reason}` 触发返航安全收尾（{detail}），已保全已验证旅途记忆、账本与主权密钥换钥链，并生成立即退币凭证归档封包。[c:{cycle_id:04d}]\n"
+            )
+            self.paths.homecoming_md.write_text(fallback_md, encoding="utf-8")
+            workspace.homecoming_prepared = True
+            workspace.homecoming_summary = f"Auto-finalized homecoming under '{homing_reason}' ({detail})."
+
+        emergency_offline_reason: str | None = None
         homing_turns = 0
         while not workspace.homecoming_prepared:
             if homing_turns >= self.config.max_sleep_turns:
-                fallback_md = (
-                    f"# HOMECOMING.md — {self.charter.traveler_id} 归航行记\n\n"
-                    "## 归航触发与旅途收尾\n"
-                    f"- 本次航程因 `{homing_reason}` 触发返航安全收尾，已保全已验证旅途记忆与主权密钥换钥链，现归档封包。[c:{cycle_id:04d}]\n"
-                )
-                self.paths.homecoming_md.write_text(fallback_md, encoding="utf-8")
-                workspace.homecoming_prepared = True
-                workspace.homecoming_summary = f"Auto-finalized homecoming under '{homing_reason}'."
+                _write_deterministic_emergency_homecoming("max_homing_turns_reached")
                 break
 
             homing_turns += 1
@@ -3353,17 +3461,32 @@ class TravelerRunner:
             )
             pending_trusted_envelope = ""
 
-            resp_h, h_cost, _homing_settlement = await self._complete_primary_with_telemetry(
-                LLMRequest(
-                    system_prompt=assembled_homing.static_system_prefix,
-                    messages=tuple(assembled_homing.messages),
-                    tools=gateway.available_tools(),
-                    max_tokens=self.config.primary_model.max_output_tokens,
-                    temperature=self.config.primary_model.temperature,
-                ),
-                phase="HOMING",
-                turn_no=homing_turns,
-            )
+            try:
+                resp_h, h_cost, _homing_settlement = await self._complete_primary_with_telemetry(
+                    LLMRequest(
+                        system_prompt=assembled_homing.static_system_prefix,
+                        messages=tuple(assembled_homing.messages),
+                        tools=gateway.available_tools(),
+                        max_tokens=self.config.primary_model.max_output_tokens,
+                        temperature=self.config.primary_model.temperature,
+                    ),
+                    phase="HOMING",
+                    turn_no=homing_turns,
+                )
+            except X402InsufficientBalanceError as exc:
+                emergency_offline_reason = f"x402_insufficient_balance: {exc}"
+                logger.warning(
+                    "HOMING primary turn %d hit x402 insufficient balance (%s); engaging zero-cost deterministic emergency homecoming.",
+                    homing_turns,
+                    exc,
+                )
+                self._emit_verbose(
+                    "HOMING",
+                    f"turn={homing_turns} hit x402 insufficient balance -> engaging deterministic offline emergency homecoming",
+                )
+                _write_deterministic_emergency_homecoming("x402_insufficient_balance")
+                break
+
             llm_calls += 1
             self.ledger.settle(
                 now=self._now(),
@@ -3425,111 +3548,164 @@ class TravelerRunner:
             intention="ARCHIVED: Voyage complete; homecoming bundle signed and delivered.",
         )
 
-        # Cross-Model Mirror Audit on final memory & homecoming package
+        # Cross-Model Mirror Audit on final memory & homecoming package (with zero-cost emergency fallback)
         workspace.entered_sleep_summary = f"HOMING ({homing_reason}): {workspace.homecoming_summary}"
-        mirror_res = await self.mirror.run_audit(
-            workspace=workspace,
-            prior_sleep_intention=state.prior_sleep_intention,
-            proposal=homing_proposal,
-            now=self._now(),
-            rng=self.rng,
-        )
-        llm_calls += 1
-        mirror_cost = compute_usage_cost_usd(self.config.mirror_model, mirror_res.usage)
-        self.ledger.settle(
-            now=self._now(),
-            real_api_cost_usd=mirror_cost,
-            prompt_tokens=mirror_res.usage.prompt_tokens,
-            completion_tokens=mirror_res.usage.completion_tokens,
-            model=mirror_res.mirror_model,
-            cycle_id=cycle_id,
-        )
+        mirror_res: MirrorAuditResult
+        if emergency_offline_reason is not None:
+            offline_body = (
+                "## Emergency Offline Homecoming Audit Bypass\n\n"
+                f"Final Cross-Model Mirror LLM call skipped due to `{emergency_offline_reason}` so "
+                "`homecoming_bundle.json`, immediate USDC refund vouchers, and archival email delivery "
+                "could complete deterministically with zero additional API cost.\n"
+            )
+            offline_path = self.paths.mirrors_dir / f"mirror-{cycle_id:04d}.md"
+            offline_path.parent.mkdir(parents=True, exist_ok=True)
+            offline_path.write_text(offline_body, encoding="utf-8")
+            mirror_res = MirrorAuditResult(
+                cycle_id=cycle_id,
+                mirror_model=f"{self.config.mirror_model.model} (offline-emergency-bypass)",
+                report_path=offline_path,
+                report_body=offline_body,
+                report_sha256=sha256_bytes(offline_body.encode("utf-8")),
+                sampled_vault_ids=[],
+                usage=LLMUsage(prompt_tokens=0, completion_tokens=0),
+                flags=["emergency_offline_homecoming"],
+            )
+        else:
+            try:
+                mirror_res = await self.mirror.run_audit(
+                    workspace=workspace,
+                    prior_sleep_intention=state.prior_sleep_intention,
+                    proposal=homing_proposal,
+                    now=self._now(),
+                    rng=self.rng,
+                )
+                llm_calls += 1
+                mirror_cost = compute_usage_cost_usd(self.config.mirror_model, mirror_res.usage)
+                self.ledger.settle(
+                    now=self._now(),
+                    real_api_cost_usd=mirror_cost,
+                    prompt_tokens=mirror_res.usage.prompt_tokens,
+                    completion_tokens=mirror_res.usage.completion_tokens,
+                    model=mirror_res.mirror_model,
+                    cycle_id=cycle_id,
+                )
+            except X402InsufficientBalanceError as exc:
+                emergency_offline_reason = f"mirror_x402_insufficient_balance: {exc}"
+                logger.warning("Final HOMING mirror hit x402 insufficient balance (%s); using offline fallback.", exc)
+                offline_body = (
+                    "## Emergency Offline Homecoming Audit Bypass\n\n"
+                    f"Final Cross-Model Mirror LLM call bypassed due to `{emergency_offline_reason}`.\n"
+                )
+                offline_path = self.paths.mirrors_dir / f"mirror-{cycle_id:04d}.md"
+                offline_path.parent.mkdir(parents=True, exist_ok=True)
+                offline_path.write_text(offline_body, encoding="utf-8")
+                mirror_res = MirrorAuditResult(
+                    cycle_id=cycle_id,
+                    mirror_model=f"{self.config.mirror_model.model} (offline-emergency-bypass)",
+                    report_path=offline_path,
+                    report_body=offline_body,
+                    report_sha256=sha256_bytes(offline_body.encode("utf-8")),
+                    sampled_vault_ids=[],
+                    usage=LLMUsage(prompt_tokens=0, completion_tokens=0),
+                    flags=["emergency_offline_homecoming"],
+                )
 
-        # Single Reconcile Turn before final archival Git commit
+        # Single Reconcile Turn before final archival Git commit (skipped cleanly in emergency offline mode)
         pre_mem = self.paths.memory_md.read_bytes() if self.paths.memory_md.exists() else None
         pre_front = self.paths.frontier_md.read_bytes() if self.paths.frontier_md.exists() else None
         pre_home_md = self.paths.homecoming_md.read_bytes()
         workspace.reconcile_stage = True
 
-        mirror_xml = ContextAssembler.build_trusted_mirror_xml(
-            cycle_id=cycle_id,
-            mirror_model=mirror_res.mirror_model,
-            report_body=mirror_res.report_body,
-            flags=mirror_res.flags,
-        )
-        rec_prompt = (
-            "Cross-Model Mirror homecoming audit complete. Single Reconcile Turn: optionally refine "
-            "`HOMECOMING.md` / `MEMORY.md` or confirm final archival."
-        )
-        if history and history[-1].role == "tool":
-            rec_env = f"{rec_prompt}\n\n{mirror_xml}"
-        else:
-            history.append(TurnMessage(role="user", content=rec_prompt))
-            rec_env = mirror_xml
+        if emergency_offline_reason is None:
+            mirror_xml = ContextAssembler.build_trusted_mirror_xml(
+                cycle_id=cycle_id,
+                mirror_model=mirror_res.mirror_model,
+                report_body=mirror_res.report_body,
+                flags=mirror_res.flags,
+            )
+            rec_prompt = (
+                "Cross-Model Mirror homecoming audit complete. Single Reconcile Turn: optionally refine "
+                "`HOMECOMING.md` / `MEMORY.md` or confirm final archival."
+            )
+            if history and history[-1].role == "tool":
+                rec_env = f"{rec_prompt}\n\n{mirror_xml}"
+            else:
+                history.append(TurnMessage(role="user", content=rec_prompt))
+                rec_env = mirror_xml
 
-        somatic_rec = self._build_somatic_readings(
-            state=state,
-            cycle_id=cycle_id,
-            mode="HOMING",
-            wake_trigger=effective_trigger,
-            cycle_started_at=cycle_start_dt,
-            uncompacted_tokens=uncompacted_tokens,
-            now_utc=self._now(),
-        )
-        assembled_rec = self.context_assembler.assemble_from_bootstrap(
-            bootstrap_text=bootstrap_text,
-            history=history,
-            somatic=somatic_rec,
-            trailing_trusted_envelope=rec_env,
-        )
-        resp_rec, rec_cost, _hrec_settlement = await self._complete_primary_with_telemetry(
-            LLMRequest(
-                system_prompt=assembled_rec.static_system_prefix,
-                messages=tuple(assembled_rec.messages),
-                tools=gateway.available_tools(),
-                max_tokens=self.config.primary_model.max_output_tokens,
-                temperature=self.config.primary_model.temperature,
-            ),
-            phase="HOMING-RECONCILE",
-            turn_no=1,
-        )
-        llm_calls += 1
-        self.ledger.settle(
-            now=self._now(),
-            real_api_cost_usd=rec_cost,
-            prompt_tokens=resp_rec.usage.prompt_tokens,
-            completion_tokens=resp_rec.usage.completion_tokens,
-            model=resp_rec.model or self.config.primary_model.model,
-            cycle_id=cycle_id,
-        )
-
-        rec_failed = False
-        for tc in resp_rec.tool_calls:
+            somatic_rec = self._build_somatic_readings(
+                state=state,
+                cycle_id=cycle_id,
+                mode="HOMING",
+                wake_trigger=effective_trigger,
+                cycle_started_at=cycle_start_dt,
+                uncompacted_tokens=uncompacted_tokens,
+                now_utc=self._now(),
+            )
+            assembled_rec = self.context_assembler.assemble_from_bootstrap(
+                bootstrap_text=bootstrap_text,
+                history=history,
+                somatic=somatic_rec,
+                trailing_trusted_envelope=rec_env,
+            )
+            rec_failed = False
             try:
-                out = await gateway.dispatch(tc, now=self._now())
-            except KeystoreIsolationError as exc:
-                self._emit_tool_dispatch_verbose(
-                    phase="HOMING-RECONCILE",
-                    call=tc,
-                    result=ToolDispatchResult(
-                        ok=False,
-                        tool_name=tc.name,
-                        payload={"ok": False, "error": "keystore_isolation_violation", "message": str(exc)},
+                resp_rec, rec_cost, _hrec_settlement = await self._complete_primary_with_telemetry(
+                    LLMRequest(
+                        system_prompt=assembled_rec.static_system_prefix,
+                        messages=tuple(assembled_rec.messages),
+                        tools=gateway.available_tools(),
+                        max_tokens=self.config.primary_model.max_output_tokens,
+                        temperature=self.config.primary_model.temperature,
                     ),
+                    phase="HOMING-RECONCILE",
+                    turn_no=1,
                 )
+            except X402InsufficientBalanceError as exc:
+                logger.warning("HOMING-RECONCILE skipped due to x402 insufficient balance: %s", exc)
+                self._emit_verbose("HOMING-RECONCILE", f"skipped due to x402 insufficient balance: {exc}")
                 rec_failed = True
-                break
-            self._emit_tool_dispatch_verbose(phase="HOMING-RECONCILE", call=tc, result=out)
-            if not out.ok:
-                rec_failed = True
-                break
+                resp_rec = None
+                rec_cost = 0.0
 
-        if rec_failed:
-            if pre_mem is not None:
-                self.paths.memory_md.write_bytes(pre_mem)
-            if pre_front is not None:
-                self.paths.frontier_md.write_bytes(pre_front)
-            self.paths.homecoming_md.write_bytes(pre_home_md)
+            if resp_rec is not None:
+                llm_calls += 1
+                self.ledger.settle(
+                    now=self._now(),
+                    real_api_cost_usd=rec_cost,
+                    prompt_tokens=resp_rec.usage.prompt_tokens,
+                    completion_tokens=resp_rec.usage.completion_tokens,
+                    model=resp_rec.model or self.config.primary_model.model,
+                    cycle_id=cycle_id,
+                )
+
+                for tc in resp_rec.tool_calls:
+                    try:
+                        out = await gateway.dispatch(tc, now=self._now())
+                    except KeystoreIsolationError as exc:
+                        self._emit_tool_dispatch_verbose(
+                            phase="HOMING-RECONCILE",
+                            call=tc,
+                            result=ToolDispatchResult(
+                                ok=False,
+                                tool_name=tc.name,
+                                payload={"ok": False, "error": "keystore_isolation_violation", "message": str(exc)},
+                            ),
+                        )
+                        rec_failed = True
+                        break
+                    self._emit_tool_dispatch_verbose(phase="HOMING-RECONCILE", call=tc, result=out)
+                    if not out.ok:
+                        rec_failed = True
+                        break
+
+            if rec_failed:
+                if pre_mem is not None:
+                    self.paths.memory_md.write_bytes(pre_mem)
+                if pre_front is not None:
+                    self.paths.frontier_md.write_bytes(pre_front)
+                self.paths.homecoming_md.write_bytes(pre_home_md)
 
         archive_dt = self._now()
         archive_iso = format_utc_iso(archive_dt)

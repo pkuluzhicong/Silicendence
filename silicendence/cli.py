@@ -472,9 +472,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--x402",
         action="store_true",
         help=(
-            "Configure API-keyless x402 Base USDC endowment in `config.yaml` (`x402_anthropic` primary + "
-            "`x402_openai` mirror + lightweight `x402_openai` scout, `daily_allowance_usd=0.0`)."
+            "Configure API-keyless x402 Base USDC endowment in `config.yaml` "
+            "(default: deepseek/deepseek-v4.1-flash primary & scout + google/gemini-4-hydrogen mirror, "
+            "`daily_allowance_usd=0.0`)."
         ),
+    )
+    t_init_p.add_argument(
+        "--primary-model",
+        dest="primary_model",
+        default=None,
+        help="Optional override for primary model identifier (e.g. 'deepseek/deepseek-v4.1-flash').",
+    )
+    t_init_p.add_argument(
+        "--mirror-model",
+        dest="mirror_model",
+        default=None,
+        help="Optional override for heterogeneous Cross-Model Mirror identifier (e.g. 'google/gemini-4-hydrogen').",
+    )
+    t_init_p.add_argument(
+        "--scout-model",
+        dest="scout_model",
+        default=None,
+        help="Optional override for lightweight scout model identifier.",
     )
     t_init_p.add_argument(
         "--wake-at",
@@ -1214,6 +1233,9 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             max_sleep_duration_s=args.max_sleep_s,
             runtime_config=rt_cfg,
             use_x402=bool(args.x402),
+            primary_model_override=args.primary_model,
+            mirror_model_override=args.mirror_model,
+            scout_model_override=args.scout_model,
             initial_wakeup_utc=args.wake_at,
             seed_genesis_pack=not bool(args.no_seed_pack),
             temperament_override=args.temperament,
@@ -1290,9 +1312,11 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                     wake_line += f" (preferred_daily_wake_utc={rt_cfg.preferred_daily_wake_utc})"
                 print(wake_line)
             if args.x402:
+                loaded_cfg = HarnessConfig.load(paths.config_file)
                 print(
                     "  x402 Endowment Mode       : enabled "
-                    "(x402_anthropic + x402_openai mirror & scout, daily_allowance_usd=0.0)"
+                    f"(primary={loaded_cfg.primary_model.model}, mirror={loaded_cfg.mirror_model.model}, "
+                    f"scout={loaded_cfg.scout_model.model if loaded_cfg.scout_model else 'none'}, daily_allowance_usd=0.0)"
                 )
         return 0
 

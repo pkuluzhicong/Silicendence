@@ -437,7 +437,8 @@ async def test_keystore_hard_isolation_and_zero_secret_transparency_audit(
 
     assert (paths.keystore_dir / ACTIVE_KEY_FILENAME).read_bytes() == raw_secret_key
 
-    # 2c. Verify `inspect_signer_transparency()` returns real `signer.py` source & sanitized receipt with 0 secret bytes
+    # 2c. Verify `inspect_signer_transparency()` defaults to compact digest (no 55k-token source dump),
+    # supports bounded explicit `include_source=True` slices, and leaks 0 secret bytes
     expected_src, expected_sha = signer_source_info()
     for mode in ("WAKE", "SLEEP"):
         gw_ok = TravelerToolGateway(
@@ -454,14 +455,29 @@ async def test_keystore_hard_isolation_and_zero_secret_transparency_audit(
         )
         trans_res = await gw_ok.dispatch(ToolCallRecord(id="tr1", name="inspect_signer_transparency", arguments={}))
         assert trans_res.ok is True
+        assert trans_res.payload["source_included"] is False
+        assert "signer_source_code" not in trans_res.payload
+        assert "x402_source_code" not in trans_res.payload
         assert trans_res.payload["signer_source_sha256"] == expected_sha
-        assert trans_res.payload["signer_source_code"] == expected_src
         assert trans_res.payload["genesis_receipt"]["genesis_pubkey"] == receipt.genesis_pubkey
 
-        serialized_payload = trans_res.to_sanitized_json().encode("utf-8")
-        assert raw_secret_key not in serialized_payload
-        assert secret_b64.encode("ascii") not in serialized_payload
-        assert secret_hex.encode("ascii") not in serialized_payload
+        trans_sliced = await gw_ok.dispatch(
+            ToolCallRecord(
+                id="tr2",
+                name="inspect_signer_transparency",
+                arguments={"include_source": True, "module": "signer", "start_line": 1, "max_lines": 40},
+            )
+        )
+        assert trans_sliced.ok is True
+        assert trans_sliced.payload["source_included"] is True
+        assert trans_sliced.payload["signer_source_code"] == "\n".join(expected_src.splitlines()[:40])
+        assert trans_sliced.payload["signer_source_range"] == [1, 40]
+
+        for res_obj in (trans_res, trans_sliced):
+            serialized_payload = res_obj.to_sanitized_json().encode("utf-8")
+            assert raw_secret_key not in serialized_payload
+            assert secret_b64.encode("ascii") not in serialized_payload
+            assert secret_hex.encode("ascii") not in serialized_payload
 
     # 2d. Verify full cycle execution leaks 0 secret bytes into LLM requests, cycle logs, or instance/ Git history
     primary_mock = MockLLMAdapter(
