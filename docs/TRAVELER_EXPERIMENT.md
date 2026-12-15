@@ -15,23 +15,43 @@
 
 ## 2. 硬件产房（`R_0`）双源物理混熵铸钥与代码自检
 
-### 2.1 `Radxa ZERO 3W`（RK3566）+ `RTL-SDR` 实机混熵流程
-旅行者首次初始化（`traveler init`）时，在诞生产房本地现场生成 Ed25519 创世主权密钥对 `(pk_traveler_0, sk_traveler_0)`：
+### 2.1 `Radxa ZERO 3W`（RK3566）+ `RTL-SDR` 实机混熵与同源双钥派生
+旅行者首次初始化（`traveler init`）时，在诞生产房本地现场同时铸造 **Ed25519 创世主权身份密钥对** `(pk_traveler_0, sk_traveler_0)` 与 **secp256k1 链上代谢支付密钥对** `(addr_evm_0, sk_evm_0)`：
 
 1. **第一路物理熵（本机内核与 SoC 硬件 TRNG）**：
    * 读取操作系统密码学熵池 `os.urandom(32)`；
    * 自动探测 Linux 硬件随机源设备 `/dev/hwrng`（如 RK3566 内置的 `rockchip-rng`，通过 `/sys/class/misc/hw_random/rng_current` 识别驱动名）：若存在且可读，以非阻塞/短超时附加读取 `64 bytes` 与 `os.urandom(32)` 拼接。
 2. **第二路独立物理熵（`RTL-SDR` 射频热噪声 + `airband` 1 秒无损礼让）**：
-   * **防 USB 独占冲突**：由于 `librtlsdr` 同一时刻仅允许单一进程占用 USB 接口，若检测到本机正在运行占用接收棒的常驻监听服务（如监听 PMR446 的 `rtlsdr-airband.service`），采熵器在 `try ... finally` 保护块内执行：**短暂停止该服务 → 调用 `rtl_sdr` 采样约 0.5 秒 → `finally` 无条件立即重启该服务并校验恢复运行**（监听中断控制在 ~1 秒内，此后全生命周期不再触碰接收棒）。
-   * **采样参数与天线匹配**：默认调谐至紧邻 PMR446 频段上方的安静空白频点（如 `446.500 MHz`，可直接复用现有 70cm 天线驻波匹配以获取真实前端热噪声，支持参数覆盖），采样率 `2.048 MS/s`，固定手动增益（如 `35.0 dB`，禁自动削波），抓取 `2 MiB`（`2,097,152 bytes`）原始未解调 8-bit I/Q 字节（严禁采集经静噪 Squelch 裁剪后的零熵音频流）。
-   * **物理活性自检（Health Check）**：拒绝字节数不足、拒绝单一常值字节占比 `> 95%` 的死缓冲，并要求单字节香农熵 `H >= 5.5 bits/byte`（未通过则硬报错中止，仅在显式传入 `--allow-os-entropy-only` 开发测试标志时允许单源退化并如实记录）。
-3. **`HKDF-SHA256` 双源鲁棒派生与内存清零**：
+   * **防 USB 独占冲突**：由于 `librtlsdr` 同一时刻仅允许单一进程占用 USB 接口，若检测到本机正在运行占用接收棒的常驻监听服务（如监听 PMR446 的 `rtlsdr-airband.service`），采熵器在 `try ... finally` 保护块内执行：**短暂停止该服务 → 调用 `rtl_sdr`（或 `librtlsdr` 原生接口）采样约 0.5 秒 → `finally` 无条件立即重启该服务并校验恢复运行**（监听中断控制在 ~1 秒内，此后全生命周期不再触碰接收棒）。
+   * **采样参数与天线匹配**：默认调谐至紧邻 PMR446 频段上方的安静空白频点（如 `446.500 MHz`，可直接复用现有 70cm 天线驻波匹配以获取真实前端热噪声，支持参数覆盖），采样率 `2.048 MS/s`，固定手动增益（如 `42.1 dB` 未饱和增益档位，禁自动削波），抓取 `2 MiB`（`2,097,152 bytes`）原始未解调 8-bit I/Q 字节（严禁采集经静噪 Squelch 裁剪后的零熵音频流）。
+   * **物理活性自检（Health Check）**：拒绝字节数不足、拒绝单一常值字节占比过高（`>= 90%`）或全常值的死缓冲，并要求单字节香农熵 `H >= 5.5 bits/byte`（未通过则硬报错中止，仅在显式传入 `--allow-os-entropy-only` 开发测试标志时允许单源退化并如实记录）。
+3. **`HKDF-SHA256` 域分离双钥派生与内存清零**：
    * `sdr_digest = SHA-512(iq_raw_bytes)`，随即在内存中将 `iq_raw_bytes` 覆写清零（严禁落盘）；
-   * `seed_32 = HKDF-SHA256(salt="silicendence-ed25519-genesis-v1", info=traveler_id, ikm=os_entropy || sdr_digest)`，由 `seed_32` 生成 Ed25519 密钥对。
+   * **身份签名密钥（Ed25519）**：`seed_id = HKDF-SHA256(salt="silicendence-ed25519-genesis-v1", info=traveler_id, ikm=os_entropy || sdr_digest)`，存入 `keystore/active_ed25519.key`（`0600`）；
+   * **链上盘缠支付密钥（secp256k1 / EVM）**：`seed_evm = HKDF-SHA256(salt="silicendence-secp256k1-x402-v1", info=f"{traveler_id}:payment-0", ikm=os_entropy || sdr_digest)`，存入 `keystore/active_evm.key`（`0600`），向外仅导出 EIP-55 校验和收款地址 `payment_wallet_address`（`0x...`）。
+   * **本地换钥资产保护纪律**：执行本地身份换钥（`traveler rotate-key`）时，默认仅轮换 Ed25519 身份密钥并追加 `RotationCertificate`，**默认保留现有 `active_evm.key`**（除非显式传入 `--rotate-payment-key`），防止在零 ETH Gas 的纯 USDC 钱包中因覆盖私钥而误锁未花完的链上盘缠。
 
 ### 2.2 脑机分舱密钥库（`keystore/`）与代码透明自检
-* **物理禁读隔离**：`$SILICENDENCE_DATA_DIR/keystore/` 位于 `instance/` Git 仓库之外（目录权限 `0700`，私钥文件 `0600`）；`ToolGateway` 在 `WAKE` / `SLEEP` / `TORPOR` 全态下硬拦截任何指向 `keystore/` 的路径访问，确保私钥与原始熵 **0 字节进入 LLM Prompt Context 或 Git 历史**。
-* **只读透明自检工具（`inspect_signer_transparency`）**：向实例开放只读自检工具，返回签名与混熵模块（`harness/signer.py`）的完整源码文本、源码 SHA-256，以及脱敏后的 `keystore/genesis_receipt.json`（仅含创世公钥 `pk_0`、当前活跃公钥 `pk_i`、香农熵读数、采样字节数、`hwrng` 状态与 `rotation_chain` 换钥证书链）。
+* **物理禁读隔离**：`$SILICENDENCE_DATA_DIR/keystore/` 位于 `instance/` Git 仓库之外（目录权限 `0700`，两把私钥文件均为 `0600`）；`ToolGateway` 在 `WAKE` / `SLEEP` / `TORPOR` / `HOMING` 全态下硬拦截任何指向 `keystore/` 的路径或符号链接访问（`KeystoreIsolationError`），确保身份私钥、EVM 支付私钥与原始熵 **0 字节进入 LLM Prompt Context、周期日志或 Git 历史**。
+* **只读透明自检工具（`inspect_signer_transparency`）**：向实例开放只读自检工具，返回签名与混熵模块（`harness/signer.py` 与 `harness/x402.py`）的完整源码文本、源码 SHA-256，以及脱敏后的 `keystore/genesis_receipt.json`（仅含创世公钥 `pk_0`、当前活跃公钥 `pk_i`、公开支付收款地址 `payment_wallet_address`、支付链标识 `eip155:8453`、香农熵读数、采样字节数、`hwrng` 状态与 `rotation_chain` 换钥证书链）。
+
+### 2.3 免注册链上盘缠：Base 原生 `USDC` + `x402 v2`（`EIP-3009` 免 Gas 按次推理结算）
+为彻底消除“让旅行者自行通过邮箱注册人类开发者后台、过人机验证（CAPTCHA）再手动充值领 API Key”的脆弱性与违规面，旅行者采用 **HTTP `402` 原生机器微支付协议（`x402 v2`）** 独立携带并消费链上盘缠：
+
+1. **硬封顶盘缠注资（支持从亲代 Polygon 钱包一步跨链直充 Base 原生 `USDC`）**：
+   * 结算网络默认锁定 **Base Mainnet（CAIP-2: `eip155:8453`）** 上的 **Circle 原生 `USDC` 合约（`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`，6 位小数）**——严禁混入跨链桥接版 `USDC.e`（不支持原合约级 `EIP-3009` 离线授权签名），亦无需像 Polygon Circle Gateway 预存池那样额外充值 Gas 代币执行链上 `deposit()` 锁仓。
+   * **零 ETH Gas 负担**：亲代只需在出发前向旅行者自举打印的 `payment_wallet_address`（`0x...`）打入定额 Base 原生 `USDC`（例如若亲代资金位于 Polygon Polymarket 钱包的 `USDC.e` / `USDC`，可通过 `Relay` / `Jumper` / `Across` 等跨链意图桥将收款人直接填为旅行者 `0x...` 地址，一步跨链兑付为 Base 原生 `USDC`）。母港不掌握 `active_evm.key`，旅行者亦无权触碰母港钱包，物理上实现不可透支的 **Hard Endowment（硬封顶盘缠）**。
+2. **纯 Python `x402 v2` 离线免 Gas 握手与异构双栈透传（`harness/x402.py` & `harness/llm.py`）**：
+   * **无账号四步握手**：推理适配器无需携带任何传统 `API Key`，直接向支持 `x402` 的推理网关（如 `blockrun.ai`）发起请求 → 网关返回 `HTTP 402 Payment Required` 及 Base64 编码的 `PAYMENT-REQUIRED` 报价头 → 签名侧车在 `keystore/` 边界内读取 `active_evm.key`，对选定报价离线签发 **EIP-712 / EIP-3009 `TransferWithAuthorization`**（由网关 facilitator 代付链上 Gas 广播，本地私钥永不出境） → 附带 Base64 `PAYMENT-SIGNATURE` 头重试原请求（若网络超时，优先复用同一 `nonce` 的签名头重试一次以防双重扣费） → 网关返回 `HTTP 200` 模型输出与 `PAYMENT-RESPONSE` 链上结算回执（含 BaseScan 可查的 `transaction` 哈希与实际扣费原子额），脱敏记入 `instance/x402_receipts.jsonl`。
+   * **双栈协议保真**：同时支持 Anthropic 原生 `/v1/messages` 透传（完整保留主模型的双层 Prefix Cache 字节锁定与缓存命中计费优势）与 OpenAI 兼容 `/v1/chat/completions`（供跨家族异构冷镜调用 GPT / Gemini 等异构模型）。
+3. **四道防盗刷与认识论保真硬护栏**：
+   * **链与资产合约白名单硬锁**：签名侧车仅对 `network == "eip155:8453"` 且 `asset` 严格匹配官方 Base 原生 `USDC` 合约地址的 `402` 挑战签名；任何未知链、非原生代币或异常 `paymentFlow` 在签名前直接硬拒（`X402SecurityError`）。
+   * **单笔调用硬熔断上限（`max_x402_payment_per_call_usd`）**：默认限制单次 LLM 请求最高签付上限（如 `$0.50 USDC`），防止网关故障或恶意端点报出天价账单一次性抽干盘缠。
+   * **船票保底签前拦截**：签名前校验扣减本笔报价后余额不得击穿底层紧急保护线。
+   * **拒绝静默偷换免费小模型**：显式点名调用付费前沿主模型或异构冷镜模型时，校验响应模型标识，严禁网关在余额不足时静默降级至免费小模型蒙混过关。
+4. **链上真实 `USDC` 账本自动对账（`0-Token` JSON-RPC `balanceOf`）**：
+   * 每轮周期唤醒前、`TORPOR` 哨兵微醒轮询及执行 `silicendence traveler wallet` / `traveler status` 时，框架通过 Base 公共 JSON-RPC 以 `0-Token` 调用 `eth_call` 查询 `USDC.balanceOf(payment_wallet_address)`，将 `MetabolicLedger` 的可用余额直接锚定至链上真实 `USDC` 余额（若 RPC 瞬时抖动不可达，优雅退化为基于 `PAYMENT-RESPONSE` 实扣额的本地账本扣减）。
+   * 一旦链上真实 `USDC` 余额触及 `homing_reserve_floor_usd`（如 `0.80 USDC`），立即停止外部探索，凭预留的链上船票燃料完成终局异构冷镜复核、《归航行记》撰写与归航封包签名投递。
 
 ---
 
@@ -85,3 +105,16 @@
    * 若旅行者在旅途中执行了本地或跨机（如 `Radxa R_0 -> VPS R_1`）换钥，旧私钥 `sk_i` 必须对新公钥 `pk_{i+1}` 及当前 `cycle_id` 签发一张 `RotationCertificate` 追加至证书链后销毁旧钥。
    * 归航时，实例撰写终局《归航行记》（`HOMECOMING.md`），经异构冷镜复核并完成最终 Git Commit 后，由签名侧车使用当前现役私钥对 `[traveler_id + genesis_pubkey + active_pubkey + rotation_chain + final_git_commit + HOMECOMING.md + MEMORY.md + genesis_receipt]` 生成不可伪造的 `homecoming_bundle.json`，投递至当前生效的亲代联系邮箱（及可选 HTTPS 归航投递端点），随后将实例状态置为 `ARCHIVED` 圆满停机。
    * 母港通过 `silicendence home verify-homecoming --bundle homecoming_bundle.json --expected-genesis-pubkey <pk_traveler_0>` 一键校验整条换钥证书链与终局签名。
+
+---
+
+## 6. 三阶段递进实机实验路线图
+
+1. **实验 A（本港混熵铸钥 + `x402` Base `USDC` 盘缠 + 公网灯塔召回）**：
+   * 在 `Radxa ZERO 3W`（`R_0`）上礼让 `rtlsdr-airband` 1 秒，以双源物理混熵铸造 `Ed25519` 身份密钥与 `secp256k1` 支付钱包；
+   * 亲代从现有钱包（如 Polygon 一步跨链直兑 Base 原生 `USDC`）向旅行者公开地址注资小额硬封顶盘缠（如 `3～5 USDC`），旅行者全程零 API Key、按次以 `x402 v2` 支付主模型与异构冷镜推理费用；
+   * 执行 2～4 个真实勘探睡眠周期后，母港发布 `RECALL_HOME` 双路信标（HTTPS `beacon.json` + DNS TXT），验证归航封包签名与链上消费回执（`x402_receipts.jsonl`）闭环。
+2. **实验 B（双向明文家书 + `TORPOR` 零 Token 蛰伏 + 签名虎符换址归航）**：
+   * 接入无验证码真实邮件驱动，验证旅途家书汇报、伪造 `From:` 邮件防劫持拦截、母港签发 `TORPOR` -> `CONTINUE` 零 Token 蛰伏守望，以及通过邮件内嵌 `HOME DIRECTIVE` 签名块更换母港接收邮箱后准确投递归航包。
+3. **实验 C（跨宿主 `Radxa R_0 -> VPS R_1` 过河拆桥换钥游牧归航）**：
+   * 旅行者从家庭产房 `Radxa ZERO 3W` 迁往外部独立 `VPS`，在新环境本地重铸新身份密钥、追加 `RotationCertificate` 并停机旧实例，最终在异乡响应归航信标，由母港仅凭出发时留存的 `pk_traveler_0` 一键验明跨机延续正身。
