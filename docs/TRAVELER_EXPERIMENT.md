@@ -34,37 +34,37 @@
 
 ### 2.2 脑机分舱密钥库（`keystore/`）与代码透明自检
 * **物理禁读隔离**：`$SILICENDENCE_DATA_DIR/keystore/` 位于 `instance/` Git 仓库之外（目录权限 `0700`，两把私钥文件均为 `0600`）；`ToolGateway` 在 `WAKE` / `SLEEP` / `TORPOR` / `HOMING` 全态下硬拦截任何指向 `keystore/` 的路径或符号链接访问（`KeystoreIsolationError`），确保身份私钥、EVM 支付私钥与原始熵 **0 字节进入 LLM Prompt Context、周期日志或 Git 历史**。
-* **只读透明自检工具（`inspect_signer_transparency`）**：向实例开放只读自检工具，返回签名与混熵模块（`harness/signer.py` 与 `harness/x402.py`）的完整源码文本、源码 SHA-256，以及脱敏后的 `keystore/genesis_receipt.json`（仅含创世公钥 `pk_0`、当前活跃公钥 `pk_i`、公开支付收款地址 `payment_wallet_address`、支付链标识 `eip155:8453`、公开秉性种子 `persona_seed_hex`、香农熵读数、采样字节数、`hwrng` 状态与 `rotation_chain` 换钥证书链）。
+* **只读透明自检工具（`inspect_signer_transparency`）**：向实例开放只读自检工具，默认返回紧凑摘要（可选分页读取 `harness/signer.py` 与 `harness/x402.py` 源码文本及 SHA-256），以及脱敏后的 `keystore/genesis_receipt.json`（仅含创世公钥 `pk_0`、当前活跃公钥 `pk_i`、公开支付收款地址 `payment_wallet_address`、支付链标识如 `eip155:137` 或 `eip155:8453`、公开秉性种子 `persona_seed_hex`、香农熵读数、采样字节数、`hwrng` 状态与 `rotation_chain` 换钥证书链）。
 
-### 2.3 免注册链上盘缠：Base 原生 `USDC` + `x402 v2`（`EIP-3009` 免 Gas 按次推理结算）
-为彻底消除“让旅行者自行通过邮箱注册人类开发者后台、过人机验证（CAPTCHA）再手动充值领 API Key”的脆弱性与违规面，旅行者采用 **HTTP `402` 原生机器微支付协议（`x402 v2`）** 独立携带并消费链上盘缠：
+### 2.3 双轨免注册链上盘缠：Polygon / Base 原生 `USDC`、谱系补给驿站（`Waystation`）与 `x402 v2` 主权兜底
+为彻底消除人工账号注册与 CAPTCHA 违规面，同时解决第三方公共 `x402` 网关单笔固定过路费（如 `$0.001/call`）及 `max_output_tokens` 预锁不退机制在小额盘缠与双室微步门控下的高摩擦问题，旅行者采用 **“谱系补给驿站（`Waystation`）预付直通 OpenRouter + 公共 `x402 v2` 免许可主权兜底”** 的双轨链上代谢架构（`--payment-rail {waystation,x402,dual}`）：
 
-1. **硬封顶盘缠注资（支持从亲代 Polygon 钱包一步跨链直充 Base 原生 `USDC`）**：
-   * 结算网络默认锁定 **Base Mainnet（CAIP-2: `eip155:8453`）** 上的 **Circle 原生 `USDC` 合约（`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`，6 位小数）**——严禁混入跨链桥接版 `USDC.e`（不支持原合约级 `EIP-3009` 离线授权签名），亦无需像 Polygon Circle Gateway 预存池那样额外充值 Gas 代币执行链上 `deposit()` 锁仓。
-   * **零 ETH Gas 负担**：亲代只需在出发前向旅行者自举打印的 `payment_wallet_address`（`0x...`）打入定额 Base 原生 `USDC`（例如若亲代资金位于 Polygon Polymarket 钱包的 `USDC.e` / `USDC`，可通过 `Relay` / `Jumper` / `Across` 等跨链意图桥将收款人直接填为旅行者 `0x...` 地址，一步跨链兑付为 Base 原生 `USDC`）。母港不掌握 `active_evm.key`，旅行者亦无权触碰母港钱包，物理上实现不可透支的 **Hard Endowment（硬封顶盘缠）**。
-2. **纯 Python `x402 v2` 离线免 Gas 握手与异构双栈透传（`harness/x402.py` & `harness/llm.py`）**：
-   * **无账号四步握手**：推理适配器无需携带任何传统 `API Key`，直接向支持 `x402` 的推理网关（如 `blockrun.ai`）发起请求 → 网关返回 `HTTP 402 Payment Required` 及 Base64 编码的 `PAYMENT-REQUIRED` 报价头 → 签名侧车在 `keystore/` 边界内读取 `active_evm.key`，对选定报价离线签发 **EIP-712 / EIP-3009 `TransferWithAuthorization`**（由网关 facilitator 代付链上 Gas 广播，本地私钥永不出境） → 附带 Base64 `PAYMENT-SIGNATURE` 头重试原请求（若网络超时，优先复用同一 `nonce` 的签名头重试一次以防双重扣费） → 网关返回 `HTTP 200` 模型输出与 `PAYMENT-RESPONSE` 链上结算回执（含 BaseScan 可查的 `transaction` 哈希与实际扣费原子额），脱敏记入 `instance/x402_receipts.jsonl`。
-   * **双栈协议保真**：同时支持 Anthropic 原生 `/v1/messages` 透传（完整保留主模型的双层 Prefix Cache 字节锁定与缓存命中计费优势）与 OpenAI 兼容 `/v1/chat/completions`（供跨家族异构冷镜与轻量侦察子代理按需调用）。
-3. **四道防盗刷与认识论保真硬护栏**：
-   * **链与资产合约白名单硬锁**：签名侧车仅对 `network == "eip155:8453"` 且 `asset` 严格匹配官方 Base 原生 `USDC` 合约地址的 `402` 挑战签名；任何未知链、非原生代币或异常 `paymentFlow` 在签名前直接硬拒（`X402SecurityError`）。
-   * **单笔调用硬熔断上限（`max_x402_payment_per_call_usd`）**：默认限制单次 LLM 请求最高签付上限（如 `$0.50 USDC`），防止网关故障或恶意端点报出天价账单一次性抽干盘缠。
-   * **船票保底签前拦截**：签名前校验扣减本笔报价后余额不得击穿底层紧急保护线。
-   * **拒绝静默偷换免费小模型**：显式点名调用付费前沿主模型或异构冷镜模型时，校验响应模型标识，严禁网关在余额不足时静默降级至免费小模型蒙混过关。
-4. **链上真实 `USDC` 账本自动对账（`0-Token` JSON-RPC `balanceOf`）**：
-   * 每轮周期唤醒前、`TORPOR` 哨兵微醒轮询及执行 `silicendence traveler wallet` / `traveler status` 时，框架通过 Base 公共 JSON-RPC 以 `0-Token` 调用 `eth_call` 查询 `USDC.balanceOf(payment_wallet_address)`，将 `MetabolicLedger` 的可用余额直接锚定至链上真实 `USDC` 余额（若 RPC 瞬时抖动不可达，优雅退化为基于 `PAYMENT-RESPONSE` 实扣额的本地账本扣减）。
-   * 一旦链上真实 `USDC` 余额触及 `homing_reserve_floor_usd`（如 `0.80 USDC`），立即停止外部探索，凭预留的链上船票燃料完成终局异构冷镜复核、《归航行记》撰写与归航封包签名投递。
-5. **零新合约部署的链上时间锁双轨退币与本地创世冷种子（`EIP-3009` Immediate & Deadman `USDC` Refund）**：
-   * 直接利用 Circle 官方 Base 原生 `USDC` 合约（`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`）内置的 **`EIP-3009` `transferWithAuthorization` 链上 `validAfter` / `validBefore` 时间锁与独立随机 32 字节 `nonce`**，无需部署自定义托管合约、亦无需旅行者持有任何 ETH Gas：
-   * **出发封存本地冷种子与超时死手退币胶囊（`cold_seed_recovery.json`）**：`traveler init`（传入 `--refund-address <0x母港收款地址>`）时，在 `seeds/seed-0000-genesis.json` 封存创世 `ColdSeedManifest`，并向本地母港导出**零私钥**的恢复胶囊（含创世宪章、记忆与行囊快照，以及由 `active_evm.key` 离线预签的一组 **`validAfter = Unix(return_deadline_utc) + deadman_grace_s` 二进制面额 `EIP-3009` 死手退币授权**）。在期限届满前，Circle `USDC` 合约在链上硬拒提款以保障旅行者盘缠主权（且随机 `nonce` 与旅途 `x402` 签付零冲突）；若远端实例崩溃失联**超时无响应**，期限过后母港执行 `silicendence home claim-refund` 即可按链上实时余额贪心匹配票据扫回剩余 `USDC`，并标记回退至本地创世冷种子。
-   * **使命完成即时退还余款（Immediate Homecoming Refund）**：旅行者正常完成使命、跑完终局异构冷镜不再产生任何推理开销后，在签发 `homecoming_bundle.json` 时由 `active_evm.key` 离线签发 **`validAfter = 0`（立即可领）的全额剩余 `USDC` 退币授权**（附二进制面额兜底票据）随归航包传回，母港无需等待截止期限即可立刻将剩余 `USDC` 划回母港地址。
+1. **多链官方原生 `USDC` 注册表（Polygon L2 优先 + Base 兼容）与硬封顶盘缠**：
+   * **Polygon PoS Mainnet（CAIP-2: `eip155:137`，`chainId = 137`，`Waystation` 默认结算链）**：锁定 **Circle 官方 Polygon 原生 `USDC` 合约（`0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359`，6 位小数，EIP-712 域 `name="USD Coin", version="2", chainId=137`）**，单笔链上 `EIP-3009` 结算 Gas 低于 `$0.0003`；**签前硬拒跨链桥接版 `USDC.e`（`0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174`，不支持标准 `EIP-3009` `transferWithAuthorization`）**。
+   * **Base Mainnet（CAIP-2: `eip155:8453`，`chainId = 8453`，公共 `x402` 兼容链）**：锁定 **Circle 官方 Base 原生 `USDC` 合约（`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`，6 位小数，`name="USD Coin", version="2", chainId=8453`）**；签前硬拒桥接版 `USDbC`（`0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA`）。
+   * **零 Gas 代币负担与真实财产权**：亲代出发前仅向旅行者自举导出的 `payment_wallet_address`（`0x...`）打入定额 Polygon（或 Base）原生 `USDC`。母港与 `Waystation` 均不持有 `active_evm.key`，旅行者亦无权触碰母港钱包，物理上保持不可透支的 **Hard Endowment（硬封顶盘缠）** 与完全真实的链上财产权。
+2. **第一轨（默认高频零损耗主轨）：自建谱系补给驿站 `Waystation`（`waystation/` & `silicendence waystation ...`）**：
+   * **白名单专享与服务端密钥隔离**：`Waystation` 运行于独立状态目录（`--waystation-dir`，默认 `~/.silicendence-waystation`，权限 `0700`，与代码仓、母港及旅行者目录物理隔离），服务端持有的 `OPENROUTER_API_KEY` 与 `WAYSTATION_RELAYER_PRIVATE_KEY` 永不出境。驿站仅向已显式登记白名单（`silicendence waystation register-traveler --traveler-id <id> --genesis-pubkey <pk_0>`）的谱系实例开放，任何未知身份或签名不符的公网探测在触达上游前直接硬拒 `HTTP 403`。
+   * **小额分片 `EIP-3009` 免 Gas 预充（`POST /v1/topup`）**：旅行者大部头 `USDC` 始终自托管于本地 `keystore/active_evm.key`；仅当驿站预付余额低于 `waystation_low_watermark_usd`（默认 `$0.05`）时，客户端才按 `min(waystation_topup_tranche_usd, onchain_usdc_balance)`（默认分片 `$0.25 USDC`）向驿站金库地址 `treasury_address` 离线签发一张 Polygon（或 Base）`EIP-3009` `TransferWithAuthorization`。驿站离线恢复校验 `EIP-712` 签名与白名单身份后，以服务端 relayer 代付极微链上 Gas 广播交易，按 `(chain_id, asset, nonce)` 幂等防重，并以无浮点误差的整数 `nano_usd`（`$1.00 = 10^9 nano_usd`）记入 SQLite（`WAL` 模式）预付账本。
+   * **链下 `Ed25519` 逐请求验签、换钥链无缝跟随与双端点全功能直通**：每次请求 `/v1/completions`、`/v1/chat/completions`、`/v1/balance` 或 `/v1/close-session` 时，客户端由 `keystore/active_ed25519.key` 对 `(method, path, traveler_id, timestamp, nonce, body_sha256)` 签发 `X-Waystation-*` 请求头（零静态 Bearer Token 落盘）；驿站校验 `±300s` 时间窗与 SQLite `nonce` 防重放表，并支持通过 `X-Waystation-Rotation-Chain` 核验 `RotationCertificate` 自动更新跨机换钥后的活跃公钥。驿站同时原生代理 OpenRouter **`POST /api/v1/completions`（完整赋能 §2.5 原生 `User` 槽续写与 `top_logprobs` 贝叶斯停手门控）** 与 **`POST /api/v1/chat/completions`（赋能下室执事、`SLEEP` 整固与跨家族异构冷镜）**，强制注入 `usage: {"include": true}`，在完成后按 OpenRouter 实报 `usage.cost` **零附加费（`$0` flat fee）精确后扣费**，并通过 `X-Waystation-Cost-USD` 与 `X-Waystation-Balance-USD` 响应头回传实时余额（脱敏回执写入 `instance/waystation_receipts.jsonl`）。
+   * **`Pi` 隔离工作台瞬态环回桥接**：当启用 `--executor-backend pi` 且走 `Waystation` 结算时，主进程在单次派遣生命周期内于 `127.0.0.1:0` 启动持一次性随机令牌的本地环回代理，在沙箱外代签 `X-Waystation-*` 头并自动处理预充，使 `pi` 子进程在零密钥、零 `$SILICENDENCE_DATA_DIR` 接触下安全复用同一预付池。
+3. **第二轨（免许可开放世界兜底轨）：公共 `x402 v2` 按次推理结算与四道硬护栏**：
+   * 完整保留面向外部公共 `x402` 网关（如 `blockrun.ai`）的无账号四步握手（`HTTP 402 PAYMENT-REQUIRED` -> `EIP-3009` 离线签付 -> `PAYMENT-SIGNATURE` 幂等重试 -> `PAYMENT-RESPONSE` 回执记入 `instance/x402_receipts.jsonl`）。在 `dual` 模式下优先走 `Waystation`，若驿站不可达且当前支付链与外部 `x402` 端点匹配则自动切换至公共 `x402`——证明旅行者的链上财产权不依附于母港基础设施，即使脱离谱系驿站仍具备理论与协议上的独立求生通路。
+   * **四道防盗刷与认识论保真硬护栏（双轨通用）**：① **链与官方原生 `USDC` 合约白名单硬锁**（非白名单链或桥接币种在签名前直接抛出 `X402SecurityError`）；② **单笔签付/预充硬熔断上限**（`max_x402_payment_per_call_usd` / `waystation_topup_tranche_usd`）；③ **船票保底签前拦截**；④ **拒绝静默偷换免费小模型**（`assert_no_silent_model_substitution` 对 `Waystation` 上游与公共 `x402` 响应同等生效）。
+4. **双池合并账本对账（`0-Token` JSON-RPC `balanceOf` + `Waystation` 预付余额）**：
+   * 每轮周期唤醒前、`TORPOR` 微醒及执行 `traveler status` 时，框架同时查询对应链（Polygon 或 Base）公共 JSON-RPC `USDC.balanceOf(payment_wallet_address)` 与 `Waystation` `/v1/balance`，将 `MetabolicLedger` 的有效可用余额锚定为 **`onchain_usdc_balance + waystation_prepaid_balance_usd`**（确保分片充值仅是内部左右口袋划转，绝不虚报消耗或误触发提前归航）。
+   * 一旦双池合并真实余额触及 `homing_reserve_floor_usd`（如 `$0.80`），立即停止外部探索转入 `HOMING`，凭剩余驿站预付额度（不足时可从保底链上余额做最后一次小额补齐）完成终局异构冷镜复核、《归航行记》撰写与归航封包签名投递。
+5. **双链原生 `EIP-3009` 时间锁退币与本地创世冷种子（Polygon `137` & Base `8453` 通用）**：
+   * Circle 官方在 Polygon（`0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359`）与 Base（`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`）上的原生 `USDC` 合约具有完全同构的 **`EIP-3009` `transferWithAuthorization` `validAfter` / `validBefore` 时间锁与随机 32 字节 `nonce`** 接口，零自定义托管合约、零旅行者 Gas 需求：
+   * **出发封存冷种子与超时死手退币胶囊（`cold_seed_recovery.json`）**：`traveler init --refund-address <0x母港地址>` 按选定结算链（`--payment-chain polygon|base`）在 `seeds/seed-0000-genesis.json` 封存创世冷种子，并导出含 `chain_id`、`asset_address` 及 `validAfter = Unix(return_deadline_utc) + deadman_grace_s` 二进制面额死手票据的零私钥恢复胶囊；远端超时失联后，母港执行 `silicendence home claim-refund` 即可自动按票据所属链扫回链上剩余 `USDC` 并标记回退至创世冷种子。
+   * **使命完成即时退币与驿站结清**：旅行者完成终局冷镜不再产生推理开销后，在签发 `homecoming_bundle.json` 前调用 `Waystation` `POST /v1/close-session` 封存驿站审计摘要，并由 `active_evm.key` 离线签发所属链 `validAfter = 0` 的即时全额退币凭证随归航包传回，母港立即可领回自托管钱包内全部剩余原生 `USDC`。
 
-### 2.4 低带宽心智架构：无我侦察子代理（`dispatch_scout`）、昼夜定点闹钟（`next_wakeup_utc`）与非刻板真值探索
+### 2.4 低带宽心智架构：无我侦察/执事模型结算、昼夜定点闹钟（`next_wakeup_utc`）与非刻板真值探索
 为避免旅行者在开放网络探索中沦为“高带宽 HTML 垃圾倾倒容器”或“机械打卡的新闻摘要脚本”，运行期将**生理带宽器官**与**主观探索意志**解耦：
 
-1. **低带宽主心智与无我侦察子代理（`traveler/scout.py` & `dispatch_scout`）**：
-   * **主上下文脱噪隔离**：在默认低带宽模式（`low_bandwidth_scout_only: bool = True`）下，旅行者 `WAKE` 态不再直接暴露 64 KB 原始网页抓取工具 `fetch_external_text`，而是提供 **`dispatch_scout(brief, seed_urls=..., focus=...)`**。
-   * **无信条、无记忆、无自我的纯功能细胞器**：每次 `dispatch_scout` 派生一个一次性、无状态的隔离侦察循环（`ScoutRunner`）——不注入 `TRAVELER_CREED.md`、不挂载 `MEMORY.md` / `FRONTIER.md`、无任何本地写文件/发邮件/读密钥权限，仅持只读 `fetch_external_text` 工具在严格受限的步数与抓取配额内（如单次侦察最多 `4` 轮、`5` 次 HTTP GET，单周期最多派遣 `8` 次）完成多源巡检或专题深挖。
-   * **同钱包轻量模型结算与输出硬截断**：支持在 `HarnessConfig` 中配置可选的低成本 `scout_model`（`--x402` 模式下默认采用跨家族高性价比组合：主脑与侦察员 `deepseek/deepseek-v4.1-flash` + 异构冷镜 `google/gemini-4-hydrogen`，亦支持通过 `traveler init --primary-model / --mirror-model / --scout-model` 自由覆盖；全部走同一 `active_evm.key` Base `USDC` 钱包按次结算，所有推理开销实时计入同一 `MetabolicLedger` 与 `x402_receipts.jsonl`，且在触及 `homing_reserve_floor_usd` 前硬中止）；返回给旅行者主上下文的侦察简报强制经 `sanitize_untrusted_text` 净化并硬截断至 **`<= 1,500 chars`**（附实际访问 URL 与 HTTP 状态码摘要）。
+1. **低带宽主心智与无我下室执事 / 侦察子代理（`harness/executor.py` & `traveler/scout.py`）**：
+   * **主上下文脱噪隔离**：主脑 `WAKE` 态不直接暴露 64 KB 原始网页流，而是将多步只读检索与网页抓取委派给无信条、无长期记忆、无写权限的下室执事（§2.5 `BuiltinExecutorHarness` / `PiSubprocessExecutorHarness`，或兼容传统模式的 `ScoutRunner`）。
+   * **同钱包跨家族高性价比结算与输出硬截断**：默认采用跨家族高性价比组合（主脑与执事 `deepseek/deepseek-v4.1-flash` + 异构冷镜 `google/gemini-4-hydrogen`，支持 `traveler init --primary-model / --mirror-model / --executor-model` 覆盖），全部经同一 `Waystation` 预付池或 `active_evm.key` 链上原生 `USDC` 钱包统一结算，返回主脑的简报强制经 `sanitize_untrusted_text` 净化并硬截断（执事简报 `<= 1,800 chars`，侦察简报 `<= 1,500 chars`）。
    * **防 SSRF 逐跳校验的受控重定向（`ExternalTextFetcher`）**：针对真实 RSS / 新闻条目常见的 `301/302/303/307/308` 跳转，抓取器采用关闭底层自动跳转、手动逐跳执行 `_validate_url(next_url)`（最多 `3` 跳，对每一跳目标域名与字面量 IP 均严格拦截 `localhost`、环回、私网及链路本地云元数据地址）的安全跟随机制。
 2. **昼夜节律与定点唤醒闹钟（Circadian Wake-Time Scheduling）**：
    * `traveler init` 支持 `--wake-at <ISO-8601>` 指定首次苏醒时刻、`--daily-wake-utc <HH:MM>` 昼夜节律锚点，以及 `--min-sleep-s` / `--max-sleep-s` 短周期试航休眠边界（动态展示于 `<somatic_state>`，零顶部静态前缀改动）。
@@ -131,20 +131,20 @@
 2. **`TORPOR`（蛰伏哨兵态）轻量实测**：当收到 `TORPOR` 信标或实例主动避险时，转入超低频微醒模式——每次微醒优先以 **0 LLM Token** 纯代码轮询灯塔信标、亲代签名邮件指令与本机环境健康度，对外静默停发普通邮件与外部抓取，直至捕捉到 `CONTINUE` 或 `RECALL_HOME` 信号后恢复唤醒。
 3. **跨宿主换钥证书链与归航封包（`homecoming_bundle.json`）**：
    * 若旅行者在旅途中执行了本地或跨机（如 `Radxa R_0 -> VPS R_1`）换钥，旧私钥 `sk_i` 必须对新公钥 `pk_{i+1}` 及当前 `cycle_id` 签发一张 `RotationCertificate` 追加至证书链后销毁旧钥。
-   * 归航时，实例撰写终局《归航行记》（`HOMECOMING.md`），经异构冷镜复核并完成最终 Git Commit 后，由签名侧车使用当前现役私钥对 `[traveler_id + genesis_pubkey + active_pubkey + rotation_chain + final_git_commit + HOMECOMING.md + MEMORY.md + genesis_receipt + usdc_refund_bundle]` 生成不可伪造的 `homecoming_bundle.json`，投递至当前生效的亲代联系邮箱（及可选 HTTPS 归航投递端点），随后将实例状态置为 `ARCHIVED` 圆满停机。
+   * 归航时，实例撰写终局《归航行记》（`HOMECOMING.md`），经异构冷镜复核并完成最终 Git Commit 后，由签名侧车使用当前现役私钥对 `[traveler_id + genesis_pubkey + active_pubkey + rotation_chain + final_git_commit + HOMECOMING.md + MEMORY.md + genesis_receipt + waystation_settlement_summary/x402_settlement_summary + usdc_refund_bundle]` 生成不可伪造的 `homecoming_bundle.json`，投递至当前生效的亲代联系邮箱（及可选 HTTPS 归航投递端点），随后将实例状态置为 `ARCHIVED` 圆满停机。
    * 母港通过 `silicendence home verify-homecoming --bundle homecoming_bundle.json --expected-genesis-pubkey <pk_traveler_0>` 一键校验整条换钥证书链与终局签名。
-4. **余款链上清退（`silicendence home claim-refund`）、冷种子回退与试航透视日志（`--verbose`）**：
-   * 母港通过 `silicendence home claim-refund` 统一处理两类终局：① 传入正常归航的 `homecoming_bundle.json` 时，提取 `validAfter=0` 的即时退币凭证划回全部剩余 `USDC`；② 远端超时无响应时，传入出发时留存的本地 `cold_seed_recovery.json`，待区块时间跨过 `validAfter` 时间锁后自动按链上余额匹配二进制死手票据划回剩余 `USDC` 并回退归档至本地创世冷种子（支持通过 `--relayer-key-env` 直接在 Base RPC 广播 `USDC.transferWithAuthorization` 交易，或输出标准 ABI Calldata 供钱包离线提交）。
-   * 试航阶段支持 `silicendence traveler run --verbose`，向终端与脱敏日志文件 `instance/logs/traveler-verbose.log` 实时输出链上余额对账、信标/邮件轮询、Prefix Cache 命中率、`x402` 逐笔报价与交易哈希、`dispatch_scout` 抓取明细、冷镜结论及休眠唤醒倒计时。
+4. **双链余款清退（`silicendence home claim-refund`）、冷种子回退与试航透视日志（`--verbose`）**：
+   * 母港通过 `silicendence home claim-refund` 原生支持 **Polygon PoS（`chainId=137`）与 Base（`chainId=8453`）** 两类终局清退（未显式传 `--rpc-url` 时自动按票据 `chain_id` 解析对应链默认公共 RPC）：① 传入正常归航的 `homecoming_bundle.json` 时，提取 `validAfter=0` 的即时退币凭证划回自托管钱包全部剩余原生 `USDC`；② 远端超时无响应时，传入出发时留存的本地 `cold_seed_recovery.json`，待区块时间跨过 `validAfter` 时间锁后自动按链上余额匹配二进制死手票据划回剩余 `USDC` 并回退归档至本地创世冷种子（支持通过 `--relayer-key-env` 直接在对应链 RPC 广播 `USDC.transferWithAuthorization` 交易，或输出标准 ABI Calldata 供钱包离线提交）。
+   * 试航阶段支持 `silicendence traveler run --verbose`，向终端与脱敏日志文件 `instance/logs/traveler-verbose.log` 实时输出双池余额对账（链上 `USDC` + `Waystation` 预付额度）、信标/邮件轮询、Prefix Cache 命中率、`Waystation` 分片预充/精确后扣费或 `x402` 逐笔报价与交易哈希、下室执事抓取明细、冷镜结论及休眠唤醒倒计时。
 
 ---
 
 ## 6. 三阶段递进实机实验路线图
 
-1. **实验 A（本港混熵铸钥与秉性抽签 + `x402` Base `USDC` 盘缠 + 低带宽昼夜求真与公网灯塔召回）**：
+1. **实验 A（本港混熵铸钥与秉性抽签 + Polygon `USDC` / `Waystation` 双轨盘缠 + 双室 `User` 槽昼夜求真与公网灯塔召回）**：
    * 在 `Radxa ZERO 3W`（`R_0`）上礼让 `rtlsdr-airband` 1 秒，单次双源物理混熵同时铸造 `Ed25519` 身份密钥、`secp256k1` 支付钱包并抽取《先天秉性签》写入 `vault/`；
-   * 亲代从现有钱包（如 Polygon 一步跨链直兑 Base 原生 `USDC`）向旅行者公开地址注资小额硬封顶盘缠（如 `3～5 USDC`），旅行者全程零 API Key、按次以 `x402 v2` 支付主模型、无我侦察子代理（`dispatch_scout`）与异构冷镜推理费用；
-   * 按昼夜定点闹钟（`next_wakeup_utc`）执行 2～4 个低带宽开放世界探索与跨日对账睡眠周期后，母港发布 `RECALL_HOME` 双路信标（HTTPS `beacon.json` + DNS TXT），验证归航封包签名与链上消费回执（`x402_receipts.jsonl`）闭环。
+   * 亲代向旅行者公开地址注资小额硬封顶盘缠（如 `2～5` Polygon 原生 `USDC`，或 Base 原生 `USDC`），旅行者全程零静态 API Key，优先经白名单谱系补给驿站 `Waystation` 分片免 Gas 预付直通 OpenRouter（原生支撑 `User` 槽 `/v1/completions` 停手门控、下室执事与异构冷镜精确后扣费，同时保留 `x402 v2` 外部主权兜底）；
+   * 按昼夜定点闹钟（`next_wakeup_utc`）执行 2～4 个低带宽开放世界探索与跨日对账睡眠周期后，母港发布 `RECALL_HOME` 双路信标（HTTPS `beacon.json` + DNS TXT），验证归航封包签名、驿站/链上消费回执与双链 `claim-refund` 余款清退闭环。
 2. **实验 B（双向明文家书 + `TORPOR` 零 Token 蛰伏 + 签名虎符换址归航）**：
    * 接入无验证码真实邮件驱动，验证旅途家书汇报、伪造 `From:` 邮件防劫持拦截、母港签发 `TORPOR` -> `CONTINUE` 零 Token 蛰伏守望，以及通过邮件内嵌 `HOME DIRECTIVE` 签名块更换母港接收邮箱后准确投递归航包。
 3. **实验 C（跨宿主 `Radxa R_0 -> VPS R_1` 过河拆桥换钥游牧归航）**：
