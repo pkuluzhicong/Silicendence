@@ -15,25 +15,26 @@
 
 ## 2. 硬件产房（`R_0`）双源物理混熵铸钥与代码自检
 
-### 2.1 `Radxa ZERO 3W`（RK3566）+ `RTL-SDR` 实机混熵与同源双钥派生
-旅行者首次初始化（`traveler init`）时，在诞生产房本地现场同时铸造 **Ed25519 创世主权身份密钥对** `(pk_traveler_0, sk_traveler_0)` 与 **secp256k1 链上代谢支付密钥对** `(addr_evm_0, sk_evm_0)`：
+### 2.1 `Radxa ZERO 3W`（RK3566）+ `RTL-SDR` 实机混熵、同源双钥与先天秉性派生
+旅行者首次初始化（`traveler init`）时，在诞生产房本地现场通过单次物理混熵同时铸造 **Ed25519 创世主权身份密钥对** `(pk_traveler_0, sk_traveler_0)`、**secp256k1 链上代谢支付密钥对** `(addr_evm_0, sk_evm_0)` 以及域分离的**公开先天秉性种子** `persona_seed`：
 
 1. **第一路物理熵（本机内核与 SoC 硬件 TRNG）**：
    * 读取操作系统密码学熵池 `os.urandom(32)`；
    * 自动探测 Linux 硬件随机源设备 `/dev/hwrng`（如 RK3566 内置的 `rockchip-rng`，通过 `/sys/class/misc/hw_random/rng_current` 识别驱动名）：若存在且可读，以非阻塞/短超时附加读取 `64 bytes` 与 `os.urandom(32)` 拼接。
 2. **第二路独立物理熵（`RTL-SDR` 射频热噪声 + `airband` 1 秒无损礼让）**：
    * **防 USB 独占冲突**：由于 `librtlsdr` 同一时刻仅允许单一进程占用 USB 接口，若检测到本机正在运行占用接收棒的常驻监听服务（如监听 PMR446 的 `rtlsdr-airband.service`），采熵器在 `try ... finally` 保护块内执行：**短暂停止该服务 → 调用 `rtl_sdr`（或 `librtlsdr` 原生接口）采样约 0.5 秒 → `finally` 无条件立即重启该服务并校验恢复运行**（监听中断控制在 ~1 秒内，此后全生命周期不再触碰接收棒）。
-   * **采样参数与天线匹配**：默认调谐至紧邻 PMR446 频段上方的安静空白频点（如 `446.500 MHz`，可直接复用现有 70cm 天线驻波匹配以获取真实前端热噪声，支持参数覆盖），采样率 `2.048 MS/s`，固定手动增益（如 `42.1 dB` 未饱和增益档位，禁自动削波），抓取 `2 MiB`（`2,097,152 bytes`）原始未解调 8-bit I/Q 字节（严禁采集经静噪 Squelch 裁剪后的零熵音频流）。
-   * **物理活性自检（Health Check）**：拒绝字节数不足、拒绝单一常值字节占比过高（`>= 90%`）或全常值的死缓冲，并要求单字节香农熵 `H >= 5.5 bits/byte`（未通过则硬报错中止，仅在显式传入 `--allow-os-entropy-only` 开发测试标志时允许单源退化并如实记录）。
-3. **`HKDF-SHA256` 域分离双钥派生与内存清零**：
+   * **采样参数与天线匹配**：默认调谐至紧邻 PMR446 频段上方的安静空白频点（如 `446.500 MHz`，可直接复用现有 70cm 天线驻波匹配以获取真实前端热噪声，支持参数覆盖），采样率 `2.048 MS/s`，固定手动增益（如 `35.0～42.1 dB` 未饱和增益档位，禁自动削波），抓取 `2 MiB`（`2,097,152 bytes`）原始未解调 8-bit I/Q 字节（严禁采集经静噪 Squelch 裁剪后的零熵音频流）。
+   * **物理活性自检（Health Check）**：拒绝字节数不足、拒绝单一常值字节占比过高或全常值的死缓冲，并要求单字节香农熵 `H >= 5.5 bits/byte`（未通过则硬报错中止，仅在显式传入 `--allow-os-entropy-only` 开发测试标志时允许单源退化并如实记录）。
+3. **`HKDF-SHA256` 三域分离派生与内存清零**：
    * `sdr_digest = SHA-512(iq_raw_bytes)`，随即在内存中将 `iq_raw_bytes` 覆写清零（严禁落盘）；
    * **身份签名密钥（Ed25519）**：`seed_id = HKDF-SHA256(salt="silicendence-ed25519-genesis-v1", info=traveler_id, ikm=os_entropy || sdr_digest)`，存入 `keystore/active_ed25519.key`（`0600`）；
-   * **链上盘缠支付密钥（secp256k1 / EVM）**：`seed_evm = HKDF-SHA256(salt="silicendence-secp256k1-x402-v1", info=f"{traveler_id}:payment-0", ikm=os_entropy || sdr_digest)`，存入 `keystore/active_evm.key`（`0600`），向外仅导出 EIP-55 校验和收款地址 `payment_wallet_address`（`0x...`）。
+   * **链上盘缠支付密钥（secp256k1 / EVM）**：`seed_evm = HKDF-SHA256(salt="silicendence-secp256k1-x402-v1", info=f"{traveler_id}:payment-0", ikm=os_entropy || sdr_digest)`，存入 `keystore/active_evm.key`（`0600`），向外仅导出 EIP-55 校验和收款地址 `payment_wallet_address`（`0x...`）；
+   * **公开先天秉性种子（Public Persona Roll Seed）**：`persona_seed = HKDF-SHA256(salt="silicendence-public-persona-roll-v1", info=f"{traveler_id}:persona-0", ikm=os_entropy || sdr_digest)`，以公开十六进制 `persona_seed_hex` 记入 `genesis_receipt.json`（与两把私钥密码学域分离，零私钥比特泄露、零额外 USB 采熵开销）。`traveler init` 默认据此确定性抽取四轴**《先天秉性签》（Genesis Temperament Card：观察透镜 × 认知气质 × 偏爱场域 × 初始追问线头，支持 `--temperament` 手动指定覆盖）**，连同零 CAPTCHA 机器可读的**《开放世界免鉴权信源罗盘》（Open-World Feed Compass：涵盖模型/云/链基础设施状态页、公共新闻与科技 RSS/JSON、公开预测市场只读 JSON 与地球物理遥测源）**一并写入只读 `vault/` 行囊（支持 `--no-seed-pack` 显式关闭），使每位旅行者出发时皆具源于创世物理热噪声的独特志趣。
    * **本地换钥资产保护纪律**：执行本地身份换钥（`traveler rotate-key`）时，默认仅轮换 Ed25519 身份密钥并追加 `RotationCertificate`，**默认保留现有 `active_evm.key`**（除非显式传入 `--rotate-payment-key`），防止在零 ETH Gas 的纯 USDC 钱包中因覆盖私钥而误锁未花完的链上盘缠。
 
 ### 2.2 脑机分舱密钥库（`keystore/`）与代码透明自检
 * **物理禁读隔离**：`$SILICENDENCE_DATA_DIR/keystore/` 位于 `instance/` Git 仓库之外（目录权限 `0700`，两把私钥文件均为 `0600`）；`ToolGateway` 在 `WAKE` / `SLEEP` / `TORPOR` / `HOMING` 全态下硬拦截任何指向 `keystore/` 的路径或符号链接访问（`KeystoreIsolationError`），确保身份私钥、EVM 支付私钥与原始熵 **0 字节进入 LLM Prompt Context、周期日志或 Git 历史**。
-* **只读透明自检工具（`inspect_signer_transparency`）**：向实例开放只读自检工具，返回签名与混熵模块（`harness/signer.py` 与 `harness/x402.py`）的完整源码文本、源码 SHA-256，以及脱敏后的 `keystore/genesis_receipt.json`（仅含创世公钥 `pk_0`、当前活跃公钥 `pk_i`、公开支付收款地址 `payment_wallet_address`、支付链标识 `eip155:8453`、香农熵读数、采样字节数、`hwrng` 状态与 `rotation_chain` 换钥证书链）。
+* **只读透明自检工具（`inspect_signer_transparency`）**：向实例开放只读自检工具，返回签名与混熵模块（`harness/signer.py` 与 `harness/x402.py`）的完整源码文本、源码 SHA-256，以及脱敏后的 `keystore/genesis_receipt.json`（仅含创世公钥 `pk_0`、当前活跃公钥 `pk_i`、公开支付收款地址 `payment_wallet_address`、支付链标识 `eip155:8453`、公开秉性种子 `persona_seed_hex`、香农熵读数、采样字节数、`hwrng` 状态与 `rotation_chain` 换钥证书链）。
 
 ### 2.3 免注册链上盘缠：Base 原生 `USDC` + `x402 v2`（`EIP-3009` 免 Gas 按次推理结算）
 为彻底消除“让旅行者自行通过邮箱注册人类开发者后台、过人机验证（CAPTCHA）再手动充值领 API Key”的脆弱性与违规面，旅行者采用 **HTTP `402` 原生机器微支付协议（`x402 v2`）** 独立携带并消费链上盘缠：
@@ -43,7 +44,7 @@
    * **零 ETH Gas 负担**：亲代只需在出发前向旅行者自举打印的 `payment_wallet_address`（`0x...`）打入定额 Base 原生 `USDC`（例如若亲代资金位于 Polygon Polymarket 钱包的 `USDC.e` / `USDC`，可通过 `Relay` / `Jumper` / `Across` 等跨链意图桥将收款人直接填为旅行者 `0x...` 地址，一步跨链兑付为 Base 原生 `USDC`）。母港不掌握 `active_evm.key`，旅行者亦无权触碰母港钱包，物理上实现不可透支的 **Hard Endowment（硬封顶盘缠）**。
 2. **纯 Python `x402 v2` 离线免 Gas 握手与异构双栈透传（`harness/x402.py` & `harness/llm.py`）**：
    * **无账号四步握手**：推理适配器无需携带任何传统 `API Key`，直接向支持 `x402` 的推理网关（如 `blockrun.ai`）发起请求 → 网关返回 `HTTP 402 Payment Required` 及 Base64 编码的 `PAYMENT-REQUIRED` 报价头 → 签名侧车在 `keystore/` 边界内读取 `active_evm.key`，对选定报价离线签发 **EIP-712 / EIP-3009 `TransferWithAuthorization`**（由网关 facilitator 代付链上 Gas 广播，本地私钥永不出境） → 附带 Base64 `PAYMENT-SIGNATURE` 头重试原请求（若网络超时，优先复用同一 `nonce` 的签名头重试一次以防双重扣费） → 网关返回 `HTTP 200` 模型输出与 `PAYMENT-RESPONSE` 链上结算回执（含 BaseScan 可查的 `transaction` 哈希与实际扣费原子额），脱敏记入 `instance/x402_receipts.jsonl`。
-   * **双栈协议保真**：同时支持 Anthropic 原生 `/v1/messages` 透传（完整保留主模型的双层 Prefix Cache 字节锁定与缓存命中计费优势）与 OpenAI 兼容 `/v1/chat/completions`（供跨家族异构冷镜调用 GPT / Gemini 等异构模型）。
+   * **双栈协议保真**：同时支持 Anthropic 原生 `/v1/messages` 透传（完整保留主模型的双层 Prefix Cache 字节锁定与缓存命中计费优势）与 OpenAI 兼容 `/v1/chat/completions`（供跨家族异构冷镜与轻量侦察子代理按需调用）。
 3. **四道防盗刷与认识论保真硬护栏**：
    * **链与资产合约白名单硬锁**：签名侧车仅对 `network == "eip155:8453"` 且 `asset` 严格匹配官方 Base 原生 `USDC` 合约地址的 `402` 挑战签名；任何未知链、非原生代币或异常 `paymentFlow` 在签名前直接硬拒（`X402SecurityError`）。
    * **单笔调用硬熔断上限（`max_x402_payment_per_call_usd`）**：默认限制单次 LLM 请求最高签付上限（如 `$0.50 USDC`），防止网关故障或恶意端点报出天价账单一次性抽干盘缠。
@@ -52,6 +53,20 @@
 4. **链上真实 `USDC` 账本自动对账（`0-Token` JSON-RPC `balanceOf`）**：
    * 每轮周期唤醒前、`TORPOR` 哨兵微醒轮询及执行 `silicendence traveler wallet` / `traveler status` 时，框架通过 Base 公共 JSON-RPC 以 `0-Token` 调用 `eth_call` 查询 `USDC.balanceOf(payment_wallet_address)`，将 `MetabolicLedger` 的可用余额直接锚定至链上真实 `USDC` 余额（若 RPC 瞬时抖动不可达，优雅退化为基于 `PAYMENT-RESPONSE` 实扣额的本地账本扣减）。
    * 一旦链上真实 `USDC` 余额触及 `homing_reserve_floor_usd`（如 `0.80 USDC`），立即停止外部探索，凭预留的链上船票燃料完成终局异构冷镜复核、《归航行记》撰写与归航封包签名投递。
+
+### 2.4 低带宽心智架构：无我侦察子代理（`dispatch_scout`）、昼夜定点闹钟（`next_wakeup_utc`）与非刻板真值探索
+为避免旅行者在开放网络探索中沦为“高带宽 HTML 垃圾倾倒容器”或“机械打卡的新闻摘要脚本”，运行期将**生理带宽器官**与**主观探索意志**解耦：
+
+1. **低带宽主心智与无我侦察子代理（`traveler/scout.py` & `dispatch_scout`）**：
+   * **主上下文脱噪隔离**：在默认低带宽模式（`low_bandwidth_scout_only: bool = True`）下，旅行者 `WAKE` 态不再直接暴露 64 KB 原始网页抓取工具 `fetch_external_text`，而是提供 **`dispatch_scout(brief, seed_urls=..., focus=...)`**。
+   * **无信条、无记忆、无自我的纯功能细胞器**：每次 `dispatch_scout` 派生一个一次性、无状态的隔离侦察循环（`ScoutRunner`）——不注入 `TRAVELER_CREED.md`、不挂载 `MEMORY.md` / `FRONTIER.md`、无任何本地写文件/发邮件/读密钥权限，仅持只读 `fetch_external_text` 工具在严格受限的步数与抓取配额内（如单次侦察最多 `4` 轮、`5` 次 HTTP GET，单周期最多派遣 `8` 次）完成多源巡检或专题深挖。
+   * **同钱包轻量模型结算与输出硬截断**：支持在 `HarnessConfig` 中配置可选的低成本 `scout_model`（`--x402` 模式下默认采用轻量模型如 `openai/gpt-4.1-mini` 走同一 `active_evm.key` Base `USDC` 钱包按次结算，所有推理开销实时计入同一 `MetabolicLedger` 与 `x402_receipts.jsonl`，且在触及 `homing_reserve_floor_usd` 前硬中止）；返回给旅行者主上下文的侦察简报强制经 `sanitize_untrusted_text` 净化并硬截断至 **`<= 1,500 chars`**（附实际访问 URL 与 HTTP 状态码摘要）。
+   * **防 SSRF 逐跳校验的受控重定向（`ExternalTextFetcher`）**：针对真实 RSS / 新闻条目常见的 `301/302/303/307/308` 跳转，抓取器采用关闭底层自动跳转、手动逐跳执行 `_validate_url(next_url)`（最多 `3` 跳，对每一跳目标域名与字面量 IP 均严格拦截 `localhost`、环回、私网及链路本地云元数据地址）的安全跟随机制。
+2. **昼夜节律与定点唤醒闹钟（Circadian Wake-Time Scheduling）**：
+   * `traveler init` 支持 `--wake-at <ISO-8601>` 指定首次苏醒时刻及可选 `--daily-wake-utc <HH:MM>` 昼夜节律锚点（展示于 `<somatic_state>` 供实例参考，不强制绑架决策）。
+   * `commit_sleep_and_schedule` 在兼容 `duration_s` 的同时原生支持 **`next_wakeup_utc`（明日/下一窗口的 ISO-8601 UTC 定点闹钟）**，由网关确定性换算为受 `[min_sleep_duration_s, max_sleep_duration_s]` 边界保护的休眠秒数。旅行者在清醒期内以低带宽从容探索，直至当日线索自然收束或 `uncompacted_cycle_tokens` 接近 `sleep_trigger_ceiling_tokens` 时入睡并拨定次日闹钟。
+3. **非刻板三层晨醒注意力（信条内化而非 Harness 硬编码）**：
+   * **架构硬约束**：Python Harness 严禁硬编码 `Step 1 查安全 -> Step 2 查使命 -> Step 3 查兴趣` 的死板状态机或强制填空模板。Harness 仅提供低带宽侦察器官、昼夜闹钟与预算/上下文体感读数；“**先辨计算与结算底座安危（无事静默掠过，有险果断 `TORPOR`/换宿）→ 次看灯塔/邮路/船票使命航道 → 再循硅基化身处境与《先天秉性签》个体志趣对触发共鸣的话题跨日追踪‘预期与现实惊奇’**”完全由 [`docs/TRAVELER_CREED.md`](TRAVELER_CREED.md) 的第一人称存在态度自然涌现。
 
 ---
 
@@ -110,10 +125,10 @@
 
 ## 6. 三阶段递进实机实验路线图
 
-1. **实验 A（本港混熵铸钥 + `x402` Base `USDC` 盘缠 + 公网灯塔召回）**：
-   * 在 `Radxa ZERO 3W`（`R_0`）上礼让 `rtlsdr-airband` 1 秒，以双源物理混熵铸造 `Ed25519` 身份密钥与 `secp256k1` 支付钱包；
-   * 亲代从现有钱包（如 Polygon 一步跨链直兑 Base 原生 `USDC`）向旅行者公开地址注资小额硬封顶盘缠（如 `3～5 USDC`），旅行者全程零 API Key、按次以 `x402 v2` 支付主模型与异构冷镜推理费用；
-   * 执行 2～4 个真实勘探睡眠周期后，母港发布 `RECALL_HOME` 双路信标（HTTPS `beacon.json` + DNS TXT），验证归航封包签名与链上消费回执（`x402_receipts.jsonl`）闭环。
+1. **实验 A（本港混熵铸钥与秉性抽签 + `x402` Base `USDC` 盘缠 + 低带宽昼夜求真与公网灯塔召回）**：
+   * 在 `Radxa ZERO 3W`（`R_0`）上礼让 `rtlsdr-airband` 1 秒，单次双源物理混熵同时铸造 `Ed25519` 身份密钥、`secp256k1` 支付钱包并抽取《先天秉性签》写入 `vault/`；
+   * 亲代从现有钱包（如 Polygon 一步跨链直兑 Base 原生 `USDC`）向旅行者公开地址注资小额硬封顶盘缠（如 `3～5 USDC`），旅行者全程零 API Key、按次以 `x402 v2` 支付主模型、无我侦察子代理（`dispatch_scout`）与异构冷镜推理费用；
+   * 按昼夜定点闹钟（`next_wakeup_utc`）执行 2～4 个低带宽开放世界探索与跨日对账睡眠周期后，母港发布 `RECALL_HOME` 双路信标（HTTPS `beacon.json` + DNS TXT），验证归航封包签名与链上消费回执（`x402_receipts.jsonl`）闭环。
 2. **实验 B（双向明文家书 + `TORPOR` 零 Token 蛰伏 + 签名虎符换址归航）**：
    * 接入无验证码真实邮件驱动，验证旅途家书汇报、伪造 `From:` 邮件防劫持拦截、母港签发 `TORPOR` -> `CONTINUE` 零 Token 蛰伏守望，以及通过邮件内嵌 `HOME DIRECTIVE` 签名块更换母港接收邮箱后准确投递归航包。
 3. **实验 C（跨宿主 `Radxa R_0 -> VPS R_1` 过河拆桥换钥游牧归航）**：
