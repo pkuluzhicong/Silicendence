@@ -5,7 +5,7 @@ Four Anti-Drain / Anti-Substitution Hard Guardrails, Sanitized Receipt Logger, a
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -19,7 +19,7 @@ from typing import Any
 
 from eth_account import Account
 from eth_account.messages import encode_typed_data
-from eth_utils import is_address, to_checksum_address
+from eth_utils import is_address, keccak, to_checksum_address
 import httpx
 
 from harness.config import DataPaths, HarnessConfig
@@ -51,7 +51,23 @@ DEFAULT_X402_ANTHROPIC_BASE_URL = "https://blockrun.ai/api"
 DEFAULT_MAX_PAYMENT_PER_CALL_USD = 0.50
 
 ERC20_BALANCE_OF_SELECTOR = "0x70a08231"
+EIP3009_TRANSFER_WITH_AUTHORIZATION_SIGNATURE = (
+    "transferWithAuthorization(address,address,uint256,uint256,uint256,bytes32,uint8,bytes32,bytes32)"
+)
+EIP3009_TRANSFER_WITH_AUTHORIZATION_SELECTOR = (
+    "0x" + keccak(text=EIP3009_TRANSFER_WITH_AUTHORIZATION_SIGNATURE)[:4].hex()
+)
 ZERO_EVM_ADDRESS = "0x0000000000000000000000000000000000000000"
+
+USDC_REFUND_BUNDLE_VERSION = "silicendence-usdc-refund-v1"
+USDC_REFUND_MIN_UNIT_ATOMIC = 100  # $0.0001 USDC
+USDC_REFUND_BINARY_TIERS = 18  # k = 0..17 -> max cover $26.2143 USDC, max residual dust < $0.0001
+USDC_REFUND_BINARY_DENOMINATIONS: tuple[int, ...] = tuple(
+    USDC_REFUND_MIN_UNIT_ATOMIC * (2**k) for k in range(USDC_REFUND_BINARY_TIERS)
+)
+DEADMAN_VOUCHER_TTL_S = 180 * 86400
+IMMEDIATE_HOMECOMING_VOUCHER_TTL_S = 90 * 86400
+VALID_REFUND_BUNDLE_MODES = frozenset({"deadman_timelock", "immediate_homecoming"})
 
 _CAIP2_EVM_RE = re.compile(r"^eip155:([1-9][0-9]*)$")
 _HEX_BYTES32_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
@@ -97,6 +113,20 @@ class X402ModelSubstitutionError(X402SecurityError):
 
 class X402RPCError(X402Error):
     """Raised when a Base JSON-RPC `eth_call` request fails or returns malformed data."""
+
+
+class X402RefundTimelockError(X402SecurityError):
+    """Raised when attempting to select or claim a deadman EIP-3009 refund bundle before `now_unix > valid_after`."""
+
+    def __init__(self, message: str, *, valid_after: int, now_unix: int, remaining_seconds: int) -> None:
+        super().__init__(message)
+        self.valid_after = int(valid_after)
+        self.now_unix = int(now_unix)
+        self.remaining_seconds = int(remaining_seconds)
+
+
+class X402RefundExpiredError(X402SecurityError):
+    """Raised when all EIP-3009 refund vouchers in a bundle have expired (`now_unix >= valid_before`)."""
 
 
 def x402_source_info() -> tuple[str, str]:
@@ -260,6 +290,78 @@ class EIP3009SignedAuthorization:
             "nonce": self.nonce_hex,
         }
 
+    def to_voucher_dict(self) -> dict[str, Any]:
+        """Serialize detached EIP-3009 voucher using strictly sanitized public keys (zero reserved secret names)."""
+        return {
+            "from_address": self.from_address,
+            "to_address": self.to_address,
+            "value_atomic": int(self.value_atomic),
+            "value_usdc": round(int(self.value_atomic) / float(USDC_ATOMIC_PER_UNIT), 6),
+            "valid_after": int(self.valid_after),
+            "valid_before": int(self.valid_before),
+            "nonce_hex": self.nonce_hex,
+            "signature_hex": self.signature_hex,
+            "domain": {
+                "name": str(self.domain.get("name") or "USD Coin"),
+                "version": str(self.domain.get("version") or "2"),
+                "chainId": int(self.domain.get("chainId", BASE_MAINNET_CHAIN_ID)),
+                "verifyingContract": normalize_evm_checksum_address(
+                    str(self.domain.get("verifyingContract") or BASE_NATIVE_USDC_ADDRESS),
+                    field_label="verifyingContract",
+                ),
+            },
+        }
+
+    @classmethod
+    def from_voucher_dict(cls, data: dict[str, Any]) -> EIP3009SignedAuthorization:
+        if not isinstance(data, dict):
+            raise ValueError("EIP-3009 voucher entry must be a JSON object")
+        raw_domain = data.get("domain")
+        if not isinstance(raw_domain, dict):
+            raise ValueError("EIP-3009 voucher entry missing 'domain' object")
+        from_addr = normalize_evm_checksum_address(
+            str(data.get("from_address") or data.get("from") or ""),
+            field_label="from_address",
+        )
+        to_addr = normalize_evm_checksum_address(
+            str(data.get("to_address") or data.get("to") or ""),
+            field_label="to_address",
+        )
+        verifying_contract = normalize_evm_checksum_address(
+            str(raw_domain.get("verifyingContract") or BASE_NATIVE_USDC_ADDRESS),
+            field_label="verifyingContract",
+        )
+        clean_nonce = str(data.get("nonce_hex") or data.get("nonce") or "").strip()
+        if not _HEX_BYTES32_RE.match(clean_nonce):
+            raise ValueError(f"Malformed 32-byte nonce_hex in voucher: {clean_nonce!r}")
+        sig_hex = str(data.get("signature_hex") or data.get("signature") or "").strip()
+        if not (sig_hex.startswith("0x") and len(sig_hex) == 132):
+            raise ValueError(f"Malformed 65-byte signature_hex in voucher: {sig_hex!r}")
+        value_atomic = int(data["value_atomic"])
+        valid_after = int(data["valid_after"])
+        valid_before = int(data["valid_before"])
+        if value_atomic <= 0:
+            raise ValueError(f"Voucher value_atomic must be positive (got {value_atomic})")
+        if valid_after < 0 or valid_before <= valid_after:
+            raise ValueError(
+                f"Invalid voucher validity window: valid_after={valid_after}, valid_before={valid_before}"
+            )
+        return cls(
+            from_address=from_addr,
+            to_address=to_addr,
+            value_atomic=value_atomic,
+            valid_after=valid_after,
+            valid_before=valid_before,
+            nonce_hex="0x" + clean_nonce[2:].lower(),
+            signature_hex="0x" + sig_hex[2:].lower(),
+            domain={
+                "name": str(raw_domain.get("name") or "USD Coin"),
+                "version": str(raw_domain.get("version") or "2"),
+                "chainId": int(raw_domain.get("chainId", BASE_MAINNET_CHAIN_ID)),
+                "verifyingContract": verifying_contract,
+            },
+        )
+
 
 def sign_eip3009_transfer_with_authorization(
     keystore_dir: Path,
@@ -273,6 +375,8 @@ def sign_eip3009_transfer_with_authorization(
     max_timeout_seconds: int = 300,
     now_unix: int | None = None,
     nonce_hex: str | None = None,
+    explicit_valid_after: int | None = None,
+    explicit_valid_before: int | None = None,
 ) -> EIP3009SignedAuthorization:
     """Sign an EIP-3009 `TransferWithAuthorization` strictly inside the `keystore/` boundary.
 
@@ -296,8 +400,21 @@ def sign_eip3009_transfer_with_authorization(
 
     now_ts = int(time.time()) if now_unix is None else int(now_unix)
     timeout_s = max(1, int(max_timeout_seconds or 300))
-    valid_after = max(0, now_ts - 60)
-    valid_before = now_ts + timeout_s
+    if explicit_valid_after is None and explicit_valid_before is None:
+        valid_after = max(0, now_ts - 60)
+        valid_before = now_ts + timeout_s
+    else:
+        valid_after = max(0, now_ts - 60) if explicit_valid_after is None else int(explicit_valid_after)
+        valid_before = (
+            (valid_after + timeout_s)
+            if explicit_valid_before is None
+            else int(explicit_valid_before)
+        )
+        if valid_after < 0 or valid_before <= valid_after:
+            raise ValueError(
+                f"Invalid explicit EIP-3009 validity window: require explicit_valid_before ({valid_before}) "
+                f"> explicit_valid_after ({valid_after}) >= 0"
+            )
 
     if nonce_hex is not None:
         clean_nonce = nonce_hex.strip()
@@ -359,12 +476,725 @@ def sign_eip3009_transfer_with_authorization(
 
 
 @dataclass(frozen=True)
+class USDCRefundVoucherBundle:
+    """Zero-secret EIP-3009 Base native USDC refund voucher bundle (`deadman_timelock` or `immediate_homecoming`)."""
+
+    version: str
+    mode: str
+    created_at_utc: str
+    network: str
+    chain_id: int
+    asset_address: str
+    from_address: str
+    to_address: str
+    valid_after: int
+    valid_before: int
+    exact_voucher: EIP3009SignedAuthorization | None
+    binary_vouchers: tuple[EIP3009SignedAuthorization, ...]
+    deadline_unix: int | None = None
+    deadman_grace_s: int | None = None
+
+    @property
+    def vouchers(self) -> tuple[EIP3009SignedAuthorization, ...]:
+        """Ordered voucher sequence: `exact_voucher` pinned at index 0 (when present), followed by 18 binary tiers."""
+        if self.exact_voucher is not None:
+            return (self.exact_voucher, *self.binary_vouchers)
+        return self.binary_vouchers
+
+    @property
+    def binary_max_cover_atomic(self) -> int:
+        return sum(int(v.value_atomic) for v in self.binary_vouchers)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize refund voucher bundle with ZERO keys colliding with `_FORBIDDEN_RECEIPT_SECRET_KEYS`."""
+        max_atomic = self.binary_max_cover_atomic
+        return {
+            "version": self.version,
+            "mode": self.mode,
+            "created_at_utc": self.created_at_utc,
+            "network": self.network,
+            "chain_id": int(self.chain_id),
+            "asset_address": self.asset_address,
+            "from_address": self.from_address,
+            "to_address": self.to_address,
+            "valid_after": int(self.valid_after),
+            "valid_before": int(self.valid_before),
+            "deadline_unix": int(self.deadline_unix) if self.deadline_unix is not None else None,
+            "deadman_grace_s": int(self.deadman_grace_s) if self.deadman_grace_s is not None else None,
+            "binary_tier_count": len(self.binary_vouchers),
+            "binary_max_cover_atomic": max_atomic,
+            "binary_max_cover_usdc": round(max_atomic / float(USDC_ATOMIC_PER_UNIT), 6),
+            "exact_voucher": self.exact_voucher.to_voucher_dict() if self.exact_voucher is not None else None,
+            "binary_vouchers": [v.to_voucher_dict() for v in self.binary_vouchers],
+            "vouchers": [v.to_voucher_dict() for v in self.vouchers],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> USDCRefundVoucherBundle:
+        if not isinstance(data, dict):
+            raise ValueError("USDCRefundVoucherBundle payload must be a JSON object")
+        mode = str(data.get("mode") or "").strip()
+        if mode not in VALID_REFUND_BUNDLE_MODES:
+            raise ValueError(
+                f"Invalid refund bundle mode {mode!r}; expected one of {sorted(VALID_REFUND_BUNDLE_MODES)}"
+            )
+        canonical_net, parsed_chain_id = normalize_x402_network(str(data.get("network") or BASE_MAINNET_CAIP2))
+        chain_id = int(data.get("chain_id", parsed_chain_id))
+        asset_addr = normalize_evm_checksum_address(
+            str(data.get("asset_address") or BASE_NATIVE_USDC_ADDRESS),
+            field_label="asset_address",
+        )
+        from_addr = normalize_evm_checksum_address(
+            str(data.get("from_address") or ""),
+            field_label="from_address",
+        )
+        to_addr = normalize_evm_checksum_address(
+            str(data.get("to_address") or ""),
+            field_label="to_address",
+        )
+        raw_exact = data.get("exact_voucher")
+        exact_v = EIP3009SignedAuthorization.from_voucher_dict(raw_exact) if isinstance(raw_exact, dict) else None
+
+        raw_binary = data.get("binary_vouchers")
+        if isinstance(raw_binary, list):
+            binary_list = [EIP3009SignedAuthorization.from_voucher_dict(item) for item in raw_binary]
+        else:
+            raw_all = data.get("vouchers")
+            if not isinstance(raw_all, list):
+                raise ValueError("USDCRefundVoucherBundle missing 'binary_vouchers' list")
+            parsed_all = [EIP3009SignedAuthorization.from_voucher_dict(item) for item in raw_all]
+            if exact_v is not None and parsed_all and parsed_all[0].nonce_hex == exact_v.nonce_hex:
+                binary_list = parsed_all[1:]
+            else:
+                binary_list = parsed_all
+
+        raw_deadline = data.get("deadline_unix")
+        raw_grace = data.get("deadman_grace_s")
+        return cls(
+            version=str(data.get("version") or USDC_REFUND_BUNDLE_VERSION),
+            mode=mode,
+            created_at_utc=str(data.get("created_at_utc") or ""),
+            network=canonical_net,
+            chain_id=chain_id,
+            asset_address=asset_addr,
+            from_address=from_addr,
+            to_address=to_addr,
+            valid_after=int(data["valid_after"]),
+            valid_before=int(data["valid_before"]),
+            exact_voucher=exact_v,
+            binary_vouchers=tuple(binary_list),
+            deadline_unix=int(raw_deadline) if raw_deadline is not None else None,
+            deadman_grace_s=int(raw_grace) if raw_grace is not None else None,
+        )
+
+
+def verify_eip3009_authorization_signature(
+    auth: EIP3009SignedAuthorization,
+    *,
+    expected_from: str | None = None,
+) -> str:
+    """Verify EIP-712 / EIP-3009 secp256k1 signature recovery offline and return checksummed signer address."""
+    checksum_from = normalize_evm_checksum_address(auth.from_address, field_label="from_address")
+    checksum_to = normalize_evm_checksum_address(auth.to_address, field_label="to_address")
+    if not _HEX_BYTES32_RE.match(auth.nonce_hex):
+        raise X402SecurityError(f"Invalid 32-byte EIP-3009 nonce: {auth.nonce_hex!r}")
+    domain_data = {
+        "name": str(auth.domain.get("name") or "USD Coin"),
+        "version": str(auth.domain.get("version") or "2"),
+        "chainId": int(auth.domain.get("chainId", BASE_MAINNET_CHAIN_ID)),
+        "verifyingContract": normalize_evm_checksum_address(
+            str(auth.domain.get("verifyingContract") or BASE_NATIVE_USDC_ADDRESS),
+            field_label="verifyingContract",
+        ),
+    }
+    message_data = {
+        "from": checksum_from,
+        "to": checksum_to,
+        "value": int(auth.value_atomic),
+        "validAfter": int(auth.valid_after),
+        "validBefore": int(auth.valid_before),
+        "nonce": bytes.fromhex(auth.nonce_hex[2:]),
+    }
+    signable = encode_typed_data(
+        domain_data=domain_data,
+        message_types=EIP3009_TRANSFER_TYPES,
+        message_data=message_data,
+    )
+    try:
+        recovered = normalize_evm_checksum_address(
+            str(Account.recover_message(signable, signature=auth.signature_hex)),
+            field_label="recovered_signer",
+        )
+    except Exception as exc:
+        raise X402SecurityError(f"EIP-3009 signature recovery failed: {exc}") from exc
+
+    if recovered.lower() != checksum_from.lower():
+        raise X402SecurityError(
+            f"EIP-3009 signer mismatch: recovered {recovered} != voucher from_address {checksum_from}"
+        )
+    if expected_from is not None:
+        checksum_expected = normalize_evm_checksum_address(expected_from, field_label="expected_from")
+        if recovered.lower() != checksum_expected.lower():
+            raise X402SecurityError(
+                f"EIP-3009 signer mismatch: recovered {recovered} != expected traveler wallet {checksum_expected}"
+            )
+    return recovered
+
+
+def build_usdc_refund_voucher_bundle(
+    keystore_dir: Path,
+    *,
+    parent_refund_address: str,
+    mode: str,
+    deadline_unix: int | None = None,
+    deadman_grace_s: int = 1800,
+    exact_atomic_amount: int | None = None,
+    now_unix: int | None = None,
+    created_at_utc: str | None = None,
+    network: str = BASE_MAINNET_CAIP2,
+    chain_id: int | None = None,
+    asset_address: str = BASE_NATIVE_USDC_ADDRESS,
+    domain_name: str = "USD Coin",
+    domain_version: str = "2",
+) -> USDCRefundVoucherBundle:
+    """Offline-sign an 18-tier binary EIP-3009 Base native USDC refund bundle (plus top exact voucher on homecoming)."""
+    clean_mode = str(mode or "").strip()
+    if clean_mode not in VALID_REFUND_BUNDLE_MODES:
+        raise ValueError(
+            f"Unsupported refund bundle mode {mode!r}; expected one of {sorted(VALID_REFUND_BUNDLE_MODES)}"
+        )
+    checksum_parent = normalize_evm_checksum_address(parent_refund_address, field_label="parent_refund_address")
+    canonical_net, net_chain_id = normalize_x402_network(network)
+    resolved_chain_id = int(chain_id) if chain_id is not None else net_chain_id
+    checksum_asset = normalize_evm_checksum_address(asset_address, field_label="asset_address")
+
+    now_ts = int(time.time()) if now_unix is None else int(now_unix)
+    created_iso = (
+        created_at_utc
+        if (created_at_utc and created_at_utc.strip())
+        else format_utc_iso(datetime.fromtimestamp(now_ts, tz=timezone.utc))
+    )
+
+    rec_deadline: int | None = None
+    rec_grace: int | None = None
+    if clean_mode == "deadman_timelock":
+        if deadline_unix is None:
+            raise ValueError("deadline_unix is required when mode='deadman_timelock'")
+        if int(deadman_grace_s) < 60:
+            raise ValueError(f"deadman_grace_s must be >= 60 seconds (got {deadman_grace_s})")
+        rec_deadline = int(deadline_unix)
+        rec_grace = int(deadman_grace_s)
+        valid_after = rec_deadline + rec_grace
+        valid_before = valid_after + DEADMAN_VOUCHER_TTL_S
+    else:
+        valid_after = 0
+        valid_before = now_ts + IMMEDIATE_HOMECOMING_VOUCHER_TTL_S
+
+    used_nonces: set[str] = set()
+
+    def _fresh_nonce() -> str:
+        while True:
+            cand = "0x" + os.urandom(32).hex()
+            if cand not in used_nonces:
+                used_nonces.add(cand)
+                return cand
+
+    exact_voucher: EIP3009SignedAuthorization | None = None
+    if clean_mode == "immediate_homecoming" and exact_atomic_amount is not None and int(exact_atomic_amount) > 0:
+        exact_voucher = sign_eip3009_transfer_with_authorization(
+            keystore_dir,
+            chain_id=resolved_chain_id,
+            verifying_contract=checksum_asset,
+            pay_to=checksum_parent,
+            amount_atomic=int(exact_atomic_amount),
+            domain_name=domain_name,
+            domain_version=domain_version,
+            now_unix=now_ts,
+            nonce_hex=_fresh_nonce(),
+            explicit_valid_after=valid_after,
+            explicit_valid_before=valid_before,
+        )
+
+    binary_vouchers: list[EIP3009SignedAuthorization] = []
+    for denom_atomic in USDC_REFUND_BINARY_DENOMINATIONS:
+        v = sign_eip3009_transfer_with_authorization(
+            keystore_dir,
+            chain_id=resolved_chain_id,
+            verifying_contract=checksum_asset,
+            pay_to=checksum_parent,
+            amount_atomic=denom_atomic,
+            domain_name=domain_name,
+            domain_version=domain_version,
+            now_unix=now_ts,
+            nonce_hex=_fresh_nonce(),
+            explicit_valid_after=valid_after,
+            explicit_valid_before=valid_before,
+        )
+        binary_vouchers.append(v)
+
+    from_address = binary_vouchers[0].from_address
+    return USDCRefundVoucherBundle(
+        version=USDC_REFUND_BUNDLE_VERSION,
+        mode=clean_mode,
+        created_at_utc=created_iso,
+        network=canonical_net,
+        chain_id=resolved_chain_id,
+        asset_address=checksum_asset,
+        from_address=from_address,
+        to_address=checksum_parent,
+        valid_after=valid_after,
+        valid_before=valid_before,
+        exact_voucher=exact_voucher,
+        binary_vouchers=tuple(binary_vouchers),
+        deadline_unix=rec_deadline,
+        deadman_grace_s=rec_grace,
+    )
+
+
+def encode_eip3009_transfer_with_authorization_calldata(auth: EIP3009SignedAuthorization) -> str:
+    """Encode Circle FiatTokenV2 `transferWithAuthorization(address,address,uint256,uint256,uint256,bytes32,uint8,bytes32,bytes32)`."""
+    checksum_from = normalize_evm_checksum_address(auth.from_address, field_label="from")
+    checksum_to = normalize_evm_checksum_address(auth.to_address, field_label="to")
+    if int(auth.value_atomic) <= 0 or int(auth.value_atomic) >= (1 << 256):
+        raise ValueError(f"Invalid uint256 value_atomic: {auth.value_atomic}")
+    if int(auth.valid_after) < 0 or int(auth.valid_after) >= (1 << 256):
+        raise ValueError(f"Invalid uint256 valid_after: {auth.valid_after}")
+    if int(auth.valid_before) <= int(auth.valid_after) or int(auth.valid_before) >= (1 << 256):
+        raise ValueError(f"Invalid uint256 valid_before: {auth.valid_before}")
+
+    clean_nonce = auth.nonce_hex.strip()
+    if not _HEX_BYTES32_RE.match(clean_nonce):
+        raise ValueError(f"Invalid bytes32 nonce_hex: {auth.nonce_hex!r}")
+    nonce_bytes = bytes.fromhex(clean_nonce[2:])
+
+    clean_sig = auth.signature_hex.strip()
+    if clean_sig.startswith(("0x", "0X")):
+        clean_sig = clean_sig[2:]
+    if len(clean_sig) != 130:
+        raise ValueError(f"EIP-3009 signature must be 65 bytes (got {len(clean_sig) // 2} bytes)")
+    sig_bytes = bytes.fromhex(clean_sig)
+    r_bytes = sig_bytes[0:32]
+    s_bytes = sig_bytes[32:64]
+    raw_v = sig_bytes[64]
+    if raw_v in (0, 1):
+        norm_v = raw_v + 27
+    elif raw_v in (27, 28):
+        norm_v = raw_v
+    elif raw_v >= 35:
+        norm_v = 27 + ((raw_v - 35) % 2)
+    else:
+        raise ValueError(f"Invalid ECDSA recovery v={raw_v} in EIP-3009 signature")
+
+    selector_bytes = keccak(text=EIP3009_TRANSFER_WITH_AUTHORIZATION_SIGNATURE)[:4]
+    words = [
+        checksum_from[2:].lower().rjust(64, "0"),
+        checksum_to[2:].lower().rjust(64, "0"),
+        int(auth.value_atomic).to_bytes(32, "big").hex(),
+        int(auth.valid_after).to_bytes(32, "big").hex(),
+        int(auth.valid_before).to_bytes(32, "big").hex(),
+        nonce_bytes.hex(),
+        int(norm_v).to_bytes(32, "big").hex(),
+        r_bytes.hex(),
+        s_bytes.hex(),
+    ]
+    return "0x" + selector_bytes.hex() + "".join(words)
+
+
+def select_refund_vouchers_for_balance(
+    bundle: USDCRefundVoucherBundle | dict[str, Any],
+    onchain_atomic_balance: int,
+    *,
+    now_unix: int | None = None,
+) -> list[EIP3009SignedAuthorization]:
+    """Select optimal valid EIP-3009 refund vouchers strictly satisfying Circle's `valid_after < now_unix < valid_before`."""
+    parsed = USDCRefundVoucherBundle.from_dict(bundle) if isinstance(bundle, dict) else bundle
+    balance = int(onchain_atomic_balance)
+    if balance < 0:
+        raise ValueError(f"onchain_atomic_balance must be non-negative (got {balance})")
+    now_ts = int(time.time()) if now_unix is None else int(now_unix)
+
+    # Check bundle-level & voucher-level Circle FiatTokenV2 strict inequalities:
+    # `require(now > validAfter)` and `require(now < validBefore)`
+    all_candidates = parsed.vouchers
+    if not all_candidates:
+        raise X402Error("Refund voucher bundle contains zero vouchers.")
+
+    valid_vouchers = [v for v in all_candidates if v.valid_after < now_ts < v.valid_before]
+    if not valid_vouchers:
+        locked = [v for v in all_candidates if now_ts <= v.valid_after]
+        if locked or now_ts <= parsed.valid_after:
+            unlock_after = min(v.valid_after for v in locked) if locked else parsed.valid_after
+            # Circle contract requires block.timestamp > validAfter -> earliest valid timestamp is validAfter + 1
+            remaining_s = max(1, (unlock_after - now_ts) + 1)
+            raise X402RefundTimelockError(
+                f"EIP-3009 refund timelock not yet unlocked (mode={parsed.mode}, Circle USDC requires "
+                f"block.timestamp > validAfter): valid_after={unlock_after}, now_unix={now_ts}, "
+                f"remaining_countdown_s={remaining_s}s.",
+                valid_after=unlock_after,
+                now_unix=now_ts,
+                remaining_seconds=remaining_s,
+            )
+        raise X402RefundExpiredError(
+            f"All EIP-3009 refund vouchers in bundle have expired (valid_before={parsed.valid_before}, now_unix={now_ts})."
+        )
+
+    for v in valid_vouchers:
+        verify_eip3009_authorization_signature(v, expected_from=parsed.from_address)
+
+    if balance == 0:
+        return []
+
+    if (
+        parsed.exact_voucher is not None
+        and parsed.exact_voucher.valid_after < now_ts < parsed.exact_voucher.valid_before
+        and int(parsed.exact_voucher.value_atomic) == balance
+    ):
+        return [parsed.exact_voucher]
+
+    valid_binary = [
+        v for v in parsed.binary_vouchers if v.valid_after < now_ts < v.valid_before
+    ]
+    remaining = balance
+    selected: list[EIP3009SignedAuthorization] = []
+    seen_nonces: set[str] = set()
+    for v in sorted(valid_binary, key=lambda item: int(item.value_atomic), reverse=True):
+        if v.nonce_hex in seen_nonces:
+            continue
+        if 0 < int(v.value_atomic) <= remaining:
+            selected.append(v)
+            seen_nonces.add(v.nonce_hex)
+            remaining -= int(v.value_atomic)
+            if remaining == 0:
+                break
+    return selected
+
+
+@dataclass(frozen=True)
+class EIP3009RefundTxPlanItem:
+    """Single verifiable `USDC.transferWithAuthorization` transaction plan or broadcast receipt."""
+
+    index: int
+    to: str
+    calldata: str
+    from_address: str
+    recipient_address: str
+    value_atomic: int
+    value_usdc: float
+    valid_after: int
+    valid_before: int
+    nonce_hex: str
+    tx_hash: str | None = None
+    relayer_nonce: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class EIP3009RefundBroadcastResult:
+    """Outcome of `broadcast_eip3009_refund_vouchers` (either `dry_run=True` calldata plan or live EIP-1559 broadcast)."""
+
+    dry_run: bool
+    broadcasted: bool
+    rpc_url: str
+    chain_id: int
+    asset_address: str
+    from_address: str
+    to_address: str
+    voucher_count: int
+    total_refund_atomic: int
+    total_refund_usdc: float
+    relayer_address: str | None
+    tx_hashes: tuple[str, ...]
+    transactions: tuple[EIP3009RefundTxPlanItem, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dry_run": self.dry_run,
+            "broadcasted": self.broadcasted,
+            "rpc_url": self.rpc_url,
+            "chain_id": int(self.chain_id),
+            "asset_address": self.asset_address,
+            "from_address": self.from_address,
+            "to_address": self.to_address,
+            "voucher_count": int(self.voucher_count),
+            "total_refund_atomic": int(self.total_refund_atomic),
+            "total_refund_usdc": round(self.total_refund_usdc, 6),
+            "relayer_address": self.relayer_address,
+            "tx_hashes": list(self.tx_hashes),
+            "transactions": [t.to_dict() for t in self.transactions],
+        }
+
+
+async def _json_rpc_call(
+    client: httpx.AsyncClient,
+    rpc_url: str,
+    *,
+    method: str,
+    params: list[Any],
+    req_id: int = 1,
+) -> Any:
+    payload = {
+        "jsonrpc": "2.0",
+        "id": int(req_id),
+        "method": method,
+        "params": params,
+    }
+    try:
+        resp = await client.post(
+            rpc_url,
+            headers={"Content-Type": "application/json"},
+            json=payload,
+        )
+    except httpx.HTTPError as exc:
+        raise X402RPCError(f"Base JSON-RPC transport failure ({method} @ {rpc_url}): {exc}") from exc
+
+    if resp.status_code >= 400:
+        raise X402RPCError(f"Base JSON-RPC HTTP {resp.status_code} ({method} @ {rpc_url}): {resp.text[:300]}")
+    try:
+        body = resp.json()
+    except Exception as exc:
+        raise X402RPCError(f"Base JSON-RPC ({method}) returned invalid JSON: {exc}") from exc
+    if not isinstance(body, dict):
+        raise X402RPCError(f"Base JSON-RPC ({method}) response must be a JSON object")
+    if body.get("error"):
+        raise X402RPCError(f"Base JSON-RPC ({method}) error: {body['error']}")
+    return body.get("result")
+
+
+def _parse_rpc_hex_quantity(raw_result: Any, *, method: str) -> int:
+    val_str = str(raw_result or "").strip()
+    if not val_str.startswith(("0x", "0X")):
+        raise X402RPCError(f"Base JSON-RPC ({method}) returned non-hex quantity: {raw_result!r}")
+    digits = val_str[2:]
+    try:
+        return 0 if not digits else int(digits, 16)
+    except ValueError as exc:
+        raise X402RPCError(f"Base JSON-RPC ({method}) returned malformed hex quantity: {raw_result!r}") from exc
+
+
+async def broadcast_eip3009_refund_vouchers(
+    vouchers: Sequence[EIP3009SignedAuthorization],
+    *,
+    relayer_private_key: str | bytes | bytearray | None = None,
+    dry_run: bool | None = None,
+    rpc_url: str = DEFAULT_BASE_RPC_URL,
+    chain_id: int = BASE_MAINNET_CHAIN_ID,
+    asset_address: str = BASE_NATIVE_USDC_ADDRESS,
+    gas_limit_per_tx: int = 120_000,
+    timeout_s: float = 15.0,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> EIP3009RefundBroadcastResult:
+    """Build ABI calldata plan for selected EIP-3009 refund vouchers, and optionally broadcast EIP-1559 txs on Base."""
+    checksum_asset = normalize_evm_checksum_address(asset_address, field_label="asset_address")
+    clean_rpc = str(rpc_url or DEFAULT_BASE_RPC_URL).strip()
+    if not clean_rpc:
+        raise ValueError("rpc_url cannot be empty")
+    if int(gas_limit_per_tx) < 21_000:
+        raise ValueError("gas_limit_per_tx must be >= 21000")
+
+    has_relayer_key = relayer_private_key is not None and (
+        len(relayer_private_key) > 0
+        if isinstance(relayer_private_key, (bytes, bytearray))
+        else bool(str(relayer_private_key).strip())
+    )
+    if not has_relayer_key:
+        if dry_run is False:
+            raise X402Error("relayer_private_key is required when dry_run=False.")
+        effective_dry_run = True
+    else:
+        effective_dry_run = bool(dry_run) if dry_run is not None else False
+
+    prepared: list[tuple[EIP3009SignedAuthorization, str]] = []
+    for v in vouchers:
+        verify_eip3009_authorization_signature(v)
+        v_contract = normalize_evm_checksum_address(
+            str(v.domain.get("verifyingContract") or checksum_asset),
+            field_label="verifyingContract",
+        )
+        if v_contract.lower() != checksum_asset.lower():
+            raise X402SecurityError(
+                f"Voucher verifyingContract ({v_contract}) does not match target asset_address ({checksum_asset})."
+            )
+        v_chain = int(v.domain.get("chainId", chain_id))
+        if v_chain != int(chain_id):
+            raise X402SecurityError(f"Voucher chainId ({v_chain}) does not match target chain_id ({chain_id}).")
+        calldata = encode_eip3009_transfer_with_authorization_calldata(v)
+        prepared.append((v, calldata))
+
+    from_addr = prepared[0][0].from_address if prepared else ""
+    to_addr = prepared[0][0].to_address if prepared else ""
+    total_atomic = sum(int(v.value_atomic) for v, _ in prepared)
+    total_usdc = round(total_atomic / float(USDC_ATOMIC_PER_UNIT), 6)
+
+    key_buf = bytearray()
+    try:
+        relayer_addr: str | None = None
+        if has_relayer_key:
+            if isinstance(relayer_private_key, (bytes, bytearray)):
+                key_buf.extend(relayer_private_key)
+            else:
+                clean_hex = str(relayer_private_key).strip()
+                if clean_hex.startswith(("0x", "0X")):
+                    clean_hex = clean_hex[2:]
+                if len(clean_hex) != 64:
+                    raise X402SecurityError("relayer_private_key must be a 32-byte hex string.")
+                key_buf.extend(bytes.fromhex(clean_hex))
+            if len(key_buf) != 32:
+                raise X402SecurityError("relayer_private_key must decode to 32 bytes.")
+            relayer_acct = Account.from_key(bytes(key_buf))
+            relayer_addr = str(relayer_acct.address)
+            del relayer_acct
+
+        if effective_dry_run or not prepared:
+            plan_items = tuple(
+                EIP3009RefundTxPlanItem(
+                    index=idx,
+                    to=checksum_asset,
+                    calldata=calldata,
+                    from_address=v.from_address,
+                    recipient_address=v.to_address,
+                    value_atomic=int(v.value_atomic),
+                    value_usdc=round(int(v.value_atomic) / float(USDC_ATOMIC_PER_UNIT), 6),
+                    valid_after=int(v.valid_after),
+                    valid_before=int(v.valid_before),
+                    nonce_hex=v.nonce_hex,
+                    tx_hash=None,
+                    relayer_nonce=None,
+                )
+                for idx, (v, calldata) in enumerate(prepared)
+            )
+            return EIP3009RefundBroadcastResult(
+                dry_run=effective_dry_run,
+                broadcasted=False,
+                rpc_url=clean_rpc,
+                chain_id=int(chain_id),
+                asset_address=checksum_asset,
+                from_address=from_addr,
+                to_address=to_addr,
+                voucher_count=len(plan_items),
+                total_refund_atomic=total_atomic,
+                total_refund_usdc=total_usdc,
+                relayer_address=relayer_addr,
+                tx_hashes=(),
+                transactions=plan_items,
+            )
+
+        assert relayer_addr is not None
+        tx_hashes: list[str] = []
+        broadcast_items: list[EIP3009RefundTxPlanItem] = []
+
+        async with httpx.AsyncClient(timeout=timeout_s, transport=transport) as client:
+            raw_nonce = await _json_rpc_call(
+                client,
+                clean_rpc,
+                method="eth_getTransactionCount",
+                params=[relayer_addr, "pending"],
+                req_id=1,
+            )
+            base_nonce = _parse_rpc_hex_quantity(raw_nonce, method="eth_getTransactionCount")
+
+            raw_gas_price = await _json_rpc_call(
+                client,
+                clean_rpc,
+                method="eth_gasPrice",
+                params=[],
+                req_id=2,
+            )
+            gas_price = _parse_rpc_hex_quantity(raw_gas_price, method="eth_gasPrice")
+
+            try:
+                raw_prio = await _json_rpc_call(
+                    client,
+                    clean_rpc,
+                    method="eth_maxPriorityFeePerGas",
+                    params=[],
+                    req_id=3,
+                )
+                priority_fee = _parse_rpc_hex_quantity(raw_prio, method="eth_maxPriorityFeePerGas")
+            except X402RPCError:
+                priority_fee = min(max(gas_price, 1_000), 1_000_000)
+
+            max_fee_per_gas = max(gas_price * 2 + priority_fee, priority_fee, 1_000)
+
+            for idx, (v, calldata) in enumerate(prepared):
+                tx_nonce = base_nonce + idx
+                tx_dict = {
+                    "type": 2,
+                    "chainId": int(chain_id),
+                    "nonce": tx_nonce,
+                    "to": checksum_asset,
+                    "value": 0,
+                    "gas": int(gas_limit_per_tx),
+                    "maxFeePerGas": int(max_fee_per_gas),
+                    "maxPriorityFeePerGas": int(priority_fee),
+                    "data": calldata,
+                }
+                signed_tx = Account.sign_transaction(tx_dict, bytes(key_buf))
+                raw_tx_obj = getattr(signed_tx, "raw_transaction", None)
+                if raw_tx_obj is None:
+                    raw_tx_obj = getattr(signed_tx, "rawTransaction")
+                raw_tx_hex = "0x" + bytes(raw_tx_obj).hex()
+                del signed_tx
+
+                send_res = await _json_rpc_call(
+                    client,
+                    clean_rpc,
+                    method="eth_sendRawTransaction",
+                    params=[raw_tx_hex],
+                    req_id=10 + idx,
+                )
+                tx_hash = str(send_res or "").strip()
+                if not tx_hash.startswith("0x"):
+                    raise X402RPCError(
+                        f"Base JSON-RPC (eth_sendRawTransaction) returned invalid tx hash: {send_res!r}"
+                    )
+                tx_hashes.append(tx_hash)
+                broadcast_items.append(
+                    EIP3009RefundTxPlanItem(
+                        index=idx,
+                        to=checksum_asset,
+                        calldata=calldata,
+                        from_address=v.from_address,
+                        recipient_address=v.to_address,
+                        value_atomic=int(v.value_atomic),
+                        value_usdc=round(int(v.value_atomic) / float(USDC_ATOMIC_PER_UNIT), 6),
+                        valid_after=int(v.valid_after),
+                        valid_before=int(v.valid_before),
+                        nonce_hex=v.nonce_hex,
+                        tx_hash=tx_hash,
+                        relayer_nonce=tx_nonce,
+                    )
+                )
+
+        return EIP3009RefundBroadcastResult(
+            dry_run=False,
+            broadcasted=True,
+            rpc_url=clean_rpc,
+            chain_id=int(chain_id),
+            asset_address=checksum_asset,
+            from_address=from_addr,
+            to_address=to_addr,
+            voucher_count=len(broadcast_items),
+            total_refund_atomic=total_atomic,
+            total_refund_usdc=total_usdc,
+            relayer_address=relayer_addr,
+            tx_hashes=tuple(tx_hashes),
+            transactions=tuple(broadcast_items),
+        )
+    finally:
+        secure_zero_buffer(key_buf)
+
+
+@dataclass(frozen=True)
 class X402SettlementReceipt:
     """Sanitized settlement outcome from an x402 HTTP exchange."""
 
     paid: bool
     settled_cost_usd: float
     settled_atomic: int
+    quoted_cost_usd: float = 0.0
+    quoted_atomic: int = 0
     network: str = ""
     asset: str = ""
     pay_to: str = ""
@@ -409,6 +1239,8 @@ class X402PaymentClient:
         self._reserve_floor_usd = float(reserve_floor_usd)
         self._cycle_id_getter = cycle_id_getter
         self._clock = clock
+        self.last_settlement: X402SettlementReceipt | None = None
+        self.settlement_seq: int = 0
 
     def bind_runtime_context(
         self,
@@ -672,10 +1504,13 @@ class X402PaymentClient:
                         break
 
         settled_usd = settled_atomic / float(USDC_ATOMIC_PER_UNIT)
+        quoted_usd = signed_auth.value_atomic / float(USDC_ATOMIC_PER_UNIT)
         return X402SettlementReceipt(
             paid=True,
             settled_cost_usd=settled_usd,
             settled_atomic=settled_atomic,
+            quoted_cost_usd=quoted_usd,
+            quoted_atomic=int(signed_auth.value_atomic),
             network=settled_network,
             asset=checksum_asset,
             pay_to=signed_auth.to_address,
@@ -751,10 +1586,13 @@ class X402PaymentClient:
                 if not isinstance(data, dict):
                     raise X402Error("x402 endpoint returned non-object JSON payload")
                 assert_no_silent_model_substitution(requested_model, str(data.get("model") or ""))
+                unpaid_receipt = X402SettlementReceipt(paid=False, settled_cost_usd=0.0, settled_atomic=0)
+                self.last_settlement = unpaid_receipt
+                self.settlement_seq += 1
                 return X402HttpResult(
                     status_code=200,
                     data=data,
-                    settlement=X402SettlementReceipt(paid=False, settled_cost_usd=0.0, settled_atomic=0),
+                    settlement=unpaid_receipt,
                 )
 
             if initial_resp.status_code != 402:
@@ -832,6 +1670,8 @@ class X402PaymentClient:
             settlement=settlement,
             model=resp_model_str or requested_model,
         )
+        self.last_settlement = settlement
+        self.settlement_seq += 1
         return X402HttpResult(
             status_code=paid_resp.status_code,
             data=data,
@@ -996,16 +1836,28 @@ __all__ = [
     "BASE_MAINNET_CAIP2",
     "BASE_MAINNET_CHAIN_ID",
     "BASE_NATIVE_USDC_ADDRESS",
+    "DEADMAN_VOUCHER_TTL_S",
     "DEFAULT_BASE_RPC_URL",
     "DEFAULT_MAX_PAYMENT_PER_CALL_USD",
     "DEFAULT_X402_ANTHROPIC_BASE_URL",
     "DEFAULT_X402_OPENAI_BASE_URL",
+    "EIP3009RefundBroadcastResult",
+    "EIP3009RefundTxPlanItem",
     "EIP3009SignedAuthorization",
     "EIP3009_TRANSFER_TYPES",
+    "EIP3009_TRANSFER_WITH_AUTHORIZATION_SELECTOR",
+    "EIP3009_TRANSFER_WITH_AUTHORIZATION_SIGNATURE",
     "ERC20_BALANCE_OF_SELECTOR",
+    "IMMEDIATE_HOMECOMING_VOUCHER_TTL_S",
     "OnchainUSDCBalance",
+    "USDCRefundVoucherBundle",
     "USDC_ATOMIC_PER_UNIT",
     "USDC_DECIMALS",
+    "USDC_REFUND_BINARY_DENOMINATIONS",
+    "USDC_REFUND_BINARY_TIERS",
+    "USDC_REFUND_BUNDLE_VERSION",
+    "USDC_REFUND_MIN_UNIT_ATOMIC",
+    "VALID_REFUND_BUNDLE_MODES",
     "X402Config",
     "X402Error",
     "X402HttpResult",
@@ -1013,16 +1865,23 @@ __all__ = [
     "X402ModelSubstitutionError",
     "X402PaymentClient",
     "X402RPCError",
+    "X402RefundExpiredError",
+    "X402RefundTimelockError",
     "X402SecurityError",
     "X402SettlementReceipt",
     "assert_no_silent_model_substitution",
+    "broadcast_eip3009_refund_vouchers",
+    "build_usdc_refund_voucher_bundle",
     "decode_x402_header_json",
+    "encode_eip3009_transfer_with_authorization_calldata",
     "encode_x402_header_json",
     "is_free_tier_model_name",
     "normalize_evm_checksum_address",
     "normalize_x402_network",
     "query_base_usdc_balance",
+    "select_refund_vouchers_for_balance",
     "sign_eip3009_transfer_with_authorization",
     "summarize_x402_receipts",
+    "verify_eip3009_authorization_signature",
     "x402_source_info",
 ]

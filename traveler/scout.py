@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import re
+import time
 from typing import Any
 
 from harness.config import DataPaths
@@ -111,6 +112,7 @@ class ScoutExecutionResult:
     halted_by_reserve_floor: bool = False
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    x402_tx_hashes: tuple[str, ...] = ()
 
     def to_tool_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -143,6 +145,7 @@ class ScoutRunner:
         max_scout_fetch_chars_per_url: int = 12000,
         max_scout_report_chars: int = 1500,
         clock: Callable[[], datetime] | None = None,
+        on_fetch: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.paths = paths
         self.scout_adapter = scout_adapter
@@ -154,6 +157,7 @@ class ScoutRunner:
         self.max_scout_fetch_chars_per_url = max(256, int(max_scout_fetch_chars_per_url))
         self.max_scout_report_chars = max(64, int(max_scout_report_chars))
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._on_fetch = on_fetch
 
     def _now(self) -> datetime:
         dt = self._clock()
@@ -300,6 +304,8 @@ class ScoutRunner:
         total_completion_tokens = 0
         halted_by_reserve_floor = False
         final_raw_report = ""
+        scout_tx_hashes: list[str] = []
+        x402_cli = getattr(self.scout_adapter, "x402_client", None)
 
         ledger = self._ledger_getter()
 
@@ -323,11 +329,16 @@ class ScoutRunner:
                 temperature=self.scout_adapter.spec.temperature,
             )
 
+            prev_seq = int(getattr(x402_cli, "settlement_seq", 0)) if x402_cli is not None else 0
             try:
                 resp = await self.scout_adapter.complete(req)
             except X402InsufficientBalanceError:
                 halted_by_reserve_floor = True
                 break
+            if x402_cli is not None and int(getattr(x402_cli, "settlement_seq", 0)) > prev_seq:
+                last_s = getattr(x402_cli, "last_settlement", None)
+                if last_s is not None and getattr(last_s, "tx_hash", ""):
+                    scout_tx_hashes.append(str(last_s.tx_hash))
 
             scout_turns += 1
             now_after = self._now()
@@ -416,6 +427,7 @@ class ScoutRunner:
             halted_by_reserve_floor=halted_by_reserve_floor,
             prompt_tokens=total_prompt_tokens,
             completion_tokens=total_completion_tokens,
+            x402_tx_hashes=tuple(scout_tx_hashes),
         )
 
     async def _execute_scout_tool_call(
@@ -463,19 +475,25 @@ class ScoutRunner:
             }
         self._assert_safe_url_or_path(url, check_observation_dirs=True)
 
+        t0 = time.perf_counter()
         try:
             res = await self.external_fetcher.fetch(url)
         except ExternalFetchError as exc:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             err_str = sanitize_untrusted_text(str(exc))
-            visited_urls.append(
-                {
-                    "url": sanitize_untrusted_text(url),
-                    "final_url": sanitize_untrusted_text(url),
-                    "status_code": None,
-                    "ok": False,
-                    "error": err_str,
-                }
-            )
+            err_entry = {
+                "url": sanitize_untrusted_text(url),
+                "final_url": sanitize_untrusted_text(url),
+                "status_code": None,
+                "redirects_followed": 0,
+                "bytes_read": 0,
+                "elapsed_ms": elapsed_ms,
+                "ok": False,
+                "error": err_str,
+            }
+            visited_urls.append(err_entry)
+            if self._on_fetch is not None:
+                self._on_fetch(err_entry)
             fetched_snippets.append(f"[{sanitize_untrusted_text(url)} -> FETCH ERROR] {err_str[:240]}")
             return {
                 "ok": False,
@@ -484,6 +502,7 @@ class ScoutRunner:
                 "message": err_str,
                 "_counted_fetch": True,
             }
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
         raw_text = sanitize_untrusted_text(str(res.get("text") or ""))
         char_truncated = bool(res.get("truncated", False)) or (len(raw_text) > self.max_scout_fetch_chars_per_url)
@@ -493,16 +512,21 @@ class ScoutRunner:
         safe_final_url = sanitize_untrusted_text(str(res.get("final_url") or safe_req_url))
         status_code = int(res["status_code"])
         ok_flag = bool(res["ok"])
+        redirects_hops = int(res.get("redirects_followed", 0))
+        bytes_read = int(res.get("bytes_read", 0))
 
-        visited_urls.append(
-            {
-                "url": safe_req_url,
-                "final_url": safe_final_url,
-                "status_code": status_code,
-                "redirects_followed": int(res.get("redirects_followed", 0)),
-                "ok": ok_flag,
-            }
-        )
+        ok_entry = {
+            "url": safe_req_url,
+            "final_url": safe_final_url,
+            "status_code": status_code,
+            "redirects_followed": redirects_hops,
+            "bytes_read": bytes_read,
+            "elapsed_ms": elapsed_ms,
+            "ok": ok_flag,
+        }
+        visited_urls.append(ok_entry)
+        if self._on_fetch is not None:
+            self._on_fetch(ok_entry)
         snippet_preview = " ".join(clipped_for_scout.split())[:280]
         fetched_snippets.append(f"[{safe_final_url} -> HTTP {status_code}] {snippet_preview}")
 

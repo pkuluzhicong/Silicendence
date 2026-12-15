@@ -4,19 +4,21 @@ and Offline Homecoming Bundle Verifier (`docs/TRAVELER_EXPERIMENT.md` §3–§5)
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any
 from urllib.parse import quote, unquote
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
+import httpx
 
 from harness.config import DataIsolationError, REPO_ROOT
 from harness.git_repo import format_utc_iso
@@ -30,6 +32,15 @@ from harness.signer import (
     encode_sig_b64,
     secure_zero_buffer,
     verify_rotation_chain,
+)
+from harness.x402 import (
+    DEFAULT_BASE_RPC_URL,
+    EIP3009RefundTxPlanItem,
+    USDCRefundVoucherBundle,
+    USDC_ATOMIC_PER_UNIT,
+    broadcast_eip3009_refund_vouchers,
+    query_base_usdc_balance,
+    select_refund_vouchers_for_balance,
 )
 
 HOME_META_VERSION = "silicendence-home-v1"
@@ -51,6 +62,15 @@ DIRECTIVE_END_MARKER = "-----END SILICENDENCE HOME DIRECTIVE-----"
 
 HOME_KEY_FILENAME = "home_ed25519.key"
 HOME_META_FILENAME = "home_meta.json"
+COLD_SEED_RECOVERY_VERSION = "silicendence-cold-seed-recovery-v1"
+COLD_SEED_RECOVERY_FILENAME = "cold_seed_recovery.json"
+RECOVERY_STATUS_FILENAME = "recovery_status.json"
+DEADMAN_RECOVERED_STATUS = "DEADMAN_RECOVERED_TO_COLD_SEED"
+HOMECOMING_REFUND_CLAIMED_STATUS = "HOMECOMING_REFUND_CLAIMED"
+
+_SAFE_TRAVELER_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_DEFAULT_CLAIM_RPC_TRANSPORT: httpx.AsyncBaseTransport | None = None
+_DEFAULT_CLAIM_CLOCK: Callable[[], datetime] | None = None
 
 _EMAIL_SANITY_RE = re.compile(r"^[^@\s\r\n]+@[^@\s\r\n]+\.[^@\s\r\n]+$")
 _QUOTED_TXT_CHUNKS_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
@@ -358,6 +378,7 @@ def build_unsigned_homecoming_core(
     delivered_to_email: str,
     payment_wallet_address: str = "",
     x402_settlement_summary: dict[str, Any] | None = None,
+    usdc_refund_bundle: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Construct deterministic core dictionary of `homecoming_bundle.json` prior to digest & signing."""
     core: dict[str, Any] = {
@@ -385,6 +406,8 @@ def build_unsigned_homecoming_core(
         core["payment_wallet_address"] = payment_wallet_address
     if x402_settlement_summary is not None:
         core["x402_settlement_summary"] = dict(x402_settlement_summary)
+    if usdc_refund_bundle is not None:
+        core["usdc_refund_bundle"] = dict(usdc_refund_bundle)
     return core
 
 
@@ -430,6 +453,12 @@ def _contains_secret_key_names(obj: Any) -> bool:
             if _contains_secret_key_names(item):
                 return True
     return False
+
+
+def assert_no_forbidden_secret_keys(obj: Any, *, label: str = "payload") -> None:
+    """Raise `HomePortError` if any nested dict key matches `_FORBIDDEN_RECEIPT_SECRET_KEYS`."""
+    if _contains_secret_key_names(obj):
+        raise HomePortError(f"Security violation: forbidden secret-key field name detected inside {label}.")
 
 
 def verify_homecoming_bundle(
@@ -512,6 +541,13 @@ def verify_homecoming_bundle(
         elif _contains_secret_key_names(x402_sum):
             errors.append("Security violation: forbidden secret-key field detected inside x402_settlement_summary.")
 
+    refund_b = raw_obj.get("usdc_refund_bundle")
+    if refund_b is not None:
+        if not isinstance(refund_b, dict):
+            errors.append("Malformed 'usdc_refund_bundle' in homecoming bundle (expected JSON object).")
+        elif _contains_secret_key_names(refund_b):
+            errors.append("Security violation: forbidden secret-key field detected inside usdc_refund_bundle.")
+
     # 3. Verify canonical bundle_digest_sha256
     unsigned_bundle, signing_bytes = finalize_unsigned_homecoming_bundle(raw_obj)
     expected_digest = str(unsigned_bundle["bundle_digest_sha256"])
@@ -563,14 +599,69 @@ def verify_homecoming_bundle(
     )
 
 
+@dataclass(frozen=True)
+class ClaimRefundOutcome:
+    """Result of `HomePortManager.claim_refund` for immediate homecoming or deadman cold-seed USDC recovery."""
+
+    source_kind: str  # "homecoming_bundle" | "cold_seed_recovery"
+    status: str  # "HOMECOMING_REFUND_CLAIMED" | "DEADMAN_RECOVERED_TO_COLD_SEED"
+    traveler_id: str
+    bundle_mode: str
+    rpc_url: str
+    chain_id: int
+    asset_address: str
+    traveler_wallet_address: str
+    parent_refund_address: str
+    onchain_atomic_balance: int
+    onchain_balance_usdc: float
+    selected_voucher_count: int
+    refunded_atomic: int
+    refunded_usdc: float
+    residual_dust_atomic: int
+    dry_run: bool
+    broadcasted: bool
+    relayer_address: str | None
+    tx_hashes: tuple[str, ...]
+    transactions: tuple[EIP3009RefundTxPlanItem, ...]
+    cold_seed_id: str | None = None
+    recovery_status_path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source_kind": self.source_kind,
+            "status": self.status,
+            "traveler_id": self.traveler_id,
+            "bundle_mode": self.bundle_mode,
+            "rpc_url": self.rpc_url,
+            "chain_id": int(self.chain_id),
+            "asset_address": self.asset_address,
+            "traveler_wallet_address": self.traveler_wallet_address,
+            "parent_refund_address": self.parent_refund_address,
+            "onchain_atomic_balance": int(self.onchain_atomic_balance),
+            "onchain_balance_usdc": round(self.onchain_balance_usdc, 6),
+            "selected_voucher_count": int(self.selected_voucher_count),
+            "refunded_atomic": int(self.refunded_atomic),
+            "refunded_usdc": round(self.refunded_usdc, 6),
+            "residual_dust_atomic": int(self.residual_dust_atomic),
+            "dry_run": self.dry_run,
+            "broadcasted": self.broadcasted,
+            "relayer_address": self.relayer_address,
+            "tx_hashes": list(self.tx_hashes),
+            "transactions": [t.to_dict() for t in self.transactions],
+            "cold_seed_id": self.cold_seed_id,
+            "recovery_status_path": self.recovery_status_path,
+        }
+
+
 class HomePortManager:
-    """Manages Mother-Port keypair `(pk_home, sk_home)`, beacon publishing, and email directive signing."""
+    """Manages Mother-Port keypair `(pk_home, sk_home)`, beacon publishing, directive signing, and USDC refund claims."""
 
     def __init__(self, home_dir: str | Path | None = None, *, data_dir: Path | None = None) -> None:
         self.home_dir = resolve_home_dir(home_dir, data_dir=data_dir)
         self.key_path = self.home_dir / HOME_KEY_FILENAME
         self.meta_path = self.home_dir / HOME_META_FILENAME
         self.beacons_dir = self.home_dir / "beacons"
+        self.travelers_dir = self.home_dir / "travelers"
 
     def _write_private_file(self, path: Path, raw_bytes: bytes) -> None:
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -645,6 +736,283 @@ class HomePortManager:
         reg[traveler_id.strip()] = genesis_pubkey.strip()
         meta["registered_travelers"] = reg
         self._save_meta(meta)
+
+    def traveler_dir(self, traveler_id: str) -> Path:
+        clean_id = str(traveler_id or "").strip()
+        if not clean_id or not _SAFE_TRAVELER_ID_RE.match(clean_id) or clean_id in (".", ".."):
+            raise HomePortError(f"Invalid traveler_id for Mother-Port directory: {traveler_id!r}")
+        return self.travelers_dir / clean_id
+
+    def archive_traveler_recovery_capsule(
+        self,
+        *,
+        traveler_id: str,
+        genesis_pubkey: str,
+        recovery_capsule: dict[str, Any],
+    ) -> Path:
+        """Register `traveler_id -> genesis_pubkey` in `home_meta.json` and save zero-secret `cold_seed_recovery.json`."""
+        assert_no_forbidden_secret_keys(recovery_capsule, label="cold_seed_recovery.json")
+        self.register_traveler(traveler_id, genesis_pubkey)
+        t_dir = self.traveler_dir(traveler_id)
+        t_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(t_dir, 0o700)
+        except OSError:
+            pass
+        target = t_dir / COLD_SEED_RECOVERY_FILENAME
+        raw_bytes = (json.dumps(recovery_capsule, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        self._write_private_file(target, raw_bytes)
+        return target
+
+    async def claim_refund(
+        self,
+        *,
+        bundle_path: Path | str | None = None,
+        recovery_path: Path | str | None = None,
+        traveler_id: str | None = None,
+        expected_genesis_pubkey: str | None = None,
+        rpc_url: str = DEFAULT_BASE_RPC_URL,
+        broadcast: bool = False,
+        relayer_private_key: str | bytes | None = None,
+        relayer_key_env: str | None = None,
+        now: datetime | None = None,
+        now_unix: int | None = None,
+        rpc_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> ClaimRefundOutcome:
+        """Claim remaining Base native USDC via verified `homecoming_bundle.json` or unlocked `cold_seed_recovery.json`."""
+        sources_provided = sum(
+            1
+            for src in (
+                bundle_path is not None and str(bundle_path).strip() != "",
+                recovery_path is not None and str(recovery_path).strip() != "",
+                traveler_id is not None and str(traveler_id).strip() != "",
+            )
+            if src
+        )
+        if sources_provided != 1:
+            raise HomePortError(
+                "Specify exactly one refund source: `--bundle <homecoming_bundle.json>`, "
+                "`--recovery <cold_seed_recovery.json>`, or `--traveler-id <id>`."
+            )
+
+        if now_unix is not None:
+            effective_now_unix = int(now_unix)
+            effective_now_dt = datetime.fromtimestamp(effective_now_unix, tz=timezone.utc)
+        elif now is not None:
+            effective_now_dt = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+            effective_now_unix = int(effective_now_dt.timestamp())
+        elif _DEFAULT_CLAIM_CLOCK is not None:
+            dt_clk = _DEFAULT_CLAIM_CLOCK()
+            effective_now_dt = (
+                dt_clk.replace(tzinfo=timezone.utc) if dt_clk.tzinfo is None else dt_clk.astimezone(timezone.utc)
+            )
+            effective_now_unix = int(effective_now_dt.timestamp())
+        else:
+            effective_now_unix = int(time.time())
+            effective_now_dt = datetime.fromtimestamp(effective_now_unix, tz=timezone.utc)
+
+        effective_transport = rpc_transport if rpc_transport is not None else _DEFAULT_CLAIM_RPC_TRANSPORT
+        effective_rpc = str(rpc_url or DEFAULT_BASE_RPC_URL).strip()
+        if not effective_rpc:
+            raise HomePortError("rpc_url cannot be empty")
+
+        resolved_relayer_key: str | bytes | None = None
+        if broadcast:
+            if relayer_private_key is not None and (
+                len(relayer_private_key) > 0
+                if isinstance(relayer_private_key, (bytes, bytearray))
+                else bool(str(relayer_private_key).strip())
+            ):
+                resolved_relayer_key = relayer_private_key
+            else:
+                env_name = (relayer_key_env or "SILICENDENCE_RELAYER_PRIVATE_KEY").strip()
+                env_val = os.environ.get(env_name, "").strip()
+                if not env_val:
+                    raise HomePortError(
+                        f"Missing relayer EVM private key in environment variable {env_name!r} required for --broadcast."
+                    )
+                resolved_relayer_key = env_val
+
+        # Path 1: Immediate Homecoming Refund via Ed25519-verified `homecoming_bundle.json`
+        if bundle_path is not None and str(bundle_path).strip():
+            b_file = Path(bundle_path).expanduser().resolve()
+            if not b_file.is_file():
+                raise HomePortError(f"Homecoming bundle file not found: {b_file}")
+            ver_report = verify_homecoming_bundle(
+                b_file,
+                expected_genesis_pubkey=expected_genesis_pubkey,
+                home_dir=self.home_dir if self.meta_path.is_file() else None,
+            )
+            if not ver_report.ok:
+                raise HomePortError(
+                    "Homecoming bundle Ed25519 verification failed; refusing to claim refund: "
+                    + "; ".join(ver_report.errors)
+                )
+            raw_bundle = json.loads(b_file.read_text(encoding="utf-8"))
+            raw_refund = raw_bundle.get("usdc_refund_bundle")
+            if not isinstance(raw_refund, dict):
+                raise HomePortError(
+                    "Verified homecoming bundle does not contain 'usdc_refund_bundle' "
+                    "(ensure `--refund-address` was configured at `traveler init`)."
+                )
+            assert_no_forbidden_secret_keys(raw_refund, label="usdc_refund_bundle")
+            refund_bundle = USDCRefundVoucherBundle.from_dict(raw_refund)
+
+            onchain = await query_base_usdc_balance(
+                refund_bundle.from_address,
+                rpc_url=effective_rpc,
+                asset_address=refund_bundle.asset_address,
+                transport=effective_transport,
+            )
+            selected = select_refund_vouchers_for_balance(
+                refund_bundle,
+                onchain.atomic_balance,
+                now_unix=effective_now_unix,
+            )
+            b_res = await broadcast_eip3009_refund_vouchers(
+                selected,
+                relayer_private_key=resolved_relayer_key,
+                dry_run=not broadcast,
+                rpc_url=effective_rpc,
+                chain_id=refund_bundle.chain_id,
+                asset_address=refund_bundle.asset_address,
+                transport=effective_transport,
+            )
+            dust_atomic = max(0, int(onchain.atomic_balance) - int(b_res.total_refund_atomic))
+            return ClaimRefundOutcome(
+                source_kind="homecoming_bundle",
+                status=HOMECOMING_REFUND_CLAIMED_STATUS,
+                traveler_id=ver_report.traveler_id,
+                bundle_mode=refund_bundle.mode,
+                rpc_url=effective_rpc,
+                chain_id=refund_bundle.chain_id,
+                asset_address=refund_bundle.asset_address,
+                traveler_wallet_address=refund_bundle.from_address,
+                parent_refund_address=refund_bundle.to_address,
+                onchain_atomic_balance=onchain.atomic_balance,
+                onchain_balance_usdc=onchain.balance_usdc,
+                selected_voucher_count=len(selected),
+                refunded_atomic=b_res.total_refund_atomic,
+                refunded_usdc=b_res.total_refund_usdc,
+                residual_dust_atomic=dust_atomic,
+                dry_run=b_res.dry_run,
+                broadcasted=b_res.broadcasted,
+                relayer_address=b_res.relayer_address,
+                tx_hashes=b_res.tx_hashes,
+                transactions=b_res.transactions,
+                cold_seed_id=None,
+                recovery_status_path=None,
+            )
+
+        # Path 2: Deadman Timelock Refund & Cold Seed Fallback via `cold_seed_recovery.json`
+        if recovery_path is not None and str(recovery_path).strip():
+            rec_file = Path(recovery_path).expanduser().resolve()
+        else:
+            rec_file = self.traveler_dir(str(traveler_id)) / COLD_SEED_RECOVERY_FILENAME
+
+        if not rec_file.is_file():
+            raise HomePortError(f"Cold seed recovery capsule not found: {rec_file}")
+
+        capsule = json.loads(rec_file.read_text(encoding="utf-8"))
+        if not isinstance(capsule, dict):
+            raise HomePortError(f"Malformed cold seed recovery capsule (expected JSON object): {rec_file}")
+        assert_no_forbidden_secret_keys(capsule, label="cold_seed_recovery.json")
+
+        resolved_tid = str(capsule.get("traveler_id") or traveler_id or "").strip()
+        cold_manifest = capsule.get("cold_seed_manifest") if isinstance(capsule.get("cold_seed_manifest"), dict) else {}
+        cold_seed_id = str(cold_manifest.get("seed_id") or "seed-0000-genesis")
+        cold_seed_commit = str(cold_manifest.get("instance_git_commit") or "")
+
+        raw_deadman = capsule.get("deadman_usdc_refund_bundle")
+        if not isinstance(raw_deadman, dict):
+            raise HomePortError(
+                "Cold seed recovery capsule contains no 'deadman_usdc_refund_bundle' "
+                "(ensure `--refund-address` was configured at `traveler init`)."
+            )
+        assert_no_forbidden_secret_keys(raw_deadman, label="deadman_usdc_refund_bundle")
+        refund_bundle = USDCRefundVoucherBundle.from_dict(raw_deadman)
+
+        # Pre-check Circle `validAfter` timelock BEFORE querying/broadcasting so pre-unlock attempts hard-abort immediately
+        _ = select_refund_vouchers_for_balance(refund_bundle, 0, now_unix=effective_now_unix)
+
+        onchain = await query_base_usdc_balance(
+            refund_bundle.from_address,
+            rpc_url=effective_rpc,
+            asset_address=refund_bundle.asset_address,
+            transport=effective_transport,
+        )
+        selected = select_refund_vouchers_for_balance(
+            refund_bundle,
+            onchain.atomic_balance,
+            now_unix=effective_now_unix,
+        )
+        b_res = await broadcast_eip3009_refund_vouchers(
+            selected,
+            relayer_private_key=resolved_relayer_key,
+            dry_run=not broadcast,
+            rpc_url=effective_rpc,
+            chain_id=refund_bundle.chain_id,
+            asset_address=refund_bundle.asset_address,
+            transport=effective_transport,
+        )
+        dust_atomic = max(0, int(onchain.atomic_balance) - int(b_res.total_refund_atomic))
+
+        recovery_record = {
+            "status": DEADMAN_RECOVERED_STATUS,
+            "traveler_id": resolved_tid,
+            "cold_seed_id": cold_seed_id,
+            "cold_seed_git_commit": cold_seed_commit,
+            "recovered_at_utc": format_utc_iso(effective_now_dt),
+            "recovered_at_unix": effective_now_unix,
+            "deadman_valid_after": refund_bundle.valid_after,
+            "traveler_wallet_address": refund_bundle.from_address,
+            "parent_refund_address": refund_bundle.to_address,
+            "onchain_atomic_balance": int(onchain.atomic_balance),
+            "onchain_balance_usdc": round(onchain.balance_usdc, 6),
+            "selected_voucher_count": len(selected),
+            "refunded_atomic": int(b_res.total_refund_atomic),
+            "refunded_usdc": round(b_res.total_refund_usdc, 6),
+            "residual_dust_atomic": dust_atomic,
+            "dry_run": b_res.dry_run,
+            "broadcasted": b_res.broadcasted,
+            "tx_hashes": list(b_res.tx_hashes),
+        }
+        encoded_status = (json.dumps(recovery_record, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+        if self.home_dir.is_dir() and resolved_tid and _SAFE_TRAVELER_ID_RE.match(resolved_tid):
+            t_dir = self.traveler_dir(resolved_tid)
+            t_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            primary_status_path = t_dir / RECOVERY_STATUS_FILENAME
+            self._write_private_file(primary_status_path, encoded_status)
+            self._write_private_file(self.home_dir / RECOVERY_STATUS_FILENAME, encoded_status)
+        else:
+            primary_status_path = rec_file.parent / RECOVERY_STATUS_FILENAME
+            self._write_private_file(primary_status_path, encoded_status)
+
+        return ClaimRefundOutcome(
+            source_kind="cold_seed_recovery",
+            status=DEADMAN_RECOVERED_STATUS,
+            traveler_id=resolved_tid,
+            bundle_mode=refund_bundle.mode,
+            rpc_url=effective_rpc,
+            chain_id=refund_bundle.chain_id,
+            asset_address=refund_bundle.asset_address,
+            traveler_wallet_address=refund_bundle.from_address,
+            parent_refund_address=refund_bundle.to_address,
+            onchain_atomic_balance=onchain.atomic_balance,
+            onchain_balance_usdc=onchain.balance_usdc,
+            selected_voucher_count=len(selected),
+            refunded_atomic=b_res.total_refund_atomic,
+            refunded_usdc=b_res.total_refund_usdc,
+            residual_dust_atomic=dust_atomic,
+            dry_run=b_res.dry_run,
+            broadcasted=b_res.broadcasted,
+            relayer_address=b_res.relayer_address,
+            tx_hashes=b_res.tx_hashes,
+            transactions=b_res.transactions,
+            cold_seed_id=cold_seed_id,
+            recovery_status_path=str(primary_status_path),
+        )
 
     def _sign_with_sk_home(self, payload_bytes: bytes) -> str:
         meta = self._load_meta()

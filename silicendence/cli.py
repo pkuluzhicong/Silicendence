@@ -38,7 +38,13 @@ from harness.signer import (
     test_entropy_diagnostic,
 )
 from harness.vault_store import VALID_SOURCE_TYPES, VaultError, VaultIngester, VaultReader
-from harness.x402 import X402Config, X402Error, query_base_usdc_balance, summarize_x402_receipts
+from harness.x402 import (
+    DEFAULT_BASE_RPC_URL,
+    X402Config,
+    X402Error,
+    query_base_usdc_balance,
+    summarize_x402_receipts,
+)
 from lineage.migration import MigrationError, run_shadow_sleep, run_spare_drill
 from traveler.home import (
     VALID_BEACON_SIGNALS,
@@ -320,6 +326,55 @@ def build_parser() -> argparse.ArgumentParser:
     )
     h_ver_p.add_argument("--json", action="store_true", dest="as_json", help="Emit verification verdict as JSON.")
 
+    h_claim_p = home_sub.add_parser(
+        "claim-refund",
+        parents=[home_dir_parent],
+        help=(
+            "Claim remaining Base native USDC via Ed25519-verified `homecoming_bundle.json` (immediate validAfter=0) "
+            "or unlocked `cold_seed_recovery.json` (deadman timelock + cold-seed recovery status)."
+        ),
+    )
+    claim_src = h_claim_p.add_mutually_exclusive_group(required=True)
+    claim_src.add_argument("--bundle", default=None, help="Path to Ed25519-signed homecoming_bundle.json.")
+    claim_src.add_argument("--recovery", default=None, help="Path to zero-secret cold_seed_recovery.json.")
+    claim_src.add_argument(
+        "--traveler-id",
+        default=None,
+        help="Traveler ID archived under `<home-dir>/travelers/<id>/cold_seed_recovery.json`.",
+    )
+    h_claim_p.add_argument(
+        "--expected-genesis-pubkey",
+        default=None,
+        help="Optional `pk_traveler_0` override when verifying `--bundle`.",
+    )
+    h_claim_p.add_argument(
+        "--rpc-url",
+        default=DEFAULT_BASE_RPC_URL,
+        help=f"Base JSON-RPC endpoint URL (default: {DEFAULT_BASE_RPC_URL}).",
+    )
+    h_claim_p.add_argument(
+        "--broadcast",
+        action="store_true",
+        help="Sign and broadcast EIP-1559 `USDC.transferWithAuthorization` transaction(s) via `--rpc-url`.",
+    )
+    h_claim_p.add_argument(
+        "--relayer-key-env",
+        default="SILICENDENCE_RELAYER_PRIVATE_KEY",
+        help="Environment variable holding relayer EVM private key for Base ETH Gas (default: SILICENDENCE_RELAYER_PRIVATE_KEY).",
+    )
+    h_claim_p.add_argument(
+        "--now-unix",
+        type=int,
+        default=None,
+        help="Optional UNIX timestamp override for deterministic timelock evaluation.",
+    )
+    h_claim_p.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit refund plan / broadcast receipt as JSON.",
+    )
+
     # 11. silicendence traveler {test-entropy,init,run,rotate-key,status}
     data_dir_parent = argparse.ArgumentParser(add_help=False)
     data_dir_parent.add_argument(
@@ -445,6 +500,39 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable automatic seeding of Genesis Temperament Card & Open-World Feed Compass into `vault/`.",
     )
+    t_init_p.add_argument(
+        "--refund-address",
+        dest="refund_address",
+        default=None,
+        help="Optional Mother-Port EIP-55 EVM address (`0x...`) for immediate homecoming & deadman Base USDC refunds.",
+    )
+    t_init_p.add_argument(
+        "--deadman-grace-s",
+        dest="deadman_grace_s",
+        type=int,
+        default=1800,
+        help="Grace seconds after `return_deadline_utc` before deadman USDC refund vouchers unlock (default: 1800, >= 60).",
+    )
+    t_init_p.add_argument(
+        "--home-dir",
+        dest="home_dir",
+        default=None,
+        help="Optional Mother-Port directory to auto-register `pk_0` and archive zero-secret `cold_seed_recovery.json`.",
+    )
+    t_init_p.add_argument(
+        "--min-sleep-s",
+        dest="min_sleep_s",
+        type=int,
+        default=None,
+        help="Override `min_sleep_duration_s` in `config.yaml` (e.g. 300 for short-interval trial runs).",
+    )
+    t_init_p.add_argument(
+        "--max-sleep-s",
+        dest="max_sleep_s",
+        type=int,
+        default=None,
+        help="Override `max_sleep_duration_s` in `config.yaml` (e.g. 600 for short-interval trial runs).",
+    )
     t_init_p.add_argument("--json", action="store_true", dest="as_json", help="Emit initialization receipt as JSON.")
 
     t_run_p = traveler_sub.add_parser(
@@ -468,6 +556,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Maximum steps before exiting (default: None, run until ARCHIVED).",
+    )
+    t_run_p.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Stream real-time sanitized diagnostic telemetry to stderr and `instance/logs/traveler-verbose.log`.",
     )
     t_run_p.add_argument("--mock", action="store_true", help="Use offline deterministic MockLLMAdapter.")
 
@@ -1014,6 +1108,54 @@ def _cmd_home(args: argparse.Namespace) -> int:
         print(block)
         return 0
 
+    if args.home_cmd == "claim-refund":
+        outcome = _run_async(
+            mgr.claim_refund(
+                bundle_path=Path(args.bundle) if args.bundle else None,
+                recovery_path=Path(args.recovery) if args.recovery else None,
+                traveler_id=args.traveler_id,
+                expected_genesis_pubkey=args.expected_genesis_pubkey,
+                rpc_url=args.rpc_url,
+                broadcast=bool(args.broadcast),
+                relayer_key_env=args.relayer_key_env,
+                now_unix=args.now_unix,
+            )
+        )
+        if args.as_json:
+            print(json.dumps(outcome.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            mode_tag = "BROADCASTED ON-CHAIN" if outcome.broadcasted else "DRY-RUN CALLDATA PLAN"
+            print(f"Mother-Port USDC Refund [{mode_tag}] — {outcome.traveler_id} ({outcome.status})")
+            print(f"  Source / Bundle Mode : {outcome.source_kind} ({outcome.bundle_mode})")
+            print(f"  Traveler Wallet      : {outcome.traveler_wallet_address}")
+            print(f"  Parent Refund To     : {outcome.parent_refund_address}")
+            print(
+                f"  On-Chain Balance     : {outcome.onchain_balance_usdc:.6f} USDC "
+                f"({outcome.onchain_atomic_balance} atomic)"
+            )
+            print(
+                f"  Matched Refund       : {outcome.refunded_usdc:.6f} USDC "
+                f"({outcome.refunded_atomic} atomic across {outcome.selected_voucher_count} voucher(s), "
+                f"residual_dust={outcome.residual_dust_atomic} atomic)"
+            )
+            if outcome.cold_seed_id:
+                print(
+                    f"  Cold Seed Recovery   : {outcome.cold_seed_id} "
+                    f"(status_file={outcome.recovery_status_path})"
+                )
+            for tx in outcome.transactions:
+                if tx.tx_hash:
+                    print(
+                        f"  [tx #{tx.index}] value={tx.value_usdc:.6f} USDC ({tx.value_atomic} atomic) "
+                        f"tx_hash={tx.tx_hash}"
+                    )
+                else:
+                    print(
+                        f"  [plan #{tx.index}] to={tx.to} value={tx.value_usdc:.6f} USDC "
+                        f"({tx.value_atomic} atomic) calldata={tx.calldata}"
+                    )
+        return 0
+
     return 1
 
 
@@ -1065,6 +1207,11 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             return_deadline_utc=args.return_deadline,
             homing_reserve_floor_usd=args.homing_reserve_floor,
             dropoff_url=args.dropoff_url,
+            parent_refund_address=args.refund_address,
+            deadman_grace_s=args.deadman_grace_s,
+            home_dir=args.home_dir,
+            min_sleep_duration_s=args.min_sleep_s,
+            max_sleep_duration_s=args.max_sleep_s,
             runtime_config=rt_cfg,
             use_x402=bool(args.x402),
             initial_wakeup_utc=args.wake_at,
@@ -1089,6 +1236,12 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                         "payment_wallet_address": receipt.payment_wallet_address,
                         "payment_network": receipt.payment_network,
                         "payment_asset": receipt.payment_asset,
+                        "parent_refund_address": charter.parent_refund_address,
+                        "deadman_grace_s": charter.deadman_grace_s,
+                        "cold_seed_id": info.get("cold_seed_id"),
+                        "cold_seed_path": info.get("cold_seed_path"),
+                        "cold_seed_recovery_path": info.get("cold_seed_recovery_path"),
+                        "home_recovery_path": info.get("home_recovery_path"),
                         "persona_seed_hex": receipt.persona_seed_hex,
                         "temperament_derivation": info.get("temperament_derivation"),
                         "temperament_prototype_id": info.get("temperament_prototype_id"),
@@ -1110,6 +1263,15 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                 f"({receipt.payment_network})"
             )
             print(f"  Mother-Port (pk_home)     : {charter.pk_home}")
+            if charter.parent_refund_address:
+                print(
+                    f"  USDC Refund Target        : {charter.parent_refund_address} "
+                    f"(deadman_grace_s={charter.deadman_grace_s}s)"
+                )
+            if info.get("cold_seed_path"):
+                print(f"  Genesis Cold Seed         : {info['cold_seed_path']}")
+            if info.get("home_recovery_path"):
+                print(f"  Home Recovery Capsule     : {info['home_recovery_path']}")
             print(
                 f"  Entropy Source            : rtl_sdr_used={receipt.entropy_receipt.rtl_sdr_used}, "
                 f"hwrng_detected={receipt.entropy_receipt.hwrng_detected}, "
@@ -1330,6 +1492,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             primary_adapter=primary,
             mirror_adapter=mirror,
             scout_adapter=scout,
+            verbose=bool(args.verbose),
         )
         if args.once:
             step = _run_async(runner.run_step(respect_schedule=bool(args.respect_schedule)))

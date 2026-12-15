@@ -16,7 +16,9 @@ import random
 import re
 import signal
 import subprocess
+import sys
 from typing import Any
+from eth_utils import is_address, to_checksum_address
 import httpx
 import yaml
 
@@ -65,8 +67,19 @@ from harness.signer import (
     load_genesis_receipt,
     sign_detached_payload,
 )
-from harness.somatic import SomaticReadings
-from harness.x402 import query_base_usdc_balance, summarize_x402_receipts
+from harness.somatic import SomaticReadings, format_human_duration
+from harness.x402 import (
+    USDC_ATOMIC_PER_UNIT,
+    USDCRefundVoucherBundle,
+    X402SettlementReceipt,
+    ZERO_EVM_ADDRESS,
+    build_usdc_refund_voucher_bundle,
+    normalize_evm_checksum_address,
+    normalize_x402_network,
+    query_base_usdc_balance,
+    summarize_x402_receipts,
+)
+from lineage.cold_seed import ColdSeedManifest, sha256_bytes, sha256_file, write_cold_seed_manifest
 from harness.vault_store import (
     KeystoreIsolationError,
     ObservationIsolationError,
@@ -80,11 +93,15 @@ from harness.vault_store import (
     assert_not_inside_vault,
     references_isolated_observation_dir,
 )
-from traveler.beacon import DEFAULT_CLOUDFLARE_DOH_URL, BeaconPoller
+from traveler.beacon import DEFAULT_CLOUDFLARE_DOH_URL, BeaconPollOutcome, BeaconPoller
 from traveler.genesis import seed_traveler_genesis_pack
 from traveler.home import (
+    COLD_SEED_RECOVERY_VERSION,
+    HomePortManager,
+    assert_no_forbidden_secret_keys,
     build_unsigned_homecoming_core,
     finalize_unsigned_homecoming_bundle,
+    resolve_home_dir,
     validate_email_address,
 )
 from traveler.mail import (
@@ -147,6 +164,16 @@ class TravelerCharter:
     homing_reserve_floor_usd: float
     initial_beacon_sources: tuple[str, ...] = ()
     initial_dropoff_url: str | None = None
+    parent_refund_address: str = ""
+    deadman_grace_s: int = 1800
+
+    def __post_init__(self) -> None:
+        raw_refund = str(self.parent_refund_address or "").strip()
+        if not raw_refund:
+            if self.parent_refund_address != "":
+                object.__setattr__(self, "parent_refund_address", "")
+        elif is_address(raw_refund) and str(to_checksum_address(raw_refund)).lower() != ZERO_EVM_ADDRESS:
+            object.__setattr__(self, "parent_refund_address", str(to_checksum_address(raw_refund)))
 
     def validate(self, *, sleep_reserve_floor_usd: float | None = None) -> None:
         if not self.traveler_id.strip():
@@ -164,6 +191,10 @@ class TravelerCharter:
                 f"homing_reserve_floor_usd ({self.homing_reserve_floor_usd:.4f}) must strictly exceed "
                 f"sleep_reserve_floor_usd ({sleep_reserve_floor_usd:.4f}) to guarantee return-ticket fuel."
             )
+        if self.parent_refund_address:
+            _ = normalize_evm_checksum_address(self.parent_refund_address, field_label="parent_refund_address")
+        if int(self.deadman_grace_s) < 60:
+            raise ValueError(f"deadman_grace_s must be >= 60 seconds (got {self.deadman_grace_s})")
 
     def render_immutable_header(self) -> str:
         """Render byte-constant Departure Charter Header (zero dynamic fields, zero mutable runtime values)."""
@@ -181,6 +212,9 @@ class TravelerCharter:
         ]
         if self.initial_dropoff_url:
             lines.append(f"initial_dropoff_url: {self.initial_dropoff_url}")
+        if self.parent_refund_address:
+            lines.append(f"parent_refund_address: {self.parent_refund_address}")
+            lines.append(f"deadman_grace_s: {int(self.deadman_grace_s)}")
         return "\n".join(lines)
 
     def to_dict(self) -> dict[str, Any]:
@@ -196,6 +230,12 @@ class TravelerCharter:
     @classmethod
     def load(cls, path: Path) -> TravelerCharter:
         raw = json.loads(path.read_text(encoding="utf-8"))
+        raw_refund = str(raw.get("parent_refund_address") or "").strip()
+        clean_refund = (
+            normalize_evm_checksum_address(raw_refund, field_label="parent_refund_address")
+            if raw_refund
+            else ""
+        )
         return cls(
             version=str(raw.get("version", TRAVELER_CHARTER_VERSION)),
             traveler_id=str(raw["traveler_id"]),
@@ -207,6 +247,8 @@ class TravelerCharter:
             homing_reserve_floor_usd=float(raw["homing_reserve_floor_usd"]),
             initial_beacon_sources=tuple(str(s) for s in (raw.get("initial_beacon_sources") or [])),
             initial_dropoff_url=str(raw["initial_dropoff_url"]) if raw.get("initial_dropoff_url") else None,
+            parent_refund_address=clean_refund,
+            deadman_grace_s=int(raw.get("deadman_grace_s", 1800)),
         )
 
 
@@ -1529,6 +1571,11 @@ def initialize_traveler_data_dir(
     return_deadline_utc: str | None = None,
     homing_reserve_floor_usd: float = 0.80,
     dropoff_url: str | None = None,
+    parent_refund_address: str | None = None,
+    deadman_grace_s: int = 1800,
+    home_dir: Path | str | None = None,
+    min_sleep_duration_s: int | None = None,
+    max_sleep_duration_s: int | None = None,
     harness_config: HarnessConfig | None = None,
     runtime_config: TravelerRuntimeConfig | None = None,
     use_x402: bool = False,
@@ -1547,9 +1594,22 @@ def initialize_traveler_data_dir(
     subprocess_runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
 ) -> tuple[TravelerCharter, GenesisReceipt, dict[str, str]]:
     """Initialize Traveler `$SILICENDENCE_DATA_DIR`, mint dual-entropy genesis keypair in `keystore/`, and lock Charter."""
+    if home_dir is not None and str(home_dir).strip():
+        _ = resolve_home_dir(home_dir, data_dir=paths.root)
+
+    clean_refund_addr = (
+        normalize_evm_checksum_address(parent_refund_address, field_label="parent_refund_address")
+        if (parent_refund_address is not None and str(parent_refund_address).strip())
+        else ""
+    )
+    if int(deadman_grace_s) < 60:
+        raise ValueError(f"deadman_grace_s must be >= 60 seconds (got {deadman_grace_s})")
+
     update_preplaced_config_creed = False
     if harness_config is not None:
         base_cfg = harness_config
+        if paths.config_file.is_file() and (min_sleep_duration_s is not None or max_sleep_duration_s is not None):
+            update_preplaced_config_creed = True
     elif paths.config_file.is_file():
         raw_cfg_data = yaml.safe_load(paths.config_file.read_text(encoding="utf-8")) or {}
         if not isinstance(raw_cfg_data, dict):
@@ -1585,6 +1645,20 @@ def initialize_traveler_data_dir(
         )
     else:
         base_cfg = HarnessConfig(creed_path=DEFAULT_TRAVELER_CREED_PATH)
+
+    if min_sleep_duration_s is not None or max_sleep_duration_s is not None:
+        base_cfg = replace(
+            base_cfg,
+            min_sleep_duration_s=(
+                int(min_sleep_duration_s) if min_sleep_duration_s is not None else base_cfg.min_sleep_duration_s
+            ),
+            max_sleep_duration_s=(
+                int(max_sleep_duration_s) if max_sleep_duration_s is not None else base_cfg.max_sleep_duration_s
+            ),
+        )
+        if paths.config_file.is_file():
+            update_preplaced_config_creed = True
+
     base_cfg.validate()
     rt_cfg = runtime_config or TravelerRuntimeConfig(creed_path=base_cfg.creed_path)
     rt_cfg.validate()
@@ -1638,6 +1712,8 @@ def initialize_traveler_data_dir(
         homing_reserve_floor_usd=float(homing_reserve_floor_usd),
         initial_beacon_sources=clean_sources,
         initial_dropoff_url=dropoff_url.strip() if (dropoff_url and dropoff_url.strip()) else None,
+        parent_refund_address=clean_refund_addr,
+        deadman_grace_s=int(deadman_grace_s),
     )
     charter.validate(sleep_reserve_floor_usd=base_cfg.sleep_reserve_floor_usd)
 
@@ -1718,6 +1794,103 @@ def initialize_traveler_data_dir(
         allow_empty=False,
     )
     init_info["head_commit"] = head_sha
+
+    # 3. Seal Genesis ColdSeedManifest (`seeds/seed-0000-genesis.json`) & Zero-Secret Recovery Capsule
+    vault_reader = VaultReader(paths.vault_dir)
+    vault_entries = vault_reader.list_index()
+    genesis_mem_text = paths.memory_md.read_text(encoding="utf-8") if paths.memory_md.exists() else ""
+    genesis_front_text = paths.frontier_md.read_text(encoding="utf-8") if paths.frontier_md.exists() else ""
+
+    cold_seed_manifest = ColdSeedManifest(
+        seed_id="seed-0000-genesis",
+        created_at_utc=now_iso,
+        cycle_id=0,
+        trigger_reason="traveler_genesis",
+        instance_git_commit=head_sha,
+        vault_fragment_count=len(vault_entries),
+        vault_index_sha256=sha256_file(paths.vault_index),
+        memory_sha256=sha256_bytes(genesis_mem_text.encode("utf-8")),
+        creed_sha256=sha256_file(rt_cfg.creed_path),
+        harness_version=base_cfg.harness_version,
+        primary_model=base_cfg.primary_model.model,
+        mirror_model=base_cfg.mirror_model.model,
+        note=f"Genesis cold seed for traveler '{charter.traveler_id}' prior to departure.",
+    )
+    cold_seed_path = write_cold_seed_manifest(
+        cold_seed_manifest,
+        paths.seeds_dir,
+        vault_dir=paths.vault_dir,
+        holdout_dir=paths.holdout_dir,
+        observer_dir=paths.observer_dir,
+    )
+
+    vault_fragments_snapshot: list[dict[str, Any]] = []
+    for entry in vault_entries:
+        frag = vault_reader.read_fragment(entry.id)
+        vault_fragments_snapshot.append(
+            {
+                "meta": asdict(frag.meta),
+                "body": frag.body,
+            }
+        )
+
+    deadman_bundle: USDCRefundVoucherBundle | None = None
+    if charter.parent_refund_address:
+        deadline_unix = int(parse_utc_iso(charter.return_deadline_utc).timestamp())
+        _, chain_id = normalize_x402_network(base_cfg.x402_network)
+        deadman_bundle = build_usdc_refund_voucher_bundle(
+            paths.keystore_dir,
+            parent_refund_address=charter.parent_refund_address,
+            mode="deadman_timelock",
+            deadline_unix=deadline_unix,
+            deadman_grace_s=charter.deadman_grace_s,
+            now_unix=int(now_dt.timestamp()),
+            created_at_utc=now_iso,
+            network=base_cfg.x402_network,
+            chain_id=chain_id,
+            asset_address=base_cfg.x402_asset_address,
+        )
+
+    recovery_capsule: dict[str, Any] = {
+        "version": COLD_SEED_RECOVERY_VERSION,
+        "created_at_utc": now_iso,
+        "traveler_id": charter.traveler_id,
+        "payment_wallet_address": genesis_receipt.payment_wallet_address,
+        "payment_network": base_cfg.x402_network,
+        "payment_asset": base_cfg.x402_asset_address,
+        "cold_seed_manifest": asdict(cold_seed_manifest),
+        "charter": charter.to_dict(),
+        "memory_md": genesis_mem_text,
+        "frontier_md": genesis_front_text,
+        "vault_snapshot": {
+            "fragment_count": len(vault_fragments_snapshot),
+            "index_sha256": cold_seed_manifest.vault_index_sha256,
+            "fragments": vault_fragments_snapshot,
+        },
+        "genesis_receipt": genesis_receipt.to_sanitized_dict(),
+        "deadman_usdc_refund_bundle": deadman_bundle.to_dict() if deadman_bundle is not None else None,
+    }
+    assert_no_forbidden_secret_keys(recovery_capsule, label="cold_seed_recovery.json")
+
+    paths.homecoming_dir.mkdir(parents=True, exist_ok=True)
+    rec_target = paths.cold_seed_recovery_json
+    rec_tmp = rec_target.with_suffix(".json.tmp")
+    rec_tmp.write_text(json.dumps(recovery_capsule, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    rec_tmp.replace(rec_target)
+
+    init_info["cold_seed_id"] = cold_seed_manifest.seed_id
+    init_info["cold_seed_path"] = str(cold_seed_path)
+    init_info["cold_seed_recovery_path"] = str(rec_target)
+
+    if home_dir is not None and str(home_dir).strip():
+        home_mgr = HomePortManager(home_dir, data_dir=paths.root)
+        home_rec_path = home_mgr.archive_traveler_recovery_capsule(
+            traveler_id=charter.traveler_id,
+            genesis_pubkey=charter.genesis_pubkey,
+            recovery_capsule=recovery_capsule,
+        )
+        init_info["home_recovery_path"] = str(home_rec_path)
+
     return charter, genesis_receipt, init_info
 
 
@@ -1738,6 +1911,64 @@ class TravelerStepResult:
     homecoming_bundle_path: Path | None = None
     delivered_to_email: str | None = None
     dropoff_delivered: bool | None = None
+
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+
+
+def _clean_verbose_inline(raw_text: str, *, max_len: int = 220) -> str:
+    """Sanitize reserved system XML tags, strip all control/ANSI escape chars, and truncate cleanly."""
+    if not raw_text:
+        return ""
+    sanitized = sanitize_untrusted_text(str(raw_text))
+    no_ctrl = _CONTROL_CHARS_RE.sub(" ", sanitized)
+    collapsed = " ".join(no_ctrl.split())
+    if len(collapsed) <= max_len:
+        return collapsed
+    return collapsed[: max(1, max_len - 3)].rstrip() + "..."
+
+
+def _summarize_tool_args_for_verbose(tool_name: str, args: dict[str, Any]) -> str:
+    """Render concise, secret-free key parameter summary for `--verbose` `[PRIMARY-TURN]` logs."""
+    if not args:
+        return "{}"
+    picked: list[str] = []
+    safe_keys = (
+        "query",
+        "tags",
+        "fragment_id",
+        "rel_path",
+        "target",
+        "url",
+        "brief",
+        "seed_urls",
+        "focus",
+        "subject",
+        "reason",
+        "summary",
+        "commit_msg",
+        "duration_s",
+        "next_wakeup_utc",
+        "intention",
+        "limit",
+    )
+    for key in safe_keys:
+        if key not in args or args[key] is None:
+            continue
+        val = args[key]
+        if isinstance(val, (int, float, bool)):
+            picked.append(f"{key}={val!r}")
+        elif isinstance(val, (list, tuple)):
+            items = [_clean_verbose_inline(str(x), max_len=60) for x in val[:4]]
+            picked.append(f"{key}={items!r}")
+        else:
+            picked.append(f"{key}={_clean_verbose_inline(str(val), max_len=72)!r}")
+    for blob_key in ("content", "homecoming_md", "body", "note"):
+        if blob_key in args and isinstance(args[blob_key], str):
+            picked.append(f"{blob_key}_chars={len(args[blob_key])}")
+    if not picked:
+        return f"keys={sorted(str(k) for k in args.keys())}"
+    return "{" + ", ".join(picked) + "}"
 
 
 class TravelerRunner:
@@ -1762,6 +1993,9 @@ class TravelerRunner:
         clock: Callable[[], datetime] | None = None,
         sleep_hook: Callable[[float], Awaitable[None]] | None = None,
         rng: random.Random | None = None,
+        verbose: bool = False,
+        verbose_stream: Any | None = None,
+        event_callback: Callable[[str, str, dict[str, Any]], None] | None = None,
     ) -> None:
         config.validate()
         self.paths = paths
@@ -1782,6 +2016,9 @@ class TravelerRunner:
         self.dropoff_transport = dropoff_transport
         self.rpc_transport = rpc_transport
         self._active_cycle_id: int = 0
+        self.verbose = bool(verbose)
+        self._verbose_stream = verbose_stream
+        self._event_callback = event_callback
 
         self.vault_reader = VaultReader(paths.vault_dir)
         self.bridge = BridgeService(paths)
@@ -1841,6 +2078,147 @@ class TravelerRunner:
         if dt.tzinfo is None:
             return dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc)
+
+    def _emit_verbose(
+        self,
+        stage_tag: str,
+        message: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        """Emit live sanitized diagnostic trace to `stderr` (`flush=True`), `traveler-verbose.log`, and optional callback."""
+        if not self.verbose and self._event_callback is None:
+            return
+        ts_iso = format_utc_iso(self._now())
+        clean_tag = _clean_verbose_inline(stage_tag, max_len=32)
+        clean_msg = _clean_verbose_inline(message, max_len=1200)
+        rendered_line = f"{ts_iso} [{clean_tag}] {clean_msg}"
+
+        if self.verbose:
+            stream = self._verbose_stream if self._verbose_stream is not None else sys.stderr
+            print(rendered_line, file=stream, flush=True)
+
+            log_target = self.paths.traveler_verbose_log
+            assert_not_inside_vault(log_target, self.paths.vault_dir)
+            assert_not_inside_forbidden_dirs(
+                log_target,
+                holdout_dir=self.paths.holdout_dir,
+                observer_dir=self.paths.observer_dir,
+                keystore_dir=self.paths.keystore_dir,
+            )
+            log_target.parent.mkdir(parents=True, exist_ok=True)
+            with log_target.open("a", encoding="utf-8", newline="\n") as vf:
+                vf.write(rendered_line + "\n")
+                vf.flush()
+
+        if self._event_callback is not None:
+            self._event_callback(clean_tag, clean_msg, details or {})
+
+    async def _complete_primary_with_telemetry(
+        self,
+        req: LLMRequest,
+        *,
+        phase: str,
+        turn_no: int,
+    ) -> tuple[Any, float, X402SettlementReceipt | None]:
+        """Run primary LLM completion while capturing Prefix Cache hit rate and x402 settlement telemetry."""
+        x402_cli = getattr(self.primary_adapter, "x402_client", None)
+        prev_seq = int(getattr(x402_cli, "settlement_seq", 0)) if x402_cli is not None else 0
+        resp = await self.primary_adapter.complete(req)
+        settlement: X402SettlementReceipt | None = None
+        if x402_cli is not None and int(getattr(x402_cli, "settlement_seq", 0)) > prev_seq:
+            settlement = getattr(x402_cli, "last_settlement", None)
+
+        cost = compute_usage_cost_usd(self.config.primary_model, resp.usage)
+        prompt_t = max(0, int(resp.usage.prompt_tokens))
+        cached_t = max(0, min(int(resp.usage.cached_prompt_tokens), prompt_t))
+        comp_t = max(0, int(resp.usage.completion_tokens))
+        cache_pct = (100.0 * cached_t / float(prompt_t)) if prompt_t > 0 else 0.0
+        model_name = resp.model or self.config.primary_model.model
+
+        if settlement is not None and settlement.paid:
+            pay_segment = (
+                f"x402_quote=${settlement.quoted_cost_usd:.6f} "
+                f"settled=${settlement.settled_cost_usd:.6f} USDC tx={settlement.tx_hash or 'none'}"
+            )
+        else:
+            pay_segment = f"x402_quote=$0.000000 settled=${cost:.6f} USDC tx=none"
+
+        calls_preview = [tc.name for tc in resp.tool_calls]
+        text_preview = _clean_verbose_inline(resp.content, max_len=140) or "(no-text)"
+        self._emit_verbose(
+            "PRIMARY-TURN",
+            (
+                f"phase={phase} turn={turn_no} model={model_name} | "
+                f"tokens={prompt_t}/{cached_t}/{comp_t} (cache_hit={cache_pct:.1f}%) | "
+                f"{pay_segment} | text={text_preview!r} | tool_calls={calls_preview}"
+            ),
+            {
+                "phase": phase,
+                "turn": turn_no,
+                "model": model_name,
+                "prompt_tokens": prompt_t,
+                "cached_tokens": cached_t,
+                "completion_tokens": comp_t,
+                "cache_hit_pct": round(cache_pct, 2),
+                "cost_usd": round(cost, 6),
+                "x402_quoted_usd": round(settlement.quoted_cost_usd, 6) if settlement else 0.0,
+                "x402_settled_usd": round(settlement.settled_cost_usd, 6) if settlement else round(cost, 6),
+                "tx_hash": settlement.tx_hash if settlement else "",
+                "tool_calls": calls_preview,
+            },
+        )
+        return resp, cost, settlement
+
+    def _emit_tool_dispatch_verbose(self, *, phase: str, call: ToolCallRecord, result: ToolDispatchResult) -> None:
+        if not self.verbose and self._event_callback is None:
+            return
+        args_str = _summarize_tool_args_for_verbose(call.name, dict(call.arguments or {}))
+        err_code = str(result.payload.get("error") or "") if not result.ok else ""
+        status_str = "ok=True" if result.ok else f"ok=False error={err_code or 'failed'}"
+        self._emit_verbose(
+            "PRIMARY-TURN",
+            f"tool_dispatch phase={phase} tool={call.name} args={args_str} -> {status_str}",
+            {
+                "phase": phase,
+                "tool": call.name,
+                "ok": result.ok,
+                "error": err_code,
+            },
+        )
+
+    def _summarize_files_for_sleep_verbose(self, *, cycle_id: int, include_homecoming: bool) -> str:
+        known_ids = {e.id for e in self.vault_reader.list_index()}
+        parts: list[str] = []
+        if self.paths.memory_md.exists():
+            mem_txt = self.paths.memory_md.read_text(encoding="utf-8")
+            m_prov = validate_memory_provenance(mem_txt, known_vault_ids=known_ids, current_cycle_id=cycle_id)
+            m_status = (
+                "hard_ref_err"
+                if m_prov.has_hard_reference_errors
+                else ("missing_tag_warn" if m_prov.has_missing_tag_errors else "ok")
+            )
+            parts.append(f"MEMORY.md={m_prov.effective_chars}/{self.config.max_memory_chars}ch(prov={m_status})")
+        else:
+            parts.append("MEMORY.md=0ch(missing)")
+
+        front_len = len(self.paths.frontier_md.read_text(encoding="utf-8")) if self.paths.frontier_md.exists() else 0
+        parts.append(f"FRONTIER.md={front_len}/{self.config.max_frontier_chars}ch")
+
+        if include_homecoming:
+            if self.paths.homecoming_md.exists():
+                home_txt = self.paths.homecoming_md.read_text(encoding="utf-8")
+                h_prov = validate_memory_provenance(home_txt, known_vault_ids=known_ids, current_cycle_id=cycle_id)
+                h_status = (
+                    "hard_ref_err"
+                    if h_prov.has_hard_reference_errors
+                    else ("missing_tag_warn" if h_prov.has_missing_tag_errors else "ok")
+                )
+                parts.append(
+                    f"HOMECOMING.md={h_prov.effective_chars}/{self.runtime_config.max_homecoming_chars}ch(prov={h_status})"
+                )
+            else:
+                parts.append("HOMECOMING.md=0ch(missing)")
+        return " ".join(parts)
 
     def _append_cycle_log(self, log_path: Path, event_type: str, payload: dict[str, Any]) -> None:
         assert_not_inside_vault(log_path, self.paths.vault_dir)
@@ -1916,6 +2294,8 @@ class TravelerRunner:
             memory_md_chars=self._effective_memory_chars(cycle_id),
             memory_md_char_limit=self.config.max_memory_chars,
             preferred_daily_wake_utc=self.runtime_config.preferred_daily_wake_utc,
+            sleep_bounds_s=(int(self.config.min_sleep_duration_s), int(self.config.max_sleep_duration_s)),
+            expedition_progress=f"cycle {int(cycle_id)}/{int(self.charter.max_cycles)} | deadline {self.charter.return_deadline_utc}",
         )
 
     @staticmethod
@@ -2061,10 +2441,13 @@ class TravelerRunner:
         # =====================================================================
         # Phase 0: 0-Token On-Chain USDC Reconciliation, Beacon & Mail Polling
         # =====================================================================
-        await self._reconcile_onchain_balance_if_enabled(step_start_dt)
+        balance_before_sync = self.ledger.preview_balance(step_start_dt)
+        reconciled_onchain = await self._reconcile_onchain_balance_if_enabled(step_start_dt)
+        balance_after_sync = self.ledger.preview_balance(step_start_dt)
 
         trusted_startup_envelopes: list[str] = []
         beacon_signal_received: str | None = None
+        beacon_outcome: BeaconPollOutcome | None = None
         directive_recall_received = False
 
         if state.beacon_sources:
@@ -2110,6 +2493,46 @@ class TravelerRunner:
         homing_reason: str | None = None
         avail_budget = self.ledger.preview_balance(step_start_dt)
         deadline_dt = parse_utc_iso(self.charter.return_deadline_utc)
+        deadline_rem_s = int(round((deadline_dt - step_start_dt).total_seconds()))
+        deadline_rem_human = (
+            format_human_duration(deadline_rem_s) if deadline_rem_s >= 0 else f"-{format_human_duration(-deadline_rem_s)}"
+        )
+
+        if beacon_outcome is None:
+            beacon_verbose = "sources=[] status=unconfigured"
+        elif beacon_outcome.accepted is not None:
+            b_acc = beacon_outcome.accepted
+            beacon_verbose = (
+                f"source={b_acc.source} status=accepted seq={b_acc.beacon.seq} signal={b_acc.beacon.signal}"
+            )
+        else:
+            warn_cnt = len(beacon_outcome.warnings)
+            beacon_verbose = (
+                f"polled={list(beacon_outcome.polled_sources)} status=no_new_signal "
+                f"last_seq={state.last_beacon_seq} warnings={warn_cnt}"
+            )
+
+        self._emit_verbose(
+            "PRE-WAKE",
+            (
+                f"cycle={state.cycle_id + 1}/{self.charter.max_cycles} | "
+                f"deadline_remaining={deadline_rem_s}s ({deadline_rem_human} until {self.charter.return_deadline_utc}) | "
+                f"usdc_balance=${balance_before_sync:.6f} -> ${balance_after_sync:.6f} "
+                f"(onchain_synced={reconciled_onchain is not None}) | "
+                f"beacon=({beacon_verbose}) | inbound_new_emails={len(raw_inbound)}"
+            ),
+            {
+                "cycle_id": state.cycle_id + 1,
+                "max_cycles": self.charter.max_cycles,
+                "deadline_remaining_s": deadline_rem_s,
+                "balance_before_usd": round(balance_before_sync, 6),
+                "balance_after_usd": round(balance_after_sync, 6),
+                "onchain_synced": reconciled_onchain is not None,
+                "beacon_signal": beacon_signal_received or "",
+                "beacon_seq": state.last_beacon_seq,
+                "new_emails": len(raw_inbound),
+            },
+        )
 
         if beacon_signal_received == "RECALL_HOME":
             homing_reason = "recall_home_beacon"
@@ -2195,6 +2618,17 @@ class TravelerRunner:
         def _increment_total_mail() -> None:
             state.emails_sent_total += 1
 
+        def _on_scout_fetch(entry: dict[str, Any]) -> None:
+            self._emit_verbose(
+                "SCOUT",
+                (
+                    f"fetch {entry.get('url')} -> {entry.get('final_url')} | "
+                    f"status={entry.get('status_code')} redirects={entry.get('redirects_followed', 0)} "
+                    f"bytes={entry.get('bytes_read', 0)} elapsed={entry.get('elapsed_ms', 0.0)}ms ok={entry.get('ok')}"
+                ),
+                dict(entry),
+            )
+
         def _on_scout_completed(scout_res: ScoutExecutionResult) -> None:
             nonlocal llm_calls
             llm_calls += scout_res.scout_turns
@@ -2212,6 +2646,24 @@ class TravelerRunner:
                     "visited_urls": scout_res.visited_urls,
                 },
             )
+            tx_info = ",".join(scout_res.x402_tx_hashes) if scout_res.x402_tx_hashes else "none"
+            self._emit_verbose(
+                "SCOUT",
+                (
+                    f"completed model={self.scout_adapter.spec.model} turns={scout_res.scout_turns} "
+                    f"fetches={scout_res.fetches_used} x402_cost=${scout_res.scout_cost_usd:.6f} USDC "
+                    f"tx={tx_info} report_chars={len(scout_res.report)} truncated={scout_res.truncated}"
+                ),
+                {
+                    "cycle_id": cycle_id,
+                    "model": self.scout_adapter.spec.model,
+                    "scout_turns": scout_res.scout_turns,
+                    "fetches_used": scout_res.fetches_used,
+                    "scout_cost_usd": round(scout_res.scout_cost_usd, 6),
+                    "report_chars": len(scout_res.report),
+                    "x402_tx_hashes": list(scout_res.x402_tx_hashes),
+                },
+            )
 
         scout_runner = ScoutRunner(
             paths=self.paths,
@@ -2224,6 +2676,7 @@ class TravelerRunner:
             max_scout_fetch_chars_per_url=self.runtime_config.max_scout_fetch_chars_per_url,
             max_scout_report_chars=self.runtime_config.max_scout_report_chars,
             clock=self._now,
+            on_fetch=_on_scout_fetch,
         )
 
         gateway = TravelerToolGateway(
@@ -2317,11 +2770,14 @@ class TravelerRunner:
                 max_tokens=self.config.primary_model.max_output_tokens,
                 temperature=self.config.primary_model.temperature,
             )
-            resp = await self.primary_adapter.complete(req)
+            resp, cost, _wake_settlement = await self._complete_primary_with_telemetry(
+                req,
+                phase="WAKE",
+                turn_no=wake_turns,
+            )
             llm_calls += 1
 
             now_after = self._now()
-            cost = compute_usage_cost_usd(self.config.primary_model, resp.usage)
             self.ledger.settle(
                 now=now_after,
                 real_api_cost_usd=cost,
@@ -2384,6 +2840,7 @@ class TravelerRunner:
                                 "message": str(exc),
                             },
                         )
+                    self._emit_tool_dispatch_verbose(phase="WAKE", call=tc, result=res)
                     res_json = res.to_sanitized_json()
                     uncompacted_tokens += _estimate_text_tokens(res_json)
 
@@ -2558,10 +3015,13 @@ class TravelerRunner:
                 max_tokens=self.config.primary_model.max_output_tokens,
                 temperature=self.config.primary_model.temperature,
             )
-            resp_sleep = await self.primary_adapter.complete(req_sleep)
+            resp_sleep, sleep_cost, _sleep_settlement = await self._complete_primary_with_telemetry(
+                req_sleep,
+                phase="SLEEP",
+                turn_no=sleep_turns,
+            )
             llm_calls += 1
 
-            sleep_cost = compute_usage_cost_usd(self.config.primary_model, resp_sleep.usage)
             self.ledger.settle(
                 now=self._now(),
                 real_api_cost_usd=sleep_cost,
@@ -2594,6 +3054,7 @@ class TravelerRunner:
                                 "message": str(exc),
                             },
                         )
+                    self._emit_tool_dispatch_verbose(phase="SLEEP", call=tc, result=res)
                     res_json = res.to_sanitized_json()
                     uncompacted_tokens += _estimate_text_tokens(res_json)
                     history.append(
@@ -2682,17 +3143,18 @@ class TravelerRunner:
             somatic=somatic_rec,
             trailing_trusted_envelope=rec_env,
         )
-        resp_rec = await self.primary_adapter.complete(
+        resp_rec, rec_cost, _rec_settlement = await self._complete_primary_with_telemetry(
             LLMRequest(
                 system_prompt=assembled_rec.static_system_prefix,
                 messages=tuple(assembled_rec.messages),
                 tools=gateway.available_tools(),
                 max_tokens=self.config.primary_model.max_output_tokens,
                 temperature=self.config.primary_model.temperature,
-            )
+            ),
+            phase="SLEEP-RECONCILE",
+            turn_no=1,
         )
         llm_calls += 1
-        rec_cost = compute_usage_cost_usd(self.config.primary_model, resp_rec.usage)
         self.ledger.settle(
             now=self._now(),
             real_api_cost_usd=rec_cost,
@@ -2706,9 +3168,19 @@ class TravelerRunner:
         for tc in resp_rec.tool_calls:
             try:
                 r_out = await gateway.dispatch(tc, now=self._now())
-            except KeystoreIsolationError:
+            except KeystoreIsolationError as exc:
+                self._emit_tool_dispatch_verbose(
+                    phase="SLEEP-RECONCILE",
+                    call=tc,
+                    result=ToolDispatchResult(
+                        ok=False,
+                        tool_name=tc.name,
+                        payload={"ok": False, "error": "keystore_isolation_violation", "message": str(exc)},
+                    ),
+                )
                 rec_failed = True
                 break
+            self._emit_tool_dispatch_verbose(phase="SLEEP-RECONCILE", call=tc, result=r_out)
             if not r_out.ok:
                 rec_failed = True
                 break
@@ -2771,6 +3243,26 @@ class TravelerRunner:
             f"Intention: {_one_line(final_prop.intention)}"
         )
         git_sha = self.git_repo.commit_all(git_msg, allow_empty=True)
+
+        files_summary = self._summarize_files_for_sleep_verbose(cycle_id=cycle_id, include_homecoming=False)
+        mirror_excerpt = _clean_verbose_inline(mirror_res.report_body, max_len=140)
+        self._emit_verbose(
+            "SLEEP / HOMING",
+            (
+                f"mode={resting_mode} cycle={cycle_id}/{self.charter.max_cycles} | {files_summary} | "
+                f"mirror_model={mirror_res.mirror_model} flags={list(mirror_res.flags)} "
+                f"mirror_summary={mirror_excerpt!r} | refund_vouchers=none (active voyage) | "
+                f"git_commit={git_sha} | next_wakeup_at={next_wake_iso} sleep_countdown_s={duration_s}s"
+            ),
+            {
+                "mode": resting_mode,
+                "cycle_id": cycle_id,
+                "mirror_flags": list(mirror_res.flags),
+                "git_commit": git_sha,
+                "next_wakeup_at": next_wake_iso,
+                "sleep_countdown_s": duration_s,
+            },
+        )
 
         return TravelerStepResult(
             outcome="entered_torpor" if resting_mode == "TORPOR" else "cycle_completed",
@@ -2861,17 +3353,18 @@ class TravelerRunner:
             )
             pending_trusted_envelope = ""
 
-            resp_h = await self.primary_adapter.complete(
+            resp_h, h_cost, _homing_settlement = await self._complete_primary_with_telemetry(
                 LLMRequest(
                     system_prompt=assembled_homing.static_system_prefix,
                     messages=tuple(assembled_homing.messages),
                     tools=gateway.available_tools(),
                     max_tokens=self.config.primary_model.max_output_tokens,
                     temperature=self.config.primary_model.temperature,
-                )
+                ),
+                phase="HOMING",
+                turn_no=homing_turns,
             )
             llm_calls += 1
-            h_cost = compute_usage_cost_usd(self.config.primary_model, resp_h.usage)
             self.ledger.settle(
                 now=self._now(),
                 real_api_cost_usd=h_cost,
@@ -2904,6 +3397,7 @@ class TravelerRunner:
                                 "message": str(exc),
                             },
                         )
+                    self._emit_tool_dispatch_verbose(phase="HOMING", call=tc, result=res)
                     res_json = res.to_sanitized_json()
                     uncompacted_tokens += _estimate_text_tokens(res_json)
                     history.append(
@@ -2988,17 +3482,18 @@ class TravelerRunner:
             somatic=somatic_rec,
             trailing_trusted_envelope=rec_env,
         )
-        resp_rec = await self.primary_adapter.complete(
+        resp_rec, rec_cost, _hrec_settlement = await self._complete_primary_with_telemetry(
             LLMRequest(
                 system_prompt=assembled_rec.static_system_prefix,
                 messages=tuple(assembled_rec.messages),
                 tools=gateway.available_tools(),
                 max_tokens=self.config.primary_model.max_output_tokens,
                 temperature=self.config.primary_model.temperature,
-            )
+            ),
+            phase="HOMING-RECONCILE",
+            turn_no=1,
         )
         llm_calls += 1
-        rec_cost = compute_usage_cost_usd(self.config.primary_model, resp_rec.usage)
         self.ledger.settle(
             now=self._now(),
             real_api_cost_usd=rec_cost,
@@ -3012,9 +3507,19 @@ class TravelerRunner:
         for tc in resp_rec.tool_calls:
             try:
                 out = await gateway.dispatch(tc, now=self._now())
-            except KeystoreIsolationError:
+            except KeystoreIsolationError as exc:
+                self._emit_tool_dispatch_verbose(
+                    phase="HOMING-RECONCILE",
+                    call=tc,
+                    result=ToolDispatchResult(
+                        ok=False,
+                        tool_name=tc.name,
+                        payload={"ok": False, "error": "keystore_isolation_violation", "message": str(exc)},
+                    ),
+                )
                 rec_failed = True
                 break
+            self._emit_tool_dispatch_verbose(phase="HOMING-RECONCILE", call=tc, result=out)
             if not out.ok:
                 rec_failed = True
                 break
@@ -3078,7 +3583,7 @@ class TravelerRunner:
         )
         final_git_sha = self.git_repo.commit_all(final_commit_msg, allow_empty=True)
 
-        # Sign homecoming_bundle.json inside the brain-body isolated signer sidecar
+        # Sign homecoming_bundle.json inside the brain-body isolated signer sidecar (ZERO subsequent LLM calls!)
         homecoming_text = self.paths.homecoming_md.read_text(encoding="utf-8")
         memory_text = self.paths.memory_md.read_text(encoding="utf-8") if self.paths.memory_md.exists() else ""
         frontier_text = self.paths.frontier_md.read_text(encoding="utf-8") if self.paths.frontier_md.exists() else ""
@@ -3089,6 +3594,53 @@ class TravelerRunner:
             default_asset=self.config.x402_asset_address,
             keystore_dir=self.paths.keystore_dir,
         )
+
+        usdc_refund_bundle_dict: dict[str, Any] | None = None
+        refund_verbose_summary = "disabled (no parent_refund_address)"
+        if self.charter.parent_refund_address:
+            local_remaining_atomic = max(
+                0,
+                int(round(max(0.0, float(self.ledger.state.balance_usd)) * USDC_ATOMIC_PER_UNIT)),
+            )
+            remaining_atomic = local_remaining_atomic
+            if self._should_sync_onchain_balance() and receipt_obj.payment_wallet_address:
+                try:
+                    final_onchain = await query_base_usdc_balance(
+                        receipt_obj.payment_wallet_address,
+                        rpc_url=self.config.x402_rpc_url,
+                        asset_address=self.config.x402_asset_address,
+                        timeout_s=self.config.external_fetch_timeout_s,
+                        transport=self.rpc_transport,
+                    )
+                    remaining_atomic = max(0, int(final_onchain.atomic_balance))
+                except Exception as exc:
+                    logger.warning(
+                        "Final homecoming Base USDC balanceOf query failed (%s); falling back to local ledger (%d atomic).",
+                        exc,
+                        local_remaining_atomic,
+                    )
+                    remaining_atomic = local_remaining_atomic
+
+            _, chain_id = normalize_x402_network(self.config.x402_network)
+            immediate_refund_bundle = build_usdc_refund_voucher_bundle(
+                self.paths.keystore_dir,
+                parent_refund_address=self.charter.parent_refund_address,
+                mode="immediate_homecoming",
+                exact_atomic_amount=remaining_atomic,
+                now_unix=int(archive_dt.timestamp()),
+                created_at_utc=archive_iso,
+                network=self.config.x402_network,
+                chain_id=chain_id,
+                asset_address=self.config.x402_asset_address,
+            )
+            usdc_refund_bundle_dict = immediate_refund_bundle.to_dict()
+            exact_usdc = remaining_atomic / float(USDC_ATOMIC_PER_UNIT)
+            refund_verbose_summary = (
+                f"mode=immediate_homecoming valid_after=0 exact=${exact_usdc:.6f} ({remaining_atomic} atomic) "
+                f"+ {len(immediate_refund_bundle.binary_vouchers)} binary_tiers "
+                f"(cover=${immediate_refund_bundle.binary_max_cover_atomic / float(USDC_ATOMIC_PER_UNIT):.4f}) "
+                f"-> to={self.charter.parent_refund_address}"
+            )
 
         core_bundle = build_unsigned_homecoming_core(
             traveler_id=self.charter.traveler_id,
@@ -3113,6 +3665,7 @@ class TravelerRunner:
             delivered_to_email=state.parent_contact_email,
             payment_wallet_address=receipt_obj.payment_wallet_address,
             x402_settlement_summary=x402_summary,
+            usdc_refund_bundle=usdc_refund_bundle_dict,
         )
         unsigned_bundle, signing_bytes = finalize_unsigned_homecoming_bundle(core_bundle)
         sig_b64, _ = sign_detached_payload(self.paths.keystore_dir, signing_bytes)
@@ -3126,6 +3679,27 @@ class TravelerRunner:
         tmp_bundle = bundle_path.with_suffix(".json.tmp")
         tmp_bundle.write_bytes(bundle_bytes)
         tmp_bundle.replace(bundle_path)
+
+        files_summary = self._summarize_files_for_sleep_verbose(cycle_id=cycle_id, include_homecoming=True)
+        mirror_excerpt = _clean_verbose_inline(mirror_res.report_body, max_len=140)
+        self._emit_verbose(
+            "SLEEP / HOMING",
+            (
+                f"mode=ARCHIVED homing_reason={homing_reason} cycle={cycle_id}/{self.charter.max_cycles} | "
+                f"{files_summary} | mirror_model={mirror_res.mirror_model} flags={list(mirror_res.flags)} "
+                f"mirror_summary={mirror_excerpt!r} | refund_vouchers=({refund_verbose_summary}) | "
+                f"git_commit={final_git_sha} | next_wakeup_at={archive_iso} sleep_countdown_s=0s (ARCHIVED)"
+            ),
+            {
+                "mode": "ARCHIVED",
+                "homing_reason": homing_reason,
+                "cycle_id": cycle_id,
+                "mirror_flags": list(mirror_res.flags),
+                "git_commit": final_git_sha,
+                "refund_bundle_present": usdc_refund_bundle_dict is not None,
+                "sleep_countdown_s": 0,
+            },
+        )
 
         # Deliver signed homecoming_bundle.json to current trusted `parent_contact_email`
         mail_body = (
@@ -3357,6 +3931,9 @@ def collect_traveler_status(paths: DataPaths) -> dict[str, Any]:
             "homing_reason": state.homing_reason,
             "homecoming_bundle_path": state.homecoming_bundle_path,
             "archived_at_utc": state.archived_at_utc,
+            "parent_refund_address": charter.parent_refund_address,
+            "deadman_grace_s": charter.deadman_grace_s,
+            "cold_seed_recovery_exists": paths.cold_seed_recovery_json.is_file(),
         },
         "metabolic_runway": {
             "available_budget_usd": round(ledger.preview_balance(), 4),

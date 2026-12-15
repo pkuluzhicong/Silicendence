@@ -46,6 +46,8 @@ class SomaticReadings:
     memory_md_chars: int
     memory_md_char_limit: int
     preferred_daily_wake_utc: str | None = None
+    sleep_bounds_s: tuple[int, int] | None = None
+    expedition_progress: str | None = None
 
 
 def render_somatic_state(readings: SomaticReadings) -> str:
@@ -63,6 +65,16 @@ def render_somatic_state(readings: SomaticReadings) -> str:
         if readings.preferred_daily_wake_utc and readings.preferred_daily_wake_utc.strip()
         else ""
     )
+    sleep_bounds_line = (
+        f"    <sleep_duration_bounds_s>{int(readings.sleep_bounds_s[0])}..{int(readings.sleep_bounds_s[1])}</sleep_duration_bounds_s>\n"
+        if readings.sleep_bounds_s is not None
+        else ""
+    )
+    expedition_progress_line = (
+        f"    <expedition_progress>{xml_escape(readings.expedition_progress.strip())}</expedition_progress>\n"
+        if readings.expedition_progress and readings.expedition_progress.strip()
+        else ""
+    )
 
     return (
         "<somatic_state>\n"
@@ -73,6 +85,8 @@ def render_somatic_state(readings: SomaticReadings) -> str:
         f"    <wake_trigger>{safe_trigger}</wake_trigger>\n"
         f"    <prior_sleep_intention>{safe_intention}</prior_sleep_intention>\n"
         f"{pref_wake_line}"
+        f"{sleep_bounds_line}"
+        f"{expedition_progress_line}"
         "  </temporal_anchor>\n"
         "  <metabolic_runway>\n"
         f"    <available_budget_usd>{readings.available_budget_usd:.2f}</available_budget_usd>\n"
