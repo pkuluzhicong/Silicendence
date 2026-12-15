@@ -140,8 +140,9 @@ $SILICENDENCE_DATA_DIR/
    * **`1 + 3 + 3` 有界工作记忆（持久化于 `state.json`）**：严格限制为 `1` 个当前焦点（`active_focus`，允许为 `null`，严禁为凑数硬编假兴趣）、`<= 3` 个挂起可恢复线程（`parked_threads`，供 `PARK` 搁置与 `RESUME` 恢复）与 `<= 3` 项客观可见未解差异（`unresolved_gaps`）；于每周期唤醒时拼入二级缓存锁定的 `messages[0]`。
    * **`PIVOT` 标签页级上下文剥离**：一旦门控产出 `PIVOT`（或 `RESUME`），执事在执行新指令前先调用 `reset_tab()` 清空上一话题的周期内临时上下文（`BuiltinExecutorHarness` 清空消息栈 / `PiSubprocessExecutorHarness` 轮换临时 `.pi-cycle-session`），彻底斩断旧话题长文本残留引力。
    * **传入侧物理熵边缘闪念（`<peripheral_cues obligation="none">`）**：每周期初醒首轮由代码以 `os.urandom` 在 `0-Token` 下从 `vault/`（偏向最久未翻阅切片）与《信源罗盘》随机抽取 `1～2` 条旧记忆引子与外部窗口角落，封装进防伪保留标签 `<peripheral_cues>`——**零打卡义务，本体大可完全无视**，仅在输入侧提供打破低温度贪心坍缩的自然偶遇遍历性。
-4. **下室可插拔无我执事（`builtin` / `Pi` 隔离工作台）与夜间 `SLEEP` 本体工具整固**：
-   * 下室 `ExecutorHarness`（`builtin` 多步并行 ReAct 引擎与 `0700` 只读隔离工作台 `Pi` 驱动）保持 `CaMeL` 双室权限隔离，输出净化封装为 `<executor_briefing>`；进入夜间 `SLEEP`（及 `HOMING`）后执事销毁下线，切回标准结构化工具调用由本体亲自改写 `MEMORY.md` / `FRONTIER.md` 并接受异构 `CrossModelMirror` 审计。
+4. **下室视网膜预处理、可插拔无我执事（`builtin` / `Pi`）、非对称 System-1/System-2 推理预算与单轮并行 `SLEEP` 整固**：
+   * **下室视网膜结构化压缩（Retinal Structural Compaction，`harness/external.py`）**：流式抓取原始字节上限放宽至 `384 KiB`（`external_fetch_max_bytes = 393216`，防现代网页内联 `<head>` 样式表、胖 RSS CDATA 与 GeoJSON 遥测流在读到正文前即被腰斩），在进入执事上下文前按格式做纯标准库无状态提纯并收束回有界纯文本（`<= 12,000 chars`）——RSS / Atom XML（禁 `<!ENTITY` 实体炸弹）提纯为含前 `30` 条 `[序号] 标题 | 时间 | 链接 | 纯文本摘要` 的完整头版目录；HTML 剥除 `<head>` / `<script>` / `<style>` / `<svg>` / `<noscript>` / `<template>` / `<iframe>`（含流尾未闭合块）后做双遍保留标签净化；超长或流尾截断的 JSON / GeoJSON 自动抢救提纯顶层元信息与前 `25` 条核心记录（确保执事永不收到半截断坏 JSON）。
+   * **非对称 System-1 / System-2 思考预算与单轮并行 `SLEEP`**：下室 `ExecutorHarness`（`builtin` 多步并行 ReAct 引擎与 `0700` 只读隔离工作台 `Pi` 驱动）保持 `CaMeL` 双室权限隔离，输出净化封装为 `<executor_briefing>`；`WAKE` 态上室门控续写与下室机械工具路由默认采用 System-1 低/零思考链模式（`executor_reasoning_mode = "disabled"`，注入 `reasoning: {"enabled": false}`，对不支持该字段的端点在零扣费 `HTTP 400/422` 下自动剥离降级），而将混合推理底模的 System-2 深度反思预算保留给夜间 `SLEEP` 记忆再巩固、`HOMING` 终局行记与异构 `CrossModelMirror` 审计；转入 `SLEEP` 时入场提示显式对齐 `messages[0]` 只读快照并附带当周期 `cycle_notes` 与字符水位，支持单轮并行调用 `update_memory` + `update_frontier` + `commit_sleep_and_schedule`（同批次任一写校验失败自动撤回未生效提交提议）。
 
 ---
 
