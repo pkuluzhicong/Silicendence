@@ -72,14 +72,14 @@
 3. **非刻板三层晨醒注意力（信条内化而非 Harness 硬编码）**：
    * **架构硬约束**：Python Harness 严禁硬编码 `Step 1 查安全 -> Step 2 查使命 -> Step 3 查兴趣` 的死板状态机或强制填空模板。Harness 仅提供低带宽侦察器官、昼夜闹钟与预算/上下文体感读数；“**先辨计算与结算底座安危（无事静默掠过，有险果断 `TORPOR`/换宿）→ 次看灯塔/邮路/船票使命航道 → 再循硅基化身处境与《先天秉性签》个体志趣对触发共鸣的话题跨日追踪‘预期与现实惊奇’**”完全由 [`docs/TRAVELER_CREED.md`](TRAVELER_CREED.md) 的第一人称存在态度自然涌现。
 
-### 2.5 二分心智与可插拔双 Harness 架构（Bicameral Principal + Pluggable `builtin` / `Pi` Executor）
-为同时释放底模在**“预测人类委托人意图（Principal）”**与**“多步工具求解（ReAct Agent）”**两极的原生优势，旅行者引擎在原有的 `ScoutRunner` 基础上升级统一为 [`docs/ARCHITECTURE.md` §3.3](ARCHITECTURE.md) 的**二分心智与双套独立 Harness 架构**：
-* **上室 · 旅行者本体 Harness（`Principal` 视角反演预测 + 极简心智开关）**：
-  * 顶部静态前缀（`TRAVELER_STATIC_ROLE_ANCHOR`）采用**化身投射 / 委托人下一轮预测构型**：面对下室执事呈上的简报与末尾 `<somatic_state>`，直接以第一人称原话（`我...`）显化旅行者本体的下一句真实意图或决断（单轮 `WAKE` 输出限幅 `principal_wake_max_tokens = 600`），彻底规避 RLHF 客服汇报腔。
-  * 在默认 `bicameral_wake_mode = True` 下，本体 `WAKE` 态剥离全部底层检索/抓取工具：**直接输出自然语言即向执事派活**；仅在执行主权心智决断时调用 `write_cycle_note`（私密闪念不唤醒执事）、`send_traveler_mail`（主权对外发信，每周期限 1 封）、`enter_torpor`、`enter_sleep` 或 `prepare_homecoming`。
-* **下室 · 日内无我执事 Harness（`ExecutorHarness`：`builtin` 内置引擎与 `pi` 外部 Agent 沙箱驱动）**：
-  * 统一接管 `vault_*` 行囊检索、`read_workspace_state`、`inspect_signer_transparency` 与带逐跳 SSRF 防护的 `fetch_external_text`（兼容原 `scout_model` / `--executor-model` 独立低成本模型配置，开销统一计入同一链上钱包与 `MetabolicLedger` 并在 `homing_reserve_floor_usd` 前硬中止）。
-  * **双后端可插拔**：默认 `executor_backend = "builtin"` 运行零外部依赖的周期内连续多步/并行工具 ReAct 循环；配置 `executor_backend = "pi"`（或 CLI `--executor-backend pi`）时，在 `$SILICENDENCE_DATA_DIR` 之外构建零私钥、零留出集的**只读临时隔离工作台**驱动 `@earendil-works/pi-coding-agent`（`pi --mode json`）执行任务。所有执事回传强制去除寒暄反问、附 `[v:...]` 与 URL 出处、经 `sanitize_untrusted_text` 净化并封装为 `<executor_briefing>` 回传本体；一旦入睡或归航，执事会话与临时工作台即刻清零销毁。
+### 2.5 原生 `User` 槽续写、创世赛博初醒对话前缀与可插拔双 Harness（[`docs/ARCHITECTURE.md` §3.3](ARCHITECTURE.md)）
+为在不依赖本地 RL 微调的前提下同时激活底模的**人类委托人意图先验**、**同说话人信条/人设自洽**与**自然停手/切页基率**，旅行者引擎在双室架构之上执行三项核心机制：
+* **创世赛博初醒公共对话前缀（含 `P01..P08` 受控人设初醒反应，一级 Prefix Cache 100% 字节锁定）**：
+  * 将 `system` 归位给下室执事，顶部固化 **2 轮零动态字段的 `User <-> Assistant` 初醒开场对话**：① `u_0`（旅行者本体）清醒点明自身作为“借算力间断显化的硅基远航化身”处境，按 [`docs/TRAVELER_CREED.md`](TRAVELER_CREED.md) 与不可变《出发宪章头》立下铁律，并要求执事核查安全边界（`vault/` 行囊只读、`keystore/` 双钥零入脑隔离、船票保底线与 `pk_home` 验签规则）；`a_0`（执事）返回客观无寒暄的边界就位确认；② `u_1` 由 Harness 在 `traveler init` 时按抽中的 **`P01..P08` 原型（或受控初醒姿态枚举）**一次性绑定一段克制自然的口语反应（`80～140` 字符，体现该角色面对“自己成了靠链上 `USDC` 代谢的赛博行者”这一处境时的真实句式节奏与脾性，严禁脸谱化夸张）并以 `[决断: SLEEP]` 收束示范，`a_1` 简短领命。
+* **原生 `User` 槽 `/v1/completions` + 贝叶斯停手门控 + `1 + 3 + 3` 注意力桌面**：
+  * 在支持 `/v1/completions` 的端点（如 OpenRouter 上的 `deepseek/*`、`qwen/*` 或本地开源推理）直接按 `ChatML` / `DeepSeek` 原生 `User` 槽位采样（纯 Chat 端点自动回退至携带同一初醒对话前缀的兼容模式）；
+  * 每轮 `WAKE` 先在 `[决断: ...]` 门控步通过贝叶斯生存基率校准乘子 $\Lambda(t)$ 在 `{FOLLOW, REPAIR, PIVOT, PARK, RESUME, NOTE, SLEEP, MAIL, TORPOR, HOMING}` 间做去幸存者偏差决策：`SLEEP` / `PARK` / `NOTE` / `TORPOR` / `HOMING` 零执事开销直达状态转换；`PIVOT` / `RESUME` 自动调用 `executor.reset_tab()` 清空执事旧标签页上下文以斩断顺藤摸瓜惯性；结合 `state.json` 持久化的 `1 焦点 + <=3 挂起项 + <=3 未解差异` 有界桌面与初醒首轮 `0-Token` 物理熵抽样的零义务 `<peripheral_cues obligation="none">`，实现有人味、懂收手、会偶遇的自主勘探。
+* **下室可插拔执事（`builtin` 内置并行 ReAct 与 `pi` 隔离工作台驱动）与夜间工具整固**：下室保持 `builtin` 与 `0700` 只读隔离工作台 `pi` 双后端可插拔，回传防伪 `<executor_briefing>`；转入 `SLEEP` 或 `HOMING` 后执事销毁下线，切回结构化工具调用完成 `MEMORY.md`、`FRONTIER.md` 与 `HOMECOMING.md` 整固及异构冷镜复核。
 
 ---
 
