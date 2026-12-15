@@ -262,7 +262,7 @@ def initialize_data_dir(
     # 2. Populate instance templates idempotently
     gitignore_path = paths.instance_dir / ".gitignore"
     if not gitignore_path.exists():
-        gitignore_path.write_text(".harness.pid\n*.tmp\n", encoding="utf-8")
+        gitignore_path.write_text(".harness.pid\n*.tmp\nlogs/traveler-verbose.log\n", encoding="utf-8")
 
     for keep_dir in (paths.cycles_dir, paths.mirrors_dir, paths.recompile_dir):
         keep_file = keep_dir / ".gitkeep"

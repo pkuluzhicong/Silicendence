@@ -130,6 +130,10 @@ class DataPaths:
         return self.homecoming_dir / "homecoming_bundle.json"
 
     @property
+    def cold_seed_recovery_json(self) -> Path:
+        return self.homecoming_dir / "cold_seed_recovery.json"
+
+    @property
     def maildir_root(self) -> Path:
         return self.root / "maildir"
 
@@ -196,6 +200,10 @@ class DataPaths:
     @property
     def logs_dir(self) -> Path:
         return self.instance_dir / "logs"
+
+    @property
+    def traveler_verbose_log(self) -> Path:
+        return self.logs_dir / "traveler-verbose.log"
 
     @property
     def cycles_dir(self) -> Path:
