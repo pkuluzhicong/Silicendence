@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -458,7 +459,7 @@ async def test_three_domain_entropy_persona_seed_and_genesis_vault_pack_seeding(
 
     gw = TravelerToolGateway(
         paths=paths_default,
-        config=cfg,
+        config=replace(cfg, bicameral_wake_mode=False),
         runtime_config=TravelerRuntimeConfig(),
         charter=charter,
         vault_reader=reader,
@@ -748,6 +749,7 @@ async def test_dispatch_scout_gateway_permissions_keystore_isolation_and_quota(
     mail_drv = MaildirDriver(paths.maildir_root, vault_dir=paths.vault_dir, keystore_dir=paths.keystore_dir)
     reader = VaultReader(paths.vault_dir)
     rt_low_bw = TravelerRuntimeConfig(low_bandwidth_scout_only=True, max_scouts_per_cycle=2)
+    cfg = replace(cfg, bicameral_wake_mode=False)
 
     gw_wake = TravelerToolGateway(
         paths=paths,
@@ -1223,7 +1225,7 @@ async def test_scout_context_isolation_40k_html_truncation_sanitization_and_x402
 
     runner = TravelerRunner(
         paths=paths,
-        config=cfg,
+        config=replace(cfg, bicameral_wake_mode=False),
         primary_adapter=primary_ad,
         mirror_adapter=mirror_ad,
         scout_adapter=scout_ad,
@@ -1730,7 +1732,7 @@ async def test_cyber_archaeology_residual_memory_discrepancy_annotation_e2e(
 
     runner = TravelerRunner(
         paths=paths,
-        config=cfg,
+        config=replace(cfg, bicameral_wake_mode=False),
         primary_adapter=primary_mock,
         mirror_adapter=mirror_mock,
         scout_adapter=scout_mock,

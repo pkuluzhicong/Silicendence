@@ -90,6 +90,7 @@ async def test_full_e2e_lifecycle_init_ingest_threshold_sleep_mirror_reconcile_g
             input_cost_per_1m_usd=2.0,
             output_cost_per_1m_usd=8.0,
         ),
+        bicameral_wake_mode=False,
         sleep_trigger_ceiling_tokens=2000,
     )
 
@@ -407,7 +408,15 @@ async def test_metabolic_reserve_floor_breach_forces_immediate_sleep(
 
     runner = HarnessRunner(
         paths=initialized_paths,
-        config=low_budget_cfg,
+        config=HarnessConfig(
+            primary_model=low_budget_cfg.primary_model,
+            mirror_model=low_budget_cfg.mirror_model,
+            bicameral_wake_mode=False,
+            initial_balance_usd=low_budget_cfg.initial_balance_usd,
+            daily_allowance_usd=low_budget_cfg.daily_allowance_usd,
+            max_buffer_usd=low_budget_cfg.max_buffer_usd,
+            sleep_reserve_floor_usd=low_budget_cfg.sleep_reserve_floor_usd,
+        ),
         primary_adapter=primary,
         mirror_adapter=mirror,
         clock=clock,

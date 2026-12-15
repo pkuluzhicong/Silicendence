@@ -65,7 +65,7 @@ from tests.conftest import ManualClock
 def _make_gateway(paths: DataPaths, cfg: HarnessConfig, mode: str, cycle_id: int = 1) -> ToolGateway:
     return ToolGateway(
         paths=paths,
-        config=cfg,
+        config=replace(cfg, bicameral_wake_mode=False),
         vault_reader=VaultReader(paths.vault_dir),
         bridge=BridgeService(paths),
         external_fetcher=ExternalTextFetcher(
@@ -856,7 +856,7 @@ async def test_adversarial_mirror_three_way_sampling_coverage_rotation_and_blind
 
     runner = HarnessRunner(
         paths=initialized_paths,
-        config=cfg_m4,
+        config=replace(cfg_m4, bicameral_wake_mode=False),
         primary_adapter=MockLLMAdapter(spec=cfg_m4.primary_model, handler=_primary_m4),
         mirror_adapter=MockLLMAdapter(spec=cfg_m4.mirror_model, handler=_mirror_m4, default_role="mirror"),
         clock=clock,

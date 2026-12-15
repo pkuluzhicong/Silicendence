@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 import pytest
 
@@ -115,7 +116,7 @@ async def test_vault_blocks_path_traversal_symlinks_and_write_attempts_in_wake_a
         ws = CycleWorkspace(cycle_id=1, mode=mode)
         gw = ToolGateway(
             paths=initialized_paths,
-            config=test_config,
+            config=replace(test_config, bicameral_wake_mode=False),
             vault_reader=reader,
             bridge=bridge,
             external_fetcher=fetcher,

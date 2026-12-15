@@ -16,17 +16,24 @@ from typing import Any
 from bridge.service import BridgeService
 from harness.config import DataPaths, HarnessConfig
 from harness.context import ContextAssembler, TurnMessage
+from harness.executor import ExecutorHarness, build_executor_harness
 from harness.external import ExternalTextFetcher
 from harness.gateway import CycleWorkspace, SleepCommitProposal, ToolDispatchResult, ToolGateway
 from harness.git_repo import InstanceGitRepo, format_utc_iso
 from harness.ledger import MetabolicLedger, parse_utc_iso
-from harness.llm import LLMAdapter, LLMRequest, LLMUsage, compute_usage_cost_usd
+from harness.llm import LLMAdapter, LLMRequest, LLMUsage, MockLLMAdapter, compute_usage_cost_usd
 from harness.mirror import CrossModelMirror
 from harness.provenance import count_effective_memory_chars
 from harness.recompile import StatelessRecompiler
 from harness.sanitizer import sanitize_untrusted_text
 from harness.somatic import SomaticReadings
-from harness.vault_store import KeystoreIsolationError, VaultReader, assert_not_inside_forbidden_dirs, assert_not_inside_vault
+from harness.vault_store import (
+    KeystoreIsolationError,
+    ObservationIsolationError,
+    VaultReader,
+    assert_not_inside_forbidden_dirs,
+    assert_not_inside_vault,
+)
 from lineage.cold_seed import ColdSeedManifest, sha256_bytes, sha256_file, write_cold_seed_manifest
 
 
@@ -136,6 +143,8 @@ class HarnessRunner:
         config: HarnessConfig,
         primary_adapter: LLMAdapter,
         mirror_adapter: LLMAdapter,
+        executor_adapter: LLMAdapter | None = None,
+        executor_harness: ExecutorHarness | None = None,
         external_fetcher: ExternalTextFetcher | None = None,
         clock: Callable[[], datetime] | None = None,
         rng: random.Random | None = None,
@@ -145,6 +154,16 @@ class HarnessRunner:
         self.config = config
         self.primary_adapter = primary_adapter
         self.mirror_adapter = mirror_adapter
+        if executor_adapter is not None:
+            self.executor_adapter = executor_adapter
+        elif isinstance(primary_adapter, MockLLMAdapter):
+            self.executor_adapter = MockLLMAdapter(
+                spec=config.effective_executor_model,
+                default_role="executor",
+            )
+        else:
+            self.executor_adapter = primary_adapter
+        self._injected_executor_harness = executor_harness
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.rng = rng
 
@@ -159,7 +178,11 @@ class HarnessRunner:
         )
         self._pending_recovered_cycle_info: tuple[int, dict[str, Any]] | None = None
         self._active_cycle_id: int = 0
-        for adapter in (self.primary_adapter, self.mirror_adapter):
+        seen_adapters: set[int] = set()
+        for adapter in (self.primary_adapter, self.mirror_adapter, self.executor_adapter):
+            if id(adapter) in seen_adapters:
+                continue
+            seen_adapters.add(id(adapter))
             x402_cli = getattr(adapter, "x402_client", None)
             if x402_cli is not None:
                 x402_cli.bind_runtime_context(
@@ -452,165 +475,374 @@ class HarnessRunner:
         # ==========================
         # Phase 1: WAKE Mode Loop
         # ==========================
+        executor: ExecutorHarness = (
+            self._injected_executor_harness
+            if self._injected_executor_harness is not None
+            else build_executor_harness(
+                paths=self.paths,
+                config=self.config,
+                executor_adapter=self.executor_adapter,
+                vault_reader=self.vault_reader,
+                external_fetcher=self.external_fetcher,
+                ledger_getter=lambda: self.ledger,
+                reserve_floor_usd=self.config.sleep_reserve_floor_usd,
+                inbox_items_getter=lambda: [
+                    {
+                        "inquiry_id": r.inquiry_id,
+                        "vault_fragment_id": r.vault_fragment_id,
+                        "replied_at": r.replied_at,
+                        "question": r.question,
+                        "reply_text": r.reply_text,
+                    }
+                    for r in inbox_receipts
+                ],
+                cycle_notes_getter=lambda: list(workspace.cycle_notes),
+                on_vault_reference=workspace.record_vault_reference,
+                clock=self._now,
+            )
+        )
+
         wake_turns = 0
-        while workspace.mode == "WAKE":
-            if wake_turns >= self.config.max_wake_turns:
-                forced_sleep_reason = "max_wake_turns_reached"
-                detail = f"Reached max_wake_turns ({self.config.max_wake_turns}); forcing transition to SLEEP."
-                workspace.mode = "SLEEP"
-                workspace.entered_sleep_summary = detail
-                pending_trusted_envelope = ContextAssembler.build_trusted_interrupt_xml(forced_sleep_reason, detail)
-                break
+        executor_dispatches = 0
+        consecutive_idle_wake_ticks = 0
+        wake_max_tokens = (
+            min(self.config.principal_wake_max_tokens, self.config.primary_model.max_output_tokens)
+            if self.config.bicameral_wake_mode
+            else self.config.primary_model.max_output_tokens
+        )
 
-            wake_turns += 1
-            now_turn = self._now()
-            somatic = self._build_somatic_readings(
-                state=state,
-                cycle_id=cycle_id,
-                mode="WAKE",
-                wake_trigger=effective_trigger,
-                cycle_started_at=cycle_start_dt,
-                uncompacted_tokens=uncompacted_tokens,
-                now_utc=now_turn,
-            )
-            assembled = self.context_assembler.assemble(
-                memory_md=bootstrap_memory,
-                frontier_md=bootstrap_frontier,
-                inbox_receipts=inbox_receipts,
-                history=history,
-                somatic=somatic,
-                trailing_trusted_envelope=pending_trusted_envelope,
-            )
-            pending_trusted_envelope = ""
+        try:
+            while workspace.mode == "WAKE":
+                if wake_turns >= self.config.max_wake_turns:
+                    forced_sleep_reason = "max_wake_turns_reached"
+                    detail = f"Reached max_wake_turns ({self.config.max_wake_turns}); forcing transition to SLEEP."
+                    workspace.mode = "SLEEP"
+                    workspace.entered_sleep_summary = detail
+                    pending_trusted_envelope = ContextAssembler.build_trusted_interrupt_xml(forced_sleep_reason, detail)
+                    break
 
-            req = LLMRequest(
-                system_prompt=assembled.static_system_prefix,
-                messages=tuple(assembled.messages),
-                tools=gateway.available_tools(),
-                max_tokens=self.config.primary_model.max_output_tokens,
-                temperature=self.config.primary_model.temperature,
-            )
-            resp = await self.primary_adapter.complete(req)
+                wake_turns += 1
+                now_turn = self._now()
+                somatic = self._build_somatic_readings(
+                    state=state,
+                    cycle_id=cycle_id,
+                    mode="WAKE",
+                    wake_trigger=effective_trigger,
+                    cycle_started_at=cycle_start_dt,
+                    uncompacted_tokens=uncompacted_tokens,
+                    now_utc=now_turn,
+                )
+                assembled = self.context_assembler.assemble(
+                    memory_md=bootstrap_memory,
+                    frontier_md=bootstrap_frontier,
+                    inbox_receipts=inbox_receipts,
+                    history=history,
+                    somatic=somatic,
+                    trailing_trusted_envelope=pending_trusted_envelope,
+                )
+                pending_trusted_envelope = ""
 
-            now_after_llm = self._now()
-            turn_cost = compute_usage_cost_usd(self.config.primary_model, resp.usage)
-            self.ledger.settle(
-                now=now_after_llm,
-                real_api_cost_usd=turn_cost,
-                prompt_tokens=resp.usage.prompt_tokens,
-                completion_tokens=resp.usage.completion_tokens,
-                model=resp.model or self.config.primary_model.model,
-                cycle_id=cycle_id,
-            )
-            uncompacted_tokens = _update_context_watermark(uncompacted_tokens, resp.usage, resp.content)
+                req = LLMRequest(
+                    system_prompt=assembled.static_system_prefix,
+                    messages=tuple(assembled.messages),
+                    tools=gateway.available_tools(),
+                    max_tokens=wake_max_tokens,
+                    temperature=self.config.primary_model.temperature,
+                )
+                resp = await self.primary_adapter.complete(req)
 
-            assistant_msg = TurnMessage(
-                role="assistant",
-                content=sanitize_untrusted_text(resp.content),
-                tool_calls=resp.tool_calls,
-            )
-            history.append(assistant_msg)
+                now_after_llm = self._now()
+                turn_cost = compute_usage_cost_usd(self.config.primary_model, resp.usage)
+                self.ledger.settle(
+                    now=now_after_llm,
+                    real_api_cost_usd=turn_cost,
+                    prompt_tokens=resp.usage.prompt_tokens,
+                    completion_tokens=resp.usage.completion_tokens,
+                    model=resp.model or self.config.primary_model.model,
+                    cycle_id=cycle_id,
+                )
+                uncompacted_tokens = _update_context_watermark(uncompacted_tokens, resp.usage, resp.content)
 
-            self._append_cycle_log(
-                cycle_log_path,
-                "wake_llm_turn",
-                {
-                    "turn": wake_turns,
-                    "content": assistant_msg.content,
-                    "tool_calls": [asdict(tc) for tc in resp.tool_calls],
-                    "prompt_tokens": resp.usage.prompt_tokens,
-                    "completion_tokens": resp.usage.completion_tokens,
-                    "cost_usd": round(turn_cost, 6),
-                    "uncompacted_tokens": uncompacted_tokens,
-                },
-            )
+                assistant_msg = TurnMessage(
+                    role="assistant",
+                    content=sanitize_untrusted_text(resp.content),
+                    tool_calls=resp.tool_calls,
+                )
+                history.append(assistant_msg)
 
-            # Check threshold BEFORE dispatching external tools so breaching turn immediately revokes network tools
-            threshold = self._check_somatic_threshold(uncompacted_tokens, now_after_llm)
-            interrupt_xml_for_batch = ""
-            if threshold is not None and workspace.mode == "WAKE":
-                reason_code, detail = threshold
-                forced_sleep_reason = reason_code
-                workspace.mode = "SLEEP"
-                workspace.entered_sleep_summary = f"Forced SLEEP via {reason_code}"
-                effective_trigger = "threshold_interrupt"
-                interrupt_xml_for_batch = ContextAssembler.build_trusted_interrupt_xml(reason_code, detail)
                 self._append_cycle_log(
                     cycle_log_path,
-                    "threshold_interrupt",
-                    {"reason": reason_code, "detail": detail, "uncompacted_tokens": uncompacted_tokens},
+                    "wake_llm_turn",
+                    {
+                        "turn": wake_turns,
+                        "content": assistant_msg.content,
+                        "tool_calls": [asdict(tc) for tc in resp.tool_calls],
+                        "prompt_tokens": resp.usage.prompt_tokens,
+                        "completion_tokens": resp.usage.completion_tokens,
+                        "cost_usd": round(turn_cost, 6),
+                        "uncompacted_tokens": uncompacted_tokens,
+                    },
                 )
 
-            if resp.tool_calls:
-                for idx_tc, tc in enumerate(resp.tool_calls):
-                    try:
-                        result = await gateway.dispatch(tc, now=self._now())
-                    except KeystoreIsolationError as exc:
-                        result = ToolDispatchResult(
-                            ok=False,
-                            tool_name=tc.name,
-                            payload={
-                                "ok": False,
-                                "error": "keystore_isolation_violation",
-                                "mode": workspace.mode,
-                                "message": str(exc),
-                            },
-                        )
-                    result_json = result.to_sanitized_json()
-                    uncompacted_tokens += _estimate_text_tokens(result_json)
-
-                    # Re-check threshold after tool output growth as well
-                    if workspace.mode == "WAKE":
-                        post_tool_threshold = self._check_somatic_threshold(uncompacted_tokens, self._now())
-                        if post_tool_threshold is not None:
-                            reason_code, detail = post_tool_threshold
-                            forced_sleep_reason = reason_code
-                            workspace.mode = "SLEEP"
-                            workspace.entered_sleep_summary = f"Forced SLEEP via {reason_code}"
-                            effective_trigger = "threshold_interrupt"
-                            interrupt_xml_for_batch = ContextAssembler.build_trusted_interrupt_xml(reason_code, detail)
-                            self._append_cycle_log(
-                                cycle_log_path,
-                                "threshold_interrupt",
-                                {"reason": reason_code, "detail": detail, "uncompacted_tokens": uncompacted_tokens},
-                            )
-
-                    is_last_tc = idx_tc == len(resp.tool_calls) - 1
-                    history.append(
-                        TurnMessage(
-                            role="tool",
-                            content=result_json,
-                            tool_call_id=tc.id,
-                            tool_name=tc.name,
-                            trusted_system_envelope=interrupt_xml_for_batch if is_last_tc else "",
-                        )
-                    )
+                # Check threshold BEFORE dispatching external tools/executor so breaching turn immediately revokes access
+                threshold = self._check_somatic_threshold(uncompacted_tokens, now_after_llm)
+                interrupt_xml_for_batch = ""
+                if threshold is not None and workspace.mode == "WAKE":
+                    reason_code, detail = threshold
+                    forced_sleep_reason = reason_code
+                    workspace.mode = "SLEEP"
+                    workspace.entered_sleep_summary = f"Forced SLEEP via {reason_code}"
+                    effective_trigger = "threshold_interrupt"
+                    interrupt_xml_for_batch = ContextAssembler.build_trusted_interrupt_xml(reason_code, detail)
                     self._append_cycle_log(
                         cycle_log_path,
-                        "tool_result",
-                        {"mode": workspace.mode, "tool": tc.name, "ok": result.ok, "payload": result.payload},
+                        "threshold_interrupt",
+                        {"reason": reason_code, "detail": detail, "uncompacted_tokens": uncompacted_tokens},
                     )
-                interrupt_xml_for_batch = ""
-            else:
-                if workspace.mode == "WAKE":
-                    nudge = "Continue WAKE exploration or call `enter_sleep(summary)` when ready to reconsolidate memory."
-                    uncompacted_tokens += _estimate_text_tokens(nudge)
-                    history.append(TurnMessage(role="user", content=nudge))
-                elif interrupt_xml_for_batch:
-                    pending_trusted_envelope = interrupt_xml_for_batch
+
+                if resp.tool_calls:
+                    consecutive_idle_wake_ticks = 0
+                    for idx_tc, tc in enumerate(resp.tool_calls):
+                        try:
+                            result = await gateway.dispatch(tc, now=self._now())
+                        except KeystoreIsolationError as exc:
+                            result = ToolDispatchResult(
+                                ok=False,
+                                tool_name=tc.name,
+                                payload={
+                                    "ok": False,
+                                    "error": "keystore_isolation_violation",
+                                    "mode": workspace.mode,
+                                    "message": str(exc),
+                                },
+                            )
+                        result_json = result.to_sanitized_json()
+                        uncompacted_tokens += _estimate_text_tokens(result_json)
+
+                        # Re-check threshold after tool output growth as well
+                        if workspace.mode == "WAKE":
+                            post_tool_threshold = self._check_somatic_threshold(uncompacted_tokens, self._now())
+                            if post_tool_threshold is not None:
+                                reason_code, detail = post_tool_threshold
+                                forced_sleep_reason = reason_code
+                                workspace.mode = "SLEEP"
+                                workspace.entered_sleep_summary = f"Forced SLEEP via {reason_code}"
+                                effective_trigger = "threshold_interrupt"
+                                interrupt_xml_for_batch = ContextAssembler.build_trusted_interrupt_xml(
+                                    reason_code, detail
+                                )
+                                self._append_cycle_log(
+                                    cycle_log_path,
+                                    "threshold_interrupt",
+                                    {
+                                        "reason": reason_code,
+                                        "detail": detail,
+                                        "uncompacted_tokens": uncompacted_tokens,
+                                    },
+                                )
+
+                        is_last_tc = idx_tc == len(resp.tool_calls) - 1
+                        history.append(
+                            TurnMessage(
+                                role="tool",
+                                content=result_json,
+                                tool_call_id=tc.id,
+                                tool_name=tc.name,
+                                trusted_system_envelope=interrupt_xml_for_batch if is_last_tc else "",
+                            )
+                        )
+                        self._append_cycle_log(
+                            cycle_log_path,
+                            "tool_result",
+                            {"mode": workspace.mode, "tool": tc.name, "ok": result.ok, "payload": result.payload},
+                        )
+                    interrupt_xml_for_batch = ""
+                elif not self.config.bicameral_wake_mode:
+                    if workspace.mode == "WAKE":
+                        nudge = "Continue WAKE exploration or call `enter_sleep(summary)` when ready to reconsolidate memory."
+                        uncompacted_tokens += _estimate_text_tokens(nudge)
+                        history.append(TurnMessage(role="user", content=nudge))
+                    elif interrupt_xml_for_batch:
+                        pending_trusted_envelope = interrupt_xml_for_batch
+                else:
+                    if workspace.mode != "WAKE":
+                        if interrupt_xml_for_batch:
+                            pending_trusted_envelope = interrupt_xml_for_batch
+                        break
+
+                    if resp.content.strip():
+                        consecutive_idle_wake_ticks = 0
+                        if executor_dispatches >= self.config.executor_max_dispatches_per_cycle:
+                            quota_detail = (
+                                f"Reached executor_max_dispatches_per_cycle "
+                                f"({self.config.executor_max_dispatches_per_cycle}). Executor dispatches are "
+                                "exhausted for this WAKE cycle; call `enter_sleep(summary)` to consolidate memory."
+                            )
+                            quota_xml = ContextAssembler.build_trusted_interrupt_xml(
+                                "executor_quota_reached",
+                                quota_detail,
+                            )
+                            uncompacted_tokens += _estimate_text_tokens(quota_xml)
+                            history.append(
+                                TurnMessage(
+                                    role="user",
+                                    content="",
+                                    trusted_system_envelope=quota_xml,
+                                )
+                            )
+                            self._append_cycle_log(
+                                cycle_log_path,
+                                "executor_quota_reached",
+                                {
+                                    "dispatches": executor_dispatches,
+                                    "limit": self.config.executor_max_dispatches_per_cycle,
+                                },
+                            )
+                        else:
+                            executor_dispatches += 1
+                            try:
+                                exec_res = await executor.execute_turn(resp.content, cycle_id=cycle_id)
+                            except (KeystoreIsolationError, ObservationIsolationError) as exc:
+                                err_kind = (
+                                    "keystore_isolation_violation"
+                                    if isinstance(exc, KeystoreIsolationError)
+                                    else "observation_isolation_violation"
+                                )
+                                workspace.record_action(f"[SECURITY:WAKE] Blocked executor {err_kind}")
+                                sec_xml = ContextAssembler.build_trusted_interrupt_xml(
+                                    "security_isolation_blocked",
+                                    f"Executor blocked ({err_kind}): {exc}",
+                                )
+                                uncompacted_tokens += _estimate_text_tokens(sec_xml)
+                                history.append(
+                                    TurnMessage(
+                                        role="user",
+                                        content="",
+                                        trusted_system_envelope=sec_xml,
+                                    )
+                                )
+                                self._append_cycle_log(
+                                    cycle_log_path,
+                                    "executor_security_blocked",
+                                    {"error": err_kind, "message": str(exc)},
+                                )
+                                continue
+
+                            for vid in exec_res.referenced_vault_ids:
+                                workspace.record_vault_reference(vid)
+                            workspace.record_action(
+                                f"executor_dispatch[{exec_res.backend}]("
+                                f"steps={exec_res.steps_used}, fetches={exec_res.fetches_used}, "
+                                f"cost=${exec_res.cost_usd:.6f}, refs={list(exec_res.referenced_vault_ids)})"
+                            )
+                            briefing_xml = ContextAssembler.build_trusted_executor_briefing_xml(
+                                body=exec_res.briefing,
+                                cost_usd=exec_res.cost_usd,
+                                steps=exec_res.steps_used,
+                                refs=exec_res.referenced_vault_ids,
+                                backend=exec_res.backend,
+                                halted_by_reserve_floor=exec_res.halted_by_reserve_floor,
+                            )
+                            uncompacted_tokens += _estimate_text_tokens(briefing_xml)
+                            self._append_cycle_log(
+                                cycle_log_path,
+                                "executor_turn",
+                                {
+                                    "dispatch": executor_dispatches,
+                                    "backend": exec_res.backend,
+                                    "ok": exec_res.ok,
+                                    "steps_used": exec_res.steps_used,
+                                    "fetches_used": exec_res.fetches_used,
+                                    "cost_usd": round(exec_res.cost_usd, 6),
+                                    "referenced_vault_ids": list(exec_res.referenced_vault_ids),
+                                    "truncated": exec_res.truncated,
+                                    "halted_by_reserve_floor": exec_res.halted_by_reserve_floor,
+                                },
+                            )
+
+                            post_exec_threshold = self._check_somatic_threshold(uncompacted_tokens, self._now())
+                            if post_exec_threshold is None and exec_res.halted_by_reserve_floor:
+                                avail_now = self.ledger.preview_balance(self._now())
+                                post_exec_threshold = (
+                                    "sleep_reserve_floor_reached",
+                                    (
+                                        f"Executor halted at sleep_reserve_floor_usd (available=${avail_now:.4f}, "
+                                        f"floor=${self.config.sleep_reserve_floor_usd:.2f}). External tools are "
+                                        "immediately revoked; forcing transition to SLEEP."
+                                    ),
+                                )
+
+                            if post_exec_threshold is not None:
+                                reason_code, detail = post_exec_threshold
+                                forced_sleep_reason = reason_code
+                                workspace.mode = "SLEEP"
+                                workspace.entered_sleep_summary = f"Forced SLEEP via {reason_code}"
+                                effective_trigger = "threshold_interrupt"
+                                floor_xml = ContextAssembler.build_trusted_interrupt_xml(reason_code, detail)
+                                self._append_cycle_log(
+                                    cycle_log_path,
+                                    "threshold_interrupt",
+                                    {"reason": reason_code, "detail": detail, "uncompacted_tokens": uncompacted_tokens},
+                                )
+                                combined_env = f"{briefing_xml}\n\n{floor_xml}"
+                            else:
+                                combined_env = briefing_xml
+
+                            history.append(
+                                TurnMessage(
+                                    role="user",
+                                    content="",
+                                    trusted_system_envelope=combined_env,
+                                )
+                            )
+                    else:
+                        consecutive_idle_wake_ticks += 1
+                        if consecutive_idle_wake_ticks >= self.config.max_consecutive_idle_wake_ticks:
+                            forced_sleep_reason = "idle_principal_stall"
+                            stall_detail = (
+                                f"Principal emitted {consecutive_idle_wake_ticks} consecutive empty WAKE response(s) "
+                                "without tool calls; forcing transition to SLEEP."
+                            )
+                            workspace.mode = "SLEEP"
+                            workspace.entered_sleep_summary = f"Forced SLEEP via {forced_sleep_reason}"
+                            pending_trusted_envelope = ContextAssembler.build_trusted_interrupt_xml(
+                                forced_sleep_reason,
+                                stall_detail,
+                            )
+                            self._append_cycle_log(
+                                cycle_log_path,
+                                "idle_principal_stall",
+                                {"idle_ticks": consecutive_idle_wake_ticks},
+                            )
+                            break
+                        idle_xml = ContextAssembler.build_trusted_interrupt_xml(
+                            "empty_principal_turn",
+                            "Empty WAKE response received. Emit a direct first-person instruction for the Executor "
+                            "or call `enter_sleep(summary)`.",
+                        )
+                        uncompacted_tokens += _estimate_text_tokens(idle_xml)
+                        history.append(
+                            TurnMessage(
+                                role="user",
+                                content="",
+                                trusted_system_envelope=idle_xml,
+                            )
+                        )
+        finally:
+            await executor.close_cycle()
 
         # Persist state transition into SLEEP (still keeping `in_progress_cycle_id = cycle_id` until commit!)
         state.mode = "SLEEP"
         state.uncompacted_cycle_tokens = uncompacted_tokens
         state.save(self.paths.state_json, vault_dir=self.paths.vault_dir)
 
+        sleep_intro = (
+            "Entered SLEEP mode. External network tools are disabled. Review cycle logs and vault, "
+            "update `MEMORY.md` (with mandatory provenance tags) / `FRONTIER.md` within character limits, "
+            "optionally post at most one carbon inquiry, and call "
+            "`commit_sleep_and_schedule(commit_msg, duration_s, intention)`."
+        )
         if history and history[-1].role == "assistant":
-            sleep_intro = (
-                "Entered SLEEP mode. External network tools are disabled. Review cycle logs and vault, "
-                "update `MEMORY.md` (with mandatory provenance tags) / `FRONTIER.md` within character limits, "
-                "optionally post at most one carbon inquiry, and call "
-                "`commit_sleep_and_schedule(commit_msg, duration_s, intention)`."
-            )
             uncompacted_tokens += _estimate_text_tokens(sleep_intro)
             history.append(
                 TurnMessage(
@@ -618,6 +850,20 @@ class HarnessRunner:
                     content=sleep_intro,
                     trusted_system_envelope=pending_trusted_envelope,
                 )
+            )
+            pending_trusted_envelope = ""
+        elif history and history[-1].role == "user" and not history[-1].content:
+            last_u = history[-1]
+            merged_env = (
+                f"{last_u.trusted_system_envelope}\n\n{pending_trusted_envelope}"
+                if (last_u.trusted_system_envelope and pending_trusted_envelope)
+                else (last_u.trusted_system_envelope or pending_trusted_envelope)
+            )
+            uncompacted_tokens += _estimate_text_tokens(sleep_intro)
+            history[-1] = TurnMessage(
+                role="user",
+                content=sleep_intro,
+                trusted_system_envelope=merged_env,
             )
             pending_trusted_envelope = ""
 

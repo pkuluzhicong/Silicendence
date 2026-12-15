@@ -6,6 +6,7 @@ Short-Interval Trial Somatic Bounds, and `--verbose` Live Sanitized Telemetry
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import io
@@ -907,7 +908,7 @@ async def test_short_interval_verbose_voyage_and_immediate_homecoming_full_refun
 
     runner = TravelerRunner(
         paths=paths,
-        config=cfg,
+        config=replace(cfg, bicameral_wake_mode=False),
         primary_adapter=primary_adapter,
         mirror_adapter=mirror_adapter,
         scout_adapter=scout_adapter,

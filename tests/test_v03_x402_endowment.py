@@ -6,6 +6,7 @@ Four Anti-Drain / Anti-Substitution Guardrails, and 0-Token On-Chain Ledger Reco
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -1406,7 +1407,7 @@ async def test_onchain_usdc_reconciliation_rpc_fallback_return_ticket_homecoming
     beacon_file = tmp_path / "beacon.json"
     runner = TravelerRunner(
         paths=paths,
-        config=cfg,
+        config=replace(cfg, bicameral_wake_mode=False),
         primary_adapter=primary_adapter,
         mirror_adapter=mirror_adapter,
         beacon_poller=BeaconPoller(pk_home=home_info["pk_home"]),

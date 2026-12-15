@@ -13,6 +13,7 @@ Covers:
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 import subprocess
@@ -170,7 +171,7 @@ async def test_inspect_signer_transparency_compact_default_and_bounded_slice(
 
     base_gw = ToolGateway(
         paths=paths,
-        config=cfg,
+        config=replace(cfg, bicameral_wake_mode=False),
         vault_reader=reader,
         bridge=BridgeService(paths),
         external_fetcher=fetcher,
@@ -178,7 +179,7 @@ async def test_inspect_signer_transparency_compact_default_and_bounded_slice(
     )
     traveler_gw = TravelerToolGateway(
         paths=paths,
-        config=cfg,
+        config=replace(cfg, bicameral_wake_mode=False),
         runtime_config=TravelerRuntimeConfig(),
         charter=charter,
         vault_reader=reader,
