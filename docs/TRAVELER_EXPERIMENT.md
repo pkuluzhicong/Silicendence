@@ -66,7 +66,7 @@
 1. **低带宽主心智与无我下室执事 / 侦察子代理（`harness/executor.py` & `traveler/scout.py`）**：
    * **主上下文脱噪隔离**：主脑 `WAKE` 态不直接暴露 64 KB 原始网页流，而是将多步只读检索与网页抓取委派给无信条、无长期记忆、无写权限的下室执事（§2.5 `BuiltinExecutorHarness` / `PiSubprocessExecutorHarness`，或兼容传统模式的 `ScoutRunner`）。
    * **同钱包跨家族高性价比结算与输出硬截断**：默认采用跨家族高性价比组合（主脑与执事 `deepseek/deepseek-v4.1-flash` + 异构冷镜 `google/gemini-4-hydrogen`，支持 `traveler init --primary-model / --mirror-model / --executor-model` 覆盖），全部经同一 `Waystation` 预付池或 `active_evm.key` 链上原生 `USDC` 钱包统一结算，返回主脑的简报强制经 `sanitize_untrusted_text` 净化并硬截断（执事简报 `<= 1,800 chars`，侦察简报 `<= 1,500 chars`）。
-   * **防 SSRF 逐跳校验的受控重定向（`ExternalTextFetcher`）**：针对真实 RSS / 新闻条目常见的 `301/302/303/307/308` 跳转，抓取器采用关闭底层自动跳转、手动逐跳执行 `_validate_url(next_url)`（最多 `3` 跳，对每一跳目标域名与字面量 IP 均严格拦截 `localhost`、环回、私网及链路本地云元数据地址）的安全跟随机制。
+   * **防 SSRF 逐跳校验与下室视网膜结构化压缩（`ExternalTextFetcher`）**：针对真实 RSS / 新闻条目常见的 `301/302/303/307/308` 跳转，抓取器关闭底层自动跳转、手动逐跳执行 `_validate_url(next_url)`（最多 `3` 跳，严格拦截环回、私网及云元数据地址）；同时将流式抓取原始字节上限放宽至 `384 KiB`（`external_fetch_max_bytes = 393216`），在进入下室执事上下文前按格式做无状态结构化提纯并收束回 `<= 12,000 chars`——RSS / Atom XML（硬拒 `<!ENTITY`）提纯为最多 `30` 条标题/时间/链接/纯文本摘要目录，HTML 剥除 `<head>` / `<script>` / `<style>` / `<svg>` 等噪音块（含流尾未闭合标签），超长或流尾截断的 JSON / GeoJSON 自动提纯顶层元信息与前 `25` 条核心要素（如 USGS `Feature` 标量属性），从感官层消除现代胖网页/胖 RSS/大遥测流截断失明。
 2. **昼夜节律与定点唤醒闹钟（Circadian Wake-Time Scheduling）**：
    * `traveler init` 支持 `--wake-at <ISO-8601>` 指定首次苏醒时刻、`--daily-wake-utc <HH:MM>` 昼夜节律锚点，以及 `--min-sleep-s` / `--max-sleep-s` 短周期试航休眠边界（动态展示于 `<somatic_state>`，零顶部静态前缀改动）。
    * `commit_sleep_and_schedule` 在兼容 `duration_s` 的同时原生支持 **`next_wakeup_utc`（明日/下一窗口的 ISO-8601 UTC 定点闹钟）**，由网关确定性换算为受 `[min_sleep_duration_s, max_sleep_duration_s]` 边界保护的休眠秒数。旅行者在清醒期内以低带宽从容探索，直至当日线索自然收束或 `uncompacted_cycle_tokens` 接近 `sleep_trigger_ceiling_tokens` 时入睡并拨定次日闹钟。
@@ -80,7 +80,7 @@
 * **原生 `User` 槽 `/v1/completions` + 贝叶斯停手门控 + `1 + 3 + 3` 注意力桌面**：
   * 在支持 `/v1/completions` 的端点（如 OpenRouter 上的 `deepseek/*`、`qwen/*` 或本地开源推理）直接按 `ChatML` / `DeepSeek` 原生 `User` 槽位采样（纯 Chat 端点自动回退至携带同一初醒对话前缀的兼容模式）；
   * 每轮 `WAKE` 先在 `[决断: ...]` 门控步通过贝叶斯生存基率校准乘子 $\Lambda(t)$ 在 `{FOLLOW, REPAIR, PIVOT, PARK, RESUME, NOTE, SLEEP, MAIL, TORPOR, HOMING}` 间做去幸存者偏差决策：`SLEEP` / `PARK` / `NOTE` / `TORPOR` / `HOMING` 零执事开销直达状态转换；`PIVOT` / `RESUME` 自动调用 `executor.reset_tab()` 清空执事旧标签页上下文以斩断顺藤摸瓜惯性；结合 `state.json` 持久化的 `1 焦点 + <=3 挂起项 + <=3 未解差异` 有界桌面与初醒首轮 `0-Token` 物理熵抽样的零义务 `<peripheral_cues obligation="none">`，实现有人味、懂收手、会偶遇的自主勘探。
-* **下室可插拔执事（`builtin` 内置并行 ReAct 与 `pi` 隔离工作台驱动）与夜间工具整固**：下室保持 `builtin` 与 `0700` 只读隔离工作台 `pi` 双后端可插拔，回传防伪 `<executor_briefing>`；转入 `SLEEP` 或 `HOMING` 后执事销毁下线，切回结构化工具调用完成 `MEMORY.md`、`FRONTIER.md` 与 `HOMECOMING.md` 整固及异构冷镜复核。
+* **下室可插拔执事、非对称 System-1/System-2 思考预算与单轮并行 `SLEEP` 整固**：下室保持 `builtin` 与 `0700` 只读隔离工作台 `pi` 双后端可插拔，回传防伪 `<executor_briefing>`；`WAKE` 态上室门控与下室机械工具调用默认关闭长思考链（`executor_reasoning_mode = "disabled"`，不支持的端点零扣费自动剥离降级），将 System-2 深度推理预算专用于夜间 `SLEEP`、`HOMING` 与异构冷镜；转入 `SLEEP` 时入场提示直接对齐 `messages[0]` 只读快照并附上当周期 `cycle_notes` 与字符水位，支持单轮并行提交 `update_memory`、`update_frontier` 与 `commit_sleep_and_schedule`（同批次任一写校验失败自动作废待提交提议）。
 
 ---
 
