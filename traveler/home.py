@@ -35,11 +35,14 @@ from harness.signer import (
 )
 from harness.x402 import (
     DEFAULT_BASE_RPC_URL,
+    DEFAULT_POLYGON_RPC_URL,
     EIP3009RefundTxPlanItem,
     USDCRefundVoucherBundle,
     USDC_ATOMIC_PER_UNIT,
+    assert_official_native_usdc,
     broadcast_eip3009_refund_vouchers,
     query_base_usdc_balance,
+    resolve_default_rpc_url_for_chain,
     select_refund_vouchers_for_balance,
 )
 
@@ -85,6 +88,9 @@ _FORBIDDEN_RECEIPT_SECRET_KEYS = frozenset(
         "evm_private_key",
         "active_evm_key",
         "payment_private_key",
+        "relayer_private_key",
+        "waystation_relayer_private_key",
+        "openrouter_api_key",
         "raw_iq",
         "iq_bytes",
     }
@@ -378,6 +384,7 @@ def build_unsigned_homecoming_core(
     delivered_to_email: str,
     payment_wallet_address: str = "",
     x402_settlement_summary: dict[str, Any] | None = None,
+    waystation_settlement_summary: dict[str, Any] | None = None,
     usdc_refund_bundle: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Construct deterministic core dictionary of `homecoming_bundle.json` prior to digest & signing."""
@@ -406,6 +413,8 @@ def build_unsigned_homecoming_core(
         core["payment_wallet_address"] = payment_wallet_address
     if x402_settlement_summary is not None:
         core["x402_settlement_summary"] = dict(x402_settlement_summary)
+    if waystation_settlement_summary is not None:
+        core["waystation_settlement_summary"] = dict(waystation_settlement_summary)
     if usdc_refund_bundle is not None:
         core["usdc_refund_bundle"] = dict(usdc_refund_bundle)
     return core
@@ -540,6 +549,15 @@ def verify_homecoming_bundle(
             errors.append("Malformed 'x402_settlement_summary' in homecoming bundle (expected JSON object).")
         elif _contains_secret_key_names(x402_sum):
             errors.append("Security violation: forbidden secret-key field detected inside x402_settlement_summary.")
+
+    ws_sum = raw_obj.get("waystation_settlement_summary")
+    if ws_sum is not None:
+        if not isinstance(ws_sum, dict):
+            errors.append("Malformed 'waystation_settlement_summary' in homecoming bundle (expected JSON object).")
+        elif _contains_secret_key_names(ws_sum):
+            errors.append(
+                "Security violation: forbidden secret-key field detected inside waystation_settlement_summary."
+            )
 
     refund_b = raw_obj.get("usdc_refund_bundle")
     if refund_b is not None:
@@ -771,7 +789,7 @@ class HomePortManager:
         recovery_path: Path | str | None = None,
         traveler_id: str | None = None,
         expected_genesis_pubkey: str | None = None,
-        rpc_url: str = DEFAULT_BASE_RPC_URL,
+        rpc_url: str | None = None,
         broadcast: bool = False,
         relayer_private_key: str | bytes | None = None,
         relayer_key_env: str | None = None,
@@ -779,7 +797,7 @@ class HomePortManager:
         now_unix: int | None = None,
         rpc_transport: httpx.AsyncBaseTransport | None = None,
     ) -> ClaimRefundOutcome:
-        """Claim remaining Base native USDC via verified `homecoming_bundle.json` or unlocked `cold_seed_recovery.json`."""
+        """Claim remaining Polygon or Base native USDC via verified `homecoming_bundle.json` or unlocked `cold_seed_recovery.json`."""
         sources_provided = sum(
             1
             for src in (
@@ -812,9 +830,11 @@ class HomePortManager:
             effective_now_dt = datetime.fromtimestamp(effective_now_unix, tz=timezone.utc)
 
         effective_transport = rpc_transport if rpc_transport is not None else _DEFAULT_CLAIM_RPC_TRANSPORT
-        effective_rpc = str(rpc_url or DEFAULT_BASE_RPC_URL).strip()
-        if not effective_rpc:
-            raise HomePortError("rpc_url cannot be empty")
+        explicit_rpc: str | None = None
+        if rpc_url is not None:
+            explicit_rpc = str(rpc_url).strip()
+            if not explicit_rpc:
+                raise HomePortError("rpc_url cannot be empty")
 
         resolved_relayer_key: str | bytes | None = None
         if broadcast:
@@ -857,6 +877,12 @@ class HomePortManager:
                 )
             assert_no_forbidden_secret_keys(raw_refund, label="usdc_refund_bundle")
             refund_bundle = USDCRefundVoucherBundle.from_dict(raw_refund)
+            assert_official_native_usdc(refund_bundle.chain_id, refund_bundle.asset_address)
+            effective_rpc = (
+                explicit_rpc
+                if explicit_rpc is not None
+                else resolve_default_rpc_url_for_chain(refund_bundle.chain_id)
+            )
 
             onchain = await query_base_usdc_balance(
                 refund_bundle.from_address,
@@ -931,6 +957,12 @@ class HomePortManager:
             )
         assert_no_forbidden_secret_keys(raw_deadman, label="deadman_usdc_refund_bundle")
         refund_bundle = USDCRefundVoucherBundle.from_dict(raw_deadman)
+        assert_official_native_usdc(refund_bundle.chain_id, refund_bundle.asset_address)
+        effective_rpc = (
+            explicit_rpc
+            if explicit_rpc is not None
+            else resolve_default_rpc_url_for_chain(refund_bundle.chain_id)
+        )
 
         # Pre-check Circle `validAfter` timelock BEFORE querying/broadcasting so pre-unlock attempts hard-abort immediately
         _ = select_refund_vouchers_for_balance(refund_bundle, 0, now_unix=effective_now_unix)

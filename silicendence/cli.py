@@ -40,6 +40,7 @@ from harness.signer import (
 from harness.vault_store import VALID_SOURCE_TYPES, VaultError, VaultIngester, VaultReader
 from harness.x402 import (
     DEFAULT_BASE_RPC_URL,
+    DEFAULT_POLYGON_RPC_URL,
     X402Config,
     X402Error,
     query_base_usdc_balance,
@@ -61,6 +62,17 @@ from traveler.runner import (
     TravelerRuntimeState,
     collect_traveler_status,
     initialize_traveler_data_dir,
+)
+from waystation.client import WaystationPaymentClient, summarize_waystation_receipts
+from waystation.ledger import WaystationError, WaystationLedger, resolve_waystation_dir
+from waystation.server import (
+    DEFAULT_OPENROUTER_BASE_URL,
+    DEFAULT_WAYSTATION_HOST,
+    DEFAULT_WAYSTATION_PORT,
+    WaystationApp,
+    WaystationConfig,
+    WaystationHTTPServer,
+    init_waystation_dir,
 )
 
 
@@ -349,8 +361,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     h_claim_p.add_argument(
         "--rpc-url",
-        default=DEFAULT_BASE_RPC_URL,
-        help=f"Base JSON-RPC endpoint URL (default: {DEFAULT_BASE_RPC_URL}).",
+        default=None,
+        help=(
+            "Optional JSON-RPC endpoint URL override "
+            f"(auto-selected by bundle chain_id: Polygon 137 -> {DEFAULT_POLYGON_RPC_URL}, "
+            f"Base 8453 -> {DEFAULT_BASE_RPC_URL})."
+        ),
     )
     h_claim_p.add_argument(
         "--broadcast",
@@ -472,10 +488,44 @@ def build_parser() -> argparse.ArgumentParser:
         "--x402",
         action="store_true",
         help=(
-            "Configure API-keyless x402 Base USDC endowment in `config.yaml` "
-            "(default: deepseek/deepseek-v4.1-flash primary & scout + google/gemini-4-hydrogen mirror, "
+            "Configure API-keyless x402 native USDC endowment in `config.yaml` "
+            "(default: deepseek/deepseek-v4.1-flash primary & executor + google/gemini-4-hydrogen mirror, "
             "`daily_allowance_usd=0.0`)."
         ),
+    )
+    t_init_p.add_argument(
+        "--waystation-url",
+        dest="waystation_url",
+        default=None,
+        help="Optional whitelisted Waystation base URL for zero-markup prepaid OpenRouter inference.",
+    )
+    t_init_p.add_argument(
+        "--payment-chain",
+        dest="payment_chain",
+        default=None,
+        choices=["polygon", "base"],
+        help="Official native USDC settlement chain ('polygon' [eip155:137] or 'base' [eip155:8453]).",
+    )
+    t_init_p.add_argument(
+        "--payment-rail",
+        dest="payment_rail",
+        default=None,
+        choices=["waystation", "x402", "dual"],
+        help="Payment settlement rail ('waystation' | 'x402' | 'dual').",
+    )
+    t_init_p.add_argument(
+        "--topup-tranche-usd",
+        dest="topup_tranche_usd",
+        type=float,
+        default=0.25,
+        help="Fractional EIP-3009 Waystation topup tranche in USD (default: 0.25).",
+    )
+    t_init_p.add_argument(
+        "--low-watermark-usd",
+        dest="low_watermark_usd",
+        type=float,
+        default=0.05,
+        help="Waystation prepaid balance low watermark in USD triggering auto-topup (default: 0.05).",
     )
     t_init_p.add_argument(
         "--primary-model",
@@ -654,7 +704,131 @@ def build_parser() -> argparse.ArgumentParser:
     )
     t_stat_p.add_argument("--json", action="store_true", dest="as_json", help="Emit status as JSON.")
 
+    # 12. silicendence waystation {init,register-traveler,status,close-traveler,serve}
+    ws_dir_parent = argparse.ArgumentParser(add_help=False)
+    ws_dir_parent.add_argument(
+        "--waystation-dir",
+        default=argparse.SUPPRESS,
+        help="Waystation state directory outside repo/data_dir/home_dir (default: ~/.silicendence-waystation).",
+    )
+
+    ws_parser = sub.add_parser(
+        "waystation",
+        help="Whitelisted lineage Waystation (`--waystation-dir`): integer nano_usd ledger & OpenRouter settlement.",
+    )
+    ws_parser.add_argument(
+        "--waystation-dir",
+        default=None,
+        help="Waystation state directory outside repo/data_dir/home_dir (default: ~/.silicendence-waystation).",
+    )
+    ws_sub = ws_parser.add_subparsers(dest="waystation_cmd", required=True)
+
+    ws_init_p = ws_sub.add_parser(
+        "init",
+        parents=[ws_dir_parent],
+        help="Initialize Waystation directory (`0o700`), config, and SQLite WAL `nano_usd` ledger (`0o600`).",
+    )
+    ws_init_p.add_argument(
+        "--treasury-address",
+        required=True,
+        help="Waystation EIP-55 EVM treasury recipient address (`0x...`) for EIP-3009 USDC topups.",
+    )
+    ws_init_p.add_argument(
+        "--allowed-chain",
+        default="polygon",
+        choices=["polygon", "base", "both"],
+        help="Permitted official native USDC settlement chain(s) (default: polygon).",
+    )
+    ws_init_p.add_argument(
+        "--rpc-url",
+        default=None,
+        help="Optional JSON-RPC URL override for on-chain EIP-3009 relayer settlement.",
+    )
+    ws_init_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    ws_reg_p = ws_sub.add_parser(
+        "register-traveler",
+        parents=[ws_dir_parent],
+        help="Whitelist a Traveler genesis Ed25519 identity (`pk_0`) on this Waystation.",
+    )
+    ws_reg_p.add_argument("--traveler-id", required=True, help="Unique Traveler identifier.")
+    ws_reg_p.add_argument("--genesis-pubkey", required=True, help="Traveler genesis Ed25519 public key (`pk_0`).")
+    ws_reg_p.add_argument(
+        "--payment-wallet",
+        default=None,
+        help="Optional Traveler EVM payment wallet address (`0x...`) to lock at registration.",
+    )
+    ws_reg_p.add_argument(
+        "--allowed-chain",
+        default=None,
+        choices=["polygon", "base"],
+        help="Optional per-traveler chain restriction ('polygon' or 'base').",
+    )
+    ws_reg_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    ws_stat_p = ws_sub.add_parser(
+        "status",
+        parents=[ws_dir_parent],
+        help="Inspect Waystation treasury configuration and whitelisted Traveler prepaid balances.",
+    )
+    ws_stat_p.add_argument("--traveler-id", default=None, help="Optional Traveler ID to inspect in detail.")
+    ws_stat_p.add_argument("--json", action="store_true", dest="as_json", help="Emit status as JSON.")
+
+    ws_close_p = ws_sub.add_parser(
+        "close-traveler",
+        parents=[ws_dir_parent],
+        help="Close a Traveler's Waystation session and emit final sanitized settlement summary.",
+    )
+    ws_close_p.add_argument("--traveler-id", required=True, help="Traveler ID to close.")
+    ws_close_p.add_argument("--json", action="store_true", dest="as_json", help="Emit summary as JSON.")
+
+    ws_serve_p = ws_sub.add_parser(
+        "waystation-serve" if False else "serve",
+        parents=[ws_dir_parent],
+        help="Run Waystation HTTP/1.1 server (default: 127.0.0.1:8787, 2 MiB body cap).",
+    )
+    ws_serve_p.add_argument("--host", default=DEFAULT_WAYSTATION_HOST, help=f"Bind host (default: {DEFAULT_WAYSTATION_HOST}).")
+    ws_serve_p.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_WAYSTATION_PORT,
+        help=f"Bind TCP port (default: {DEFAULT_WAYSTATION_PORT}).",
+    )
+    ws_serve_p.add_argument(
+        "--openrouter-base-url",
+        default=DEFAULT_OPENROUTER_BASE_URL,
+        help=f"Upstream OpenRouter API base URL (default: {DEFAULT_OPENROUTER_BASE_URL}).",
+    )
+    ws_serve_p.add_argument(
+        "--openrouter-key-env",
+        default="OPENROUTER_API_KEY",
+        help="Environment variable holding upstream OpenRouter API key (default: OPENROUTER_API_KEY).",
+    )
+    ws_serve_p.add_argument(
+        "--relayer-key-env",
+        default="WAYSTATION_RELAYER_PRIVATE_KEY",
+        help="Environment variable holding relayer EVM private key for EIP-3009 Gas (default: WAYSTATION_RELAYER_PRIVATE_KEY).",
+    )
+
     return parser
+
+
+def _build_shared_waystation_client(cfg: HarnessConfig, paths: DataPaths, *, force_mock: bool) -> WaystationPaymentClient | None:
+    if force_mock or not cfg.waystation_url or cfg.payment_rail not in ("waystation", "dual"):
+        return None
+    return WaystationPaymentClient(
+        waystation_url=cfg.waystation_url,
+        keystore_dir=paths.keystore_dir,
+        network=cfg.x402_network,
+        asset_address=cfg.x402_asset_address,
+        rpc_url=cfg.x402_rpc_url,
+        topup_tranche_usd=cfg.waystation_topup_tranche_usd,
+        low_watermark_usd=cfg.waystation_low_watermark_usd,
+        receipts_log_path=paths.waystation_receipts_jsonl,
+        vault_dir=paths.vault_dir,
+        holdout_dir=paths.holdout_dir,
+        observer_dir=paths.observer_dir,
+    )
 
 
 def _build_configured_llm_adapter(
@@ -665,6 +839,7 @@ def _build_configured_llm_adapter(
     force_mock: bool,
     default_role: str,
     receipts_log_path: Path | None = None,
+    waystation_client: WaystationPaymentClient | None = None,
 ) -> LLMAdapter:
     return build_llm_adapter(
         spec,
@@ -673,6 +848,12 @@ def _build_configured_llm_adapter(
         keystore_dir=paths.keystore_dir,
         x402_config=X402Config.from_harness_config(cfg, paths=paths),
         receipts_log_path=receipts_log_path,
+        waystation_receipts_log_path=paths.waystation_receipts_jsonl,
+        payment_rail=cfg.payment_rail,
+        waystation_url=cfg.waystation_url,
+        waystation_client=waystation_client,
+        waystation_topup_tranche_usd=cfg.waystation_topup_tranche_usd,
+        waystation_low_watermark_usd=cfg.waystation_low_watermark_usd,
     )
 
 
@@ -1047,6 +1228,7 @@ def _cmd_status(args: argparse.Namespace, paths: DataPaths) -> int:
 def _cmd_run(args: argparse.Namespace, paths: DataPaths) -> int:
     _require_initialized(paths)
     cfg = HarnessConfig.load(paths.config_file if paths.config_file.exists() else None)
+    shared_ws = _build_shared_waystation_client(cfg, paths, force_mock=bool(args.mock))
     primary = _build_configured_llm_adapter(
         cfg.primary_model,
         cfg=cfg,
@@ -1054,6 +1236,7 @@ def _cmd_run(args: argparse.Namespace, paths: DataPaths) -> int:
         force_mock=bool(args.mock),
         default_role="primary",
         receipts_log_path=paths.x402_receipts_jsonl,
+        waystation_client=shared_ws,
     )
     mirror = _build_configured_llm_adapter(
         cfg.mirror_model,
@@ -1062,6 +1245,7 @@ def _cmd_run(args: argparse.Namespace, paths: DataPaths) -> int:
         force_mock=bool(args.mock),
         default_role="mirror",
         receipts_log_path=paths.x402_receipts_jsonl,
+        waystation_client=shared_ws,
     )
     executor = (
         _build_configured_llm_adapter(
@@ -1071,6 +1255,7 @@ def _cmd_run(args: argparse.Namespace, paths: DataPaths) -> int:
             force_mock=bool(args.mock),
             default_role="executor",
             receipts_log_path=paths.x402_receipts_jsonl,
+            waystation_client=shared_ws,
         )
         if (cfg.executor_model is not None or cfg.scout_model is not None or bool(args.mock))
         else primary
@@ -1276,6 +1461,11 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             max_sleep_duration_s=args.max_sleep_s,
             runtime_config=rt_cfg,
             use_x402=bool(args.x402),
+            waystation_url=args.waystation_url,
+            payment_chain=args.payment_chain,
+            payment_rail=args.payment_rail,
+            waystation_topup_tranche_usd=args.topup_tranche_usd,
+            waystation_low_watermark_usd=args.low_watermark_usd,
             primary_model_override=args.primary_model,
             mirror_model_override=args.mirror_model,
             scout_model_override=args.scout_model,
@@ -1293,6 +1483,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             pause_systemd_service=args.pause_service,
             allow_os_entropy_only=bool(args.allow_os_entropy_only),
         )
+        loaded_cfg = HarnessConfig.load(paths.config_file)
         if args.as_json:
             print(
                 json.dumps(
@@ -1302,6 +1493,10 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                         "next_wakeup_at": info.get("next_wakeup_at"),
                         "preferred_daily_wake_utc": rt_cfg.preferred_daily_wake_utc,
                         "x402_enabled": bool(args.x402),
+                        "payment_rail": loaded_cfg.payment_rail,
+                        "waystation_url": loaded_cfg.waystation_url,
+                        "waystation_topup_tranche_usd": loaded_cfg.waystation_topup_tranche_usd,
+                        "waystation_low_watermark_usd": loaded_cfg.waystation_low_watermark_usd,
                         "payment_wallet_address": receipt.payment_wallet_address,
                         "payment_network": receipt.payment_network,
                         "payment_asset": receipt.payment_asset,
@@ -1358,14 +1553,14 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                 if rt_cfg.preferred_daily_wake_utc:
                     wake_line += f" (preferred_daily_wake_utc={rt_cfg.preferred_daily_wake_utc})"
                 print(wake_line)
-            if args.x402:
-                loaded_cfg = HarnessConfig.load(paths.config_file)
+            if args.x402 or loaded_cfg.waystation_url:
                 exec_m = loaded_cfg.executor_model or loaded_cfg.scout_model
                 print(
-                    "  x402 Endowment Mode       : enabled "
-                    f"(primary={loaded_cfg.primary_model.model}, mirror={loaded_cfg.mirror_model.model}, "
+                    f"  On-Chain Endowment Mode   : rail={loaded_cfg.payment_rail} "
+                    f"(waystation={loaded_cfg.waystation_url or 'none'}, "
+                    f"primary={loaded_cfg.primary_model.model}, mirror={loaded_cfg.mirror_model.model}, "
                     f"executor={exec_m.model if exec_m else 'none'} [backend={loaded_cfg.executor_backend}], "
-                    f"scout={loaded_cfg.scout_model.model if loaded_cfg.scout_model else 'none'}, daily_allowance_usd=0.0)"
+                    f"daily_allowance_usd=0.0)"
                 )
         return 0
 
@@ -1435,6 +1630,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
         local_before = ledger.preview_balance()
         onchain_usdc: float | None = None
         onchain_atomic: int | None = None
+        waystation_prepaid_usd: float | None = None
         if args.sync:
             onchain_res = _run_async(
                 query_base_usdc_balance(
@@ -1446,7 +1642,31 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             )
             onchain_usdc = onchain_res.balance_usdc
             onchain_atomic = onchain_res.atomic_balance
-            ledger.reconcile_onchain_balance(onchain_usdc)
+            ws_bonus = 0.0
+            if cfg.waystation_url and cfg.payment_rail in ("waystation", "dual"):
+                try:
+                    ws_cli = WaystationPaymentClient(
+                        waystation_url=cfg.waystation_url,
+                        keystore_dir=paths.keystore_dir,
+                        network=network_id,
+                        asset_address=asset_addr,
+                        rpc_url=effective_rpc,
+                        timeout_s=cfg.external_fetch_timeout_s,
+                    )
+                    ws_snap = _run_async(ws_cli.get_balance())
+                    waystation_prepaid_usd = max(0.0, float(ws_snap.balance_usd))
+                    ws_bonus = waystation_prepaid_usd
+                except Exception:
+                    if paths.waystation_receipts_jsonl.is_file():
+                        ws_loc = summarize_waystation_receipts(
+                            paths.waystation_receipts_jsonl,
+                            default_network=network_id,
+                            default_asset=asset_addr,
+                            keystore_dir=paths.keystore_dir,
+                        )
+                        waystation_prepaid_usd = max(0.0, float(ws_loc.get("remaining_prepaid_usd", 0.0)))
+                        ws_bonus = waystation_prepaid_usd
+            ledger.reconcile_onchain_balance(onchain_usdc + ws_bonus)
 
         local_after = ledger.preview_balance()
         x402_summary = summarize_x402_receipts(
@@ -1463,8 +1683,13 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             "payment_key_epoch": receipt.payment_key_epoch,
             "rpc_url": effective_rpc,
             "synced": bool(args.sync),
+            "payment_rail": cfg.payment_rail,
+            "waystation_url": cfg.waystation_url,
             "onchain_balance_usdc": round(onchain_usdc, 6) if onchain_usdc is not None else None,
             "onchain_balance_atomic": onchain_atomic,
+            "waystation_prepaid_balance_usd": (
+                round(waystation_prepaid_usd, 9) if waystation_prepaid_usd is not None else None
+            ),
             "local_ledger_balance_usd": round(local_after, 6),
             "local_ledger_balance_before_sync_usd": round(local_before, 6),
             "homing_reserve_floor_usd": charter.homing_reserve_floor_usd,
@@ -1531,6 +1756,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
         if not paths.traveler_charter_json.is_file():
             raise RuntimeError(f"Traveler workspace at '{paths.root}' is not initialized. Run `traveler init` first.")
         cfg = HarnessConfig.load(paths.config_file if paths.config_file.exists() else None)
+        shared_ws = _build_shared_waystation_client(cfg, paths, force_mock=bool(args.mock))
         primary = _build_configured_llm_adapter(
             cfg.primary_model,
             cfg=cfg,
@@ -1538,6 +1764,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             force_mock=bool(args.mock),
             default_role="primary",
             receipts_log_path=paths.x402_receipts_jsonl,
+            waystation_client=shared_ws,
         )
         mirror = _build_configured_llm_adapter(
             cfg.mirror_model,
@@ -1546,6 +1773,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             force_mock=bool(args.mock),
             default_role="mirror",
             receipts_log_path=paths.x402_receipts_jsonl,
+            waystation_client=shared_ws,
         )
         executor = (
             _build_configured_llm_adapter(
@@ -1555,6 +1783,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                 force_mock=bool(args.mock),
                 default_role="executor",
                 receipts_log_path=paths.x402_receipts_jsonl,
+                waystation_client=shared_ws,
             )
             if (cfg.executor_model is not None or cfg.scout_model is not None or bool(args.mock))
             else primary
@@ -1592,12 +1821,138 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
     return 1
 
 
+def _cmd_waystation(args: argparse.Namespace) -> int:
+    ws_dir_arg = getattr(args, "waystation_dir", None)
+    data_dir_arg = getattr(args, "data_dir", None)
+
+    if args.waystation_cmd == "init":
+        ws_dir, cfg, _ledger = init_waystation_dir(
+            ws_dir_arg,
+            treasury_address=args.treasury_address,
+            allowed_chain=args.allowed_chain,
+            rpc_url=args.rpc_url,
+            data_dir=data_dir_arg,
+        )
+        payload = {
+            "waystation_dir": str(ws_dir),
+            **cfg.to_dict(),
+        }
+        if args.as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"Initialized Waystation at {ws_dir}")
+            print(f"  Treasury Address : {cfg.treasury_address}")
+            print(f"  Allowed Networks : {', '.join(cfg.allowed_networks)}")
+        return 0
+
+    ws_dir = resolve_waystation_dir(ws_dir_arg, data_dir=data_dir_arg)
+    cfg = WaystationConfig.load(ws_dir)
+    ledger = WaystationLedger(ws_dir, data_dir=data_dir_arg)
+
+    if args.waystation_cmd == "register-traveler":
+        if args.allowed_chain:
+            allowed_net = args.allowed_chain
+        elif len(cfg.allowed_networks) == 1:
+            allowed_net = cfg.allowed_networks[0]
+        else:
+            allowed_net = "both"
+
+        rec = ledger.register_traveler(
+            traveler_id=args.traveler_id,
+            genesis_pubkey=args.genesis_pubkey,
+            payment_wallet_address=args.payment_wallet,
+            allowed_network=allowed_net,
+        )
+        if args.as_json:
+            print(json.dumps(rec.to_sanitized_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Registered Traveler '{rec.traveler_id}' on Waystation ({ws_dir}): "
+                f"pk_0={rec.genesis_pubkey[:16]}... allowed_network={rec.allowed_network} "
+                f"wallet={rec.payment_wallet_address or '(bind-on-first-topup)'}"
+            )
+        return 0
+
+    if args.waystation_cmd == "status":
+        if args.traveler_id:
+            summary = ledger.build_traveler_settlement_summary(
+                args.traveler_id,
+                treasury_address=cfg.treasury_address,
+            )
+            if args.as_json:
+                print(json.dumps(summary, ensure_ascii=False, indent=2))
+            else:
+                print(f"Waystation Traveler Status: {summary['traveler_id']} ({summary['status']})")
+                print(
+                    f"  Prepaid Balance : ${summary['remaining_prepaid_usd']:.6f} "
+                    f"({summary['remaining_prepaid_nano_usd']} nano_usd)"
+                )
+                print(
+                    f"  Topups / Spend  : {summary['topup_count']} topup(s) (${summary['total_topped_up_usd']:.6f}) | "
+                    f"{summary['inference_call_count']} call(s) (${summary['total_spent_usd']:.6f})"
+                )
+            return 0
+
+        travelers = [t.to_sanitized_dict() for t in ledger.list_travelers()]
+        overview = {
+            "waystation_dir": str(ws_dir),
+            "treasury_address": cfg.treasury_address,
+            "allowed_networks": list(cfg.allowed_networks),
+            "traveler_count": len(travelers),
+            "travelers": travelers,
+        }
+        if args.as_json:
+            print(json.dumps(overview, ensure_ascii=False, indent=2))
+        else:
+            print(f"Waystation Status ({ws_dir})")
+            print(f"  Treasury Address : {cfg.treasury_address} ({', '.join(cfg.allowed_networks)})")
+            print(f"  Travelers        : {len(travelers)} whitelisted")
+            for t in travelers:
+                print(
+                    f"    - {t['traveler_id']} [{t['status']}] epoch={t['active_epoch']} "
+                    f"balance=${t['balance_usd']:.6f} ({t['balance_nano_usd']} nano_usd)"
+                )
+        return 0
+
+    if args.waystation_cmd == "close-traveler":
+        summary = ledger.close_traveler(args.traveler_id, treasury_address=cfg.treasury_address)
+        if args.as_json:
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Closed Waystation session for '{summary['traveler_id']}': "
+                f"calls={summary['inference_call_count']}, spent=${summary['total_spent_usd']:.6f}, "
+                f"remaining=${summary['remaining_prepaid_usd']:.6f}"
+            )
+        return 0
+
+    if args.waystation_cmd == "serve":
+        app = WaystationApp(
+            config=cfg,
+            ledger=ledger,
+            openrouter_base_url=args.openrouter_base_url,
+            openrouter_key_env=args.openrouter_key_env,
+            relayer_key_env=args.relayer_key_env,
+        )
+        server = WaystationHTTPServer(app, host=args.host, port=args.port)
+        print(
+            f"Serving Silicendence Waystation on http://{args.host}:{args.port} "
+            f"(treasury={cfg.treasury_address}, networks={list(cfg.allowed_networks)})"
+        )
+        _run_async(server.serve_forever())
+        return 0
+
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
         if args.command == "home":
             return _cmd_home(args)
+        if args.command == "waystation":
+            return _cmd_waystation(args)
         paths = DataPaths.from_root(args.data_dir)
         if args.command == "init":
             return _cmd_init(paths)
@@ -1625,6 +1980,7 @@ def main(argv: list[str] | None = None) -> int:
         HeterogeneousMirrorError,
         SignerError,
         X402Error,
+        WaystationError,
         HomePortError,
         MailError,
         VaultError,

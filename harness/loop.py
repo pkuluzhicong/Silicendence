@@ -227,6 +227,19 @@ class HarnessRunner:
                     holdout_dir=self.paths.holdout_dir,
                     observer_dir=self.paths.observer_dir,
                 )
+            ws_cli = getattr(adapter, "waystation_client", None)
+            if ws_cli is not None:
+                ws_cli.bind_runtime_context(
+                    keystore_dir=self.paths.keystore_dir,
+                    receipts_log_path=self.paths.waystation_receipts_jsonl,
+                    available_balance_getter=lambda: self.ledger.preview_balance(self._now()),
+                    reserve_floor_getter=lambda: self.config.sleep_reserve_floor_usd,
+                    cycle_id_getter=lambda: self._active_cycle_id,
+                    clock=self._now,
+                    vault_dir=self.paths.vault_dir,
+                    holdout_dir=self.paths.holdout_dir,
+                    observer_dir=self.paths.observer_dir,
+                )
         self.mirror = CrossModelMirror(
             paths=paths,
             config=config,

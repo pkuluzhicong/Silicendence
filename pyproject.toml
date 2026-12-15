@@ -25,7 +25,7 @@ dev = [
 silicendence = "silicendence.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["silicendence*", "harness*", "bridge*", "lineage*", "traveler*"]
+include = ["silicendence*", "harness*", "bridge*", "lineage*", "traveler*", "waystation*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

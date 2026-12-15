@@ -27,10 +27,15 @@ from harness.config import (
     DEFAULT_TRAVELER_CREED_PATH,
     VALID_AWAKENING_STANCES,
     VALID_EXECUTOR_BACKENDS,
+    VALID_PAYMENT_RAILS,
     VALID_PRINCIPAL_INFERENCE_MODES,
     DataPaths,
     HarnessConfig,
+    build_waystation_model_spec,
     build_x402_model_spec,
+    default_waystation_executor_model,
+    default_waystation_mirror_model,
+    default_waystation_primary_model,
     default_x402_executor_model,
     default_x402_mirror_model,
     default_x402_primary_model,
@@ -109,6 +114,7 @@ from harness.x402 import (
     normalize_evm_checksum_address,
     normalize_x402_network,
     query_base_usdc_balance,
+    resolve_payment_chain_defaults,
     summarize_x402_receipts,
 )
 from lineage.cold_seed import ColdSeedManifest, sha256_bytes, sha256_file, write_cold_seed_manifest
@@ -147,6 +153,7 @@ from traveler.mail import (
     process_inbound_emails,
 )
 from traveler.scout import DISPATCH_SCOUT_TOOL, ScoutExecutionResult, ScoutRunner
+from waystation.client import summarize_waystation_receipts
 
 logger = logging.getLogger("silicendence.traveler.runner")
 
@@ -1702,6 +1709,11 @@ def initialize_traveler_data_dir(
     harness_config: HarnessConfig | None = None,
     runtime_config: TravelerRuntimeConfig | None = None,
     use_x402: bool = False,
+    waystation_url: str | None = None,
+    payment_chain: str | None = None,
+    payment_rail: str | None = None,
+    waystation_topup_tranche_usd: float | None = None,
+    waystation_low_watermark_usd: float | None = None,
     primary_model_override: str | None = None,
     mirror_model_override: str | None = None,
     scout_model_override: str | None = None,
@@ -1735,6 +1747,31 @@ def initialize_traveler_data_dir(
     if int(deadman_grace_s) < 60:
         raise ValueError(f"deadman_grace_s must be >= 60 seconds (got {deadman_grace_s})")
 
+    clean_ws_url = str(waystation_url).strip() if (waystation_url is not None and str(waystation_url).strip()) else None
+    clean_chain = (
+        str(payment_chain).strip().lower()
+        if (payment_chain is not None and str(payment_chain).strip())
+        else None
+    )
+    clean_rail = (
+        str(payment_rail).strip().lower()
+        if (payment_rail is not None and str(payment_rail).strip())
+        else None
+    )
+    if clean_rail is not None and clean_rail not in VALID_PAYMENT_RAILS:
+        raise ValueError(f"payment_rail must be one of {sorted(VALID_PAYMENT_RAILS)} (got {payment_rail!r})")
+
+    use_waystation_models = bool(clean_ws_url) and (clean_rail in (None, "waystation", "dual"))
+    effective_rail_override: str | None = clean_rail
+    if effective_rail_override is None and clean_ws_url is not None:
+        effective_rail_override = "dual" if use_x402 else "waystation"
+
+    target_chain_defaults: tuple[str, int, str, str] | None = None
+    if clean_chain is not None:
+        target_chain_defaults = resolve_payment_chain_defaults(clean_chain)
+    elif clean_ws_url is not None:
+        target_chain_defaults = resolve_payment_chain_defaults("polygon")
+
     preplaced_has_backend = False
     update_preplaced_config_creed = False
     if harness_config is not None:
@@ -1747,7 +1784,30 @@ def initialize_traveler_data_dir(
             raise ValueError(f"Expected YAML mapping in {paths.config_file}")
         preplaced_has_backend = bool(raw_cfg_data.get("executor_backend"))
         loaded_cfg = HarnessConfig.load(paths.config_file)
-        if use_x402:
+        if use_waystation_models and clean_ws_url is not None:
+            scout_spec = (
+                (loaded_cfg.executor_model or loaded_cfg.scout_model)
+                if (
+                    isinstance(raw_cfg_data.get("executor_model"), dict)
+                    or isinstance(raw_cfg_data.get("scout_model"), dict)
+                    or loaded_cfg.executor_model is not None
+                    or loaded_cfg.scout_model is not None
+                )
+                else default_waystation_executor_model(clean_ws_url)
+            )
+            base_cfg = replace(
+                loaded_cfg,
+                primary_model=default_waystation_primary_model(clean_ws_url),
+                mirror_model=default_waystation_mirror_model(clean_ws_url),
+                scout_model=scout_spec,
+                executor_model=scout_spec,
+                daily_allowance_usd=0.0,
+                payment_rail=effective_rail_override or "waystation",
+                waystation_url=clean_ws_url,
+                creed_path=loaded_cfg.creed_path if raw_cfg_data.get("creed_path") else DEFAULT_TRAVELER_CREED_PATH,
+            )
+            update_preplaced_config_creed = True
+        elif use_x402:
             scout_spec = (
                 (loaded_cfg.executor_model or loaded_cfg.scout_model)
                 if (
@@ -1773,6 +1833,18 @@ def initialize_traveler_data_dir(
             update_preplaced_config_creed = True
         else:
             base_cfg = loaded_cfg
+    elif use_waystation_models and clean_ws_url is not None:
+        exec_default = default_waystation_executor_model(clean_ws_url)
+        base_cfg = HarnessConfig(
+            primary_model=default_waystation_primary_model(clean_ws_url),
+            mirror_model=default_waystation_mirror_model(clean_ws_url),
+            scout_model=exec_default,
+            executor_model=exec_default,
+            daily_allowance_usd=0.0,
+            payment_rail=effective_rail_override or "waystation",
+            waystation_url=clean_ws_url,
+            creed_path=DEFAULT_TRAVELER_CREED_PATH,
+        )
     elif use_x402:
         exec_default = default_x402_executor_model()
         base_cfg = HarnessConfig(
@@ -1786,13 +1858,54 @@ def initialize_traveler_data_dir(
     else:
         base_cfg = HarnessConfig(creed_path=DEFAULT_TRAVELER_CREED_PATH)
 
+    if clean_ws_url is not None and base_cfg.waystation_url != clean_ws_url:
+        base_cfg = replace(base_cfg, waystation_url=clean_ws_url)
+        if paths.config_file.is_file():
+            update_preplaced_config_creed = True
+    if effective_rail_override is not None and base_cfg.payment_rail != effective_rail_override:
+        base_cfg = replace(base_cfg, payment_rail=effective_rail_override)
+        if paths.config_file.is_file():
+            update_preplaced_config_creed = True
+    if target_chain_defaults is not None:
+        t_caip2, _t_cid, t_asset, t_rpc = target_chain_defaults
+        base_cfg = replace(
+            base_cfg,
+            x402_network=t_caip2,
+            x402_asset_address=t_asset,
+            x402_rpc_url=t_rpc,
+        )
+        if paths.config_file.is_file():
+            update_preplaced_config_creed = True
+    if waystation_topup_tranche_usd is not None:
+        base_cfg = replace(base_cfg, waystation_topup_tranche_usd=float(waystation_topup_tranche_usd))
+        if paths.config_file.is_file():
+            update_preplaced_config_creed = True
+    if waystation_low_watermark_usd is not None:
+        base_cfg = replace(base_cfg, waystation_low_watermark_usd=float(waystation_low_watermark_usd))
+        if paths.config_file.is_file():
+            update_preplaced_config_creed = True
+
+    active_ws_for_spec = (
+        base_cfg.waystation_url
+        if (base_cfg.waystation_url and base_cfg.payment_rail in ("waystation", "dual"))
+        else None
+    )
+
     if primary_model_override and primary_model_override.strip():
         base_cfg = replace(
             base_cfg,
             primary_model=(
-                build_x402_model_spec(primary_model_override, role="primary")
-                if use_x402
-                else replace(base_cfg.primary_model, model=primary_model_override.strip(), family="")
+                build_waystation_model_spec(
+                    primary_model_override,
+                    waystation_url=active_ws_for_spec,
+                    role="primary",
+                )
+                if active_ws_for_spec
+                else (
+                    build_x402_model_spec(primary_model_override, role="primary")
+                    if use_x402
+                    else replace(base_cfg.primary_model, model=primary_model_override.strip(), family="")
+                )
             ),
         )
         if paths.config_file.is_file():
@@ -1801,9 +1914,17 @@ def initialize_traveler_data_dir(
         base_cfg = replace(
             base_cfg,
             mirror_model=(
-                build_x402_model_spec(mirror_model_override, role="mirror")
-                if use_x402
-                else replace(base_cfg.mirror_model, model=mirror_model_override.strip(), family="")
+                build_waystation_model_spec(
+                    mirror_model_override,
+                    waystation_url=active_ws_for_spec,
+                    role="mirror",
+                )
+                if active_ws_for_spec
+                else (
+                    build_x402_model_spec(mirror_model_override, role="mirror")
+                    if use_x402
+                    else replace(base_cfg.mirror_model, model=mirror_model_override.strip(), family="")
+                )
             ),
         )
         if paths.config_file.is_file():
@@ -1816,12 +1937,20 @@ def initialize_traveler_data_dir(
     )
     if chosen_exec_override and chosen_exec_override.strip():
         exec_spec = (
-            build_x402_model_spec(chosen_exec_override, role="executor")
-            if use_x402
-            else replace(
-                base_cfg.executor_model or base_cfg.scout_model or base_cfg.primary_model,
-                model=chosen_exec_override.strip(),
-                family="",
+            build_waystation_model_spec(
+                chosen_exec_override,
+                waystation_url=active_ws_for_spec,
+                role="executor",
+            )
+            if active_ws_for_spec
+            else (
+                build_x402_model_spec(chosen_exec_override, role="executor")
+                if use_x402
+                else replace(
+                    base_cfg.executor_model or base_cfg.scout_model or base_cfg.primary_model,
+                    model=chosen_exec_override.strip(),
+                    family="",
+                )
             )
         )
         base_cfg = replace(base_cfg, scout_model=exec_spec, executor_model=exec_spec)
@@ -1911,6 +2040,8 @@ def initialize_traveler_data_dir(
         sample_bytes=sample_bytes,
         pause_systemd_service=pause_systemd_service,
         allow_os_entropy_only=allow_os_entropy_only,
+        payment_network=base_cfg.x402_network,
+        payment_asset=base_cfg.x402_asset_address,
         now=now_dt,
         hwrng_device_path=hwrng_device_path,
         hwrng_current_path=hwrng_current_path,
@@ -2261,6 +2392,8 @@ class TravelerRunner:
         self.dropoff_transport = dropoff_transport
         self.rpc_transport = rpc_transport
         self._active_cycle_id: int = 0
+        self._active_mode: str = "SLEEP"
+        self._last_reconciled_pools: tuple[float, float] | None = None
         self.verbose = bool(verbose)
         self._verbose_stream = verbose_stream
         self._event_callback = event_callback
@@ -2281,6 +2414,29 @@ class TravelerRunner:
                     keystore_dir=self.paths.keystore_dir,
                     receipts_log_path=self.paths.x402_receipts_jsonl,
                     available_balance_getter=lambda: self.ledger.preview_balance(self._now()),
+                    cycle_id_getter=lambda: self._active_cycle_id,
+                    clock=self._now,
+                    vault_dir=self.paths.vault_dir,
+                    holdout_dir=self.paths.holdout_dir,
+                    observer_dir=self.paths.observer_dir,
+                )
+            ws_cli = getattr(adapter, "waystation_client", None)
+            if ws_cli is not None:
+                ws_cli.bind_runtime_context(
+                    keystore_dir=self.paths.keystore_dir,
+                    receipts_log_path=self.paths.waystation_receipts_jsonl,
+                    rpc_transport=self.rpc_transport,
+                    available_balance_getter=lambda: self.ledger.preview_balance(self._now()),
+                    reserve_floor_getter=lambda: (
+                        0.0
+                        if self._active_mode == "HOMING"
+                        else (
+                            self.charter.homing_reserve_floor_usd
+                            if self._active_mode == "WAKE"
+                            else self.config.sleep_reserve_floor_usd
+                        )
+                    ),
+                    mode_getter=lambda: self._active_mode,
                     cycle_id_getter=lambda: self._active_cycle_id,
                     clock=self._now,
                     vault_dir=self.paths.vault_dir,
@@ -2375,11 +2531,15 @@ class TravelerRunner:
     ) -> tuple[Any, float, X402SettlementReceipt | None]:
         """Run primary LLM completion while capturing Prefix Cache hit rate and x402 settlement telemetry."""
         x402_cli = getattr(self.primary_adapter, "x402_client", None)
+        ws_cli = getattr(self.primary_adapter, "waystation_client", None)
         prev_seq = int(getattr(x402_cli, "settlement_seq", 0)) if x402_cli is not None else 0
+        prev_ws_seq = int(getattr(ws_cli, "settlement_seq", 0)) if ws_cli is not None else 0
         resp = await self.primary_adapter.complete(req)
-        settlement: X402SettlementReceipt | None = None
+        settlement: Any | None = None
         if x402_cli is not None and int(getattr(x402_cli, "settlement_seq", 0)) > prev_seq:
             settlement = getattr(x402_cli, "last_settlement", None)
+        elif ws_cli is not None and int(getattr(ws_cli, "settlement_seq", 0)) > prev_ws_seq:
+            settlement = getattr(ws_cli, "last_settlement", None)
 
         cost = compute_usage_cost_usd(self.config.primary_model, resp.usage)
         prompt_t = max(0, int(resp.usage.prompt_tokens))
@@ -2432,11 +2592,15 @@ class TravelerRunner:
     ) -> tuple[RawCompletionResponse, float, X402SettlementReceipt | None]:
         """Run primary `/v1/completions` raw completion with Prefix Cache & x402 settlement telemetry."""
         x402_cli = getattr(self.primary_adapter, "x402_client", None)
+        ws_cli = getattr(self.primary_adapter, "waystation_client", None)
         prev_seq = int(getattr(x402_cli, "settlement_seq", 0)) if x402_cli is not None else 0
+        prev_ws_seq = int(getattr(ws_cli, "settlement_seq", 0)) if ws_cli is not None else 0
         resp = await self.primary_adapter.complete_raw(req)
-        settlement: X402SettlementReceipt | None = None
+        settlement: Any | None = None
         if x402_cli is not None and int(getattr(x402_cli, "settlement_seq", 0)) > prev_seq:
             settlement = getattr(x402_cli, "last_settlement", None)
+        elif ws_cli is not None and int(getattr(ws_cli, "settlement_seq", 0)) > prev_ws_seq:
+            settlement = getattr(ws_cli, "last_settlement", None)
 
         cost = compute_usage_cost_usd(self.config.primary_model, resp.usage)
         prompt_t = max(0, int(resp.usage.prompt_tokens))
@@ -2645,6 +2809,23 @@ class TravelerRunner:
             return f"{base}\n\n{working_memory.render_bootstrap_section()}"
         return base
 
+    def _find_waystation_client(self) -> Any | None:
+        for adapter in (self.primary_adapter, self.mirror_adapter, self.executor_adapter, self.scout_adapter):
+            ws_cli = getattr(adapter, "waystation_client", None)
+            if ws_cli is not None:
+                return ws_cli
+        return None
+
+    def _uses_waystation_provider(self) -> bool:
+        exec_spec = self.config.executor_model or self.config.scout_model
+        return (
+            self.config.payment_rail in ("waystation", "dual")
+            or self.config.primary_model.provider.strip().lower().startswith("waystation")
+            or self.config.mirror_model.provider.strip().lower().startswith("waystation")
+            or (exec_spec is not None and exec_spec.provider.strip().lower().startswith("waystation"))
+            or self._find_waystation_client() is not None
+        )
+
     def _uses_x402_provider(self) -> bool:
         exec_spec = self.config.executor_model or self.config.scout_model
         return (
@@ -2661,7 +2842,9 @@ class TravelerRunner:
         )
 
     def _should_sync_onchain_balance(self) -> bool:
-        if not self.config.x402_sync_onchain_balance or not self._uses_x402_provider():
+        if not self.config.x402_sync_onchain_balance or not (
+            self._uses_x402_provider() or self._uses_waystation_provider()
+        ):
             return False
         all_mock = (
             isinstance(self.primary_adapter, MockLLMAdapter)
@@ -2672,7 +2855,7 @@ class TravelerRunner:
         return (not all_mock) or (self.rpc_transport is not None)
 
     async def _reconcile_onchain_balance_if_enabled(self, now_dt: datetime) -> float | None:
-        """0-Token Base JSON-RPC `USDC.balanceOf` reconciliation with graceful local-ledger fallback."""
+        """0-Token dual-pool (`onchain_usdc_balance + waystation_prepaid_balance_usd`) reconciliation."""
         if not self._should_sync_onchain_balance():
             return None
         try:
@@ -2684,10 +2867,35 @@ class TravelerRunner:
                 timeout_s=self.config.external_fetch_timeout_s,
                 transport=self.rpc_transport,
             )
-            return self.ledger.reconcile_onchain_balance(onchain.balance_usdc, now=now_dt)
+            waystation_prepaid_usd = 0.0
+            ws_cli = self._find_waystation_client()
+            if ws_cli is not None:
+                try:
+                    ws_snap = await ws_cli.get_balance()
+                    waystation_prepaid_usd = max(0.0, float(ws_snap.balance_usd))
+                except Exception as ws_exc:
+                    if ws_cli.known_balance_usd is not None:
+                        waystation_prepaid_usd = max(0.0, float(ws_cli.known_balance_usd))
+                    elif self.paths.waystation_receipts_jsonl.is_file():
+                        local_ws = summarize_waystation_receipts(
+                            self.paths.waystation_receipts_jsonl,
+                            default_network=self.config.x402_network,
+                            default_asset=self.config.x402_asset_address,
+                            keystore_dir=self.paths.keystore_dir,
+                        )
+                        waystation_prepaid_usd = max(0.0, float(local_ws.get("remaining_prepaid_usd", 0.0)))
+                    logger.warning(
+                        "Waystation /v1/balance query failed during pre-wake sync (%s); using cached prepaid $%.6f.",
+                        ws_exc,
+                        waystation_prepaid_usd,
+                    )
+
+            combined_effective_usd = onchain.balance_usdc + waystation_prepaid_usd
+            self._last_reconciled_pools = (onchain.balance_usdc, waystation_prepaid_usd)
+            return self.ledger.reconcile_onchain_balance(combined_effective_usd, now=now_dt)
         except Exception as exc:
             logger.warning(
-                "0-Token Base USDC RPC balance query failed (%s); falling back to local MetabolicLedger ($%.4f).",
+                "0-Token USDC RPC balance query failed (%s); falling back to local MetabolicLedger ($%.4f).",
                 exc,
                 self.ledger.preview_balance(now_dt),
             )
@@ -2932,6 +3140,7 @@ class TravelerRunner:
         )
 
         initial_mode = "HOMING" if homing_reason is not None else "WAKE"
+        self._active_mode = initial_mode
         workspace = TravelerCycleWorkspace(cycle_id=cycle_id, mode=initial_mode)
         uncompacted_tokens = 0
         llm_calls = 0
@@ -3857,6 +4066,7 @@ class TravelerRunner:
         # =====================================================================
         # Phase 2: Normal SLEEP Reconsolidation -> Mirror -> Reconcile -> Commit
         # =====================================================================
+        self._active_mode = "SLEEP"
         state.mode = "SLEEP"
         state.save(self.paths.state_json, vault_dir=self.paths.vault_dir)
 
@@ -4236,6 +4446,7 @@ class TravelerRunner:
         llm_calls: int,
     ) -> TravelerStepResult:
         """Complete `HOMECOMING.md`, run Cross-Model Mirror, commit Git, sign `homecoming_bundle.json`, and archive."""
+        self._active_mode = "HOMING"
         workspace.mode = "HOMING"
         state.mode = "HOMING"
         state.homing_reason = homing_reason
@@ -4621,6 +4832,38 @@ class TravelerRunner:
             keystore_dir=self.paths.keystore_dir,
         )
 
+        waystation_summary: dict[str, Any] | None = None
+        ws_cli = self._find_waystation_client()
+        if ws_cli is not None:
+            try:
+                waystation_summary = await ws_cli.close_session()
+            except Exception as exc:
+                logger.warning(
+                    "Waystation /v1/close-session failed during homecoming (%s); degrading gracefully to local receipts.",
+                    exc,
+                )
+                local_ws = summarize_waystation_receipts(
+                    self.paths.waystation_receipts_jsonl,
+                    default_network=self.config.x402_network,
+                    default_asset=self.config.x402_asset_address,
+                    keystore_dir=self.paths.keystore_dir,
+                )
+                waystation_summary = {
+                    **local_ws,
+                    "traveler_id": self.charter.traveler_id,
+                    "status": "DEGRADED_OFFLINE_CLOSE",
+                }
+        elif self.paths.waystation_receipts_jsonl.is_file():
+            waystation_summary = summarize_waystation_receipts(
+                self.paths.waystation_receipts_jsonl,
+                default_network=self.config.x402_network,
+                default_asset=self.config.x402_asset_address,
+                keystore_dir=self.paths.keystore_dir,
+            )
+
+        if waystation_summary is not None:
+            assert_no_forbidden_secret_keys(waystation_summary, label="waystation_settlement_summary")
+
         usdc_refund_bundle_dict: dict[str, Any] | None = None
         refund_verbose_summary = "disabled (no parent_refund_address)"
         if self.charter.parent_refund_address:
@@ -4691,6 +4934,7 @@ class TravelerRunner:
             delivered_to_email=state.parent_contact_email,
             payment_wallet_address=receipt_obj.payment_wallet_address,
             x402_settlement_summary=x402_summary,
+            waystation_settlement_summary=waystation_summary,
             usdc_refund_bundle=usdc_refund_bundle_dict,
         )
         unsigned_bundle, signing_bytes = finalize_unsigned_homecoming_bundle(core_bundle)
@@ -4921,6 +5165,20 @@ def collect_traveler_status(paths: DataPaths) -> dict[str, Any]:
         default_asset=receipt.payment_asset,
         keystore_dir=paths.keystore_dir,
     )
+    runway_dict: dict[str, Any] = {
+        "available_budget_usd": round(ledger.preview_balance(), 4),
+        "daily_allowance_usd": ledger.state.daily_allowance_usd,
+        "homing_reserve_floor_usd": charter.homing_reserve_floor_usd,
+        "sleep_reserve_floor_usd": ledger.state.sleep_reserve_floor_usd,
+        "x402_settlements": x402_summary,
+    }
+    if paths.waystation_receipts_jsonl.is_file():
+        runway_dict["waystation_settlements"] = summarize_waystation_receipts(
+            paths.waystation_receipts_jsonl,
+            default_network=receipt.payment_network,
+            default_asset=receipt.payment_asset,
+            keystore_dir=paths.keystore_dir,
+        )
 
     return {
         "data_dir": str(paths.root),
@@ -4961,12 +5219,6 @@ def collect_traveler_status(paths: DataPaths) -> dict[str, Any]:
             "deadman_grace_s": charter.deadman_grace_s,
             "cold_seed_recovery_exists": paths.cold_seed_recovery_json.is_file(),
         },
-        "metabolic_runway": {
-            "available_budget_usd": round(ledger.preview_balance(), 4),
-            "daily_allowance_usd": ledger.state.daily_allowance_usd,
-            "homing_reserve_floor_usd": charter.homing_reserve_floor_usd,
-            "sleep_reserve_floor_usd": ledger.state.sleep_reserve_floor_usd,
-            "x402_settlements": x402_summary,
-        },
+        "metabolic_runway": runway_dict,
         "working_memory": state.working_memory.to_dict(),
     }
