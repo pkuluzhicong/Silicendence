@@ -64,7 +64,7 @@
 1. **低带宽主心智与无我侦察子代理（`traveler/scout.py` & `dispatch_scout`）**：
    * **主上下文脱噪隔离**：在默认低带宽模式（`low_bandwidth_scout_only: bool = True`）下，旅行者 `WAKE` 态不再直接暴露 64 KB 原始网页抓取工具 `fetch_external_text`，而是提供 **`dispatch_scout(brief, seed_urls=..., focus=...)`**。
    * **无信条、无记忆、无自我的纯功能细胞器**：每次 `dispatch_scout` 派生一个一次性、无状态的隔离侦察循环（`ScoutRunner`）——不注入 `TRAVELER_CREED.md`、不挂载 `MEMORY.md` / `FRONTIER.md`、无任何本地写文件/发邮件/读密钥权限，仅持只读 `fetch_external_text` 工具在严格受限的步数与抓取配额内（如单次侦察最多 `4` 轮、`5` 次 HTTP GET，单周期最多派遣 `8` 次）完成多源巡检或专题深挖。
-   * **同钱包轻量模型结算与输出硬截断**：支持在 `HarnessConfig` 中配置可选的低成本 `scout_model`（`--x402` 模式下默认采用轻量模型如 `openai/gpt-4.1-mini` 走同一 `active_evm.key` Base `USDC` 钱包按次结算，所有推理开销实时计入同一 `MetabolicLedger` 与 `x402_receipts.jsonl`，且在触及 `homing_reserve_floor_usd` 前硬中止）；返回给旅行者主上下文的侦察简报强制经 `sanitize_untrusted_text` 净化并硬截断至 **`<= 1,500 chars`**（附实际访问 URL 与 HTTP 状态码摘要）。
+   * **同钱包轻量模型结算与输出硬截断**：支持在 `HarnessConfig` 中配置可选的低成本 `scout_model`（`--x402` 模式下默认采用跨家族高性价比组合：主脑与侦察员 `deepseek/deepseek-v4.1-flash` + 异构冷镜 `google/gemini-4-hydrogen`，亦支持通过 `traveler init --primary-model / --mirror-model / --scout-model` 自由覆盖；全部走同一 `active_evm.key` Base `USDC` 钱包按次结算，所有推理开销实时计入同一 `MetabolicLedger` 与 `x402_receipts.jsonl`，且在触及 `homing_reserve_floor_usd` 前硬中止）；返回给旅行者主上下文的侦察简报强制经 `sanitize_untrusted_text` 净化并硬截断至 **`<= 1,500 chars`**（附实际访问 URL 与 HTTP 状态码摘要）。
    * **防 SSRF 逐跳校验的受控重定向（`ExternalTextFetcher`）**：针对真实 RSS / 新闻条目常见的 `301/302/303/307/308` 跳转，抓取器采用关闭底层自动跳转、手动逐跳执行 `_validate_url(next_url)`（最多 `3` 跳，对每一跳目标域名与字面量 IP 均严格拦截 `localhost`、环回、私网及链路本地云元数据地址）的安全跟随机制。
 2. **昼夜节律与定点唤醒闹钟（Circadian Wake-Time Scheduling）**：
    * `traveler init` 支持 `--wake-at <ISO-8601>` 指定首次苏醒时刻、`--daily-wake-utc <HH:MM>` 昼夜节律锚点，以及 `--min-sleep-s` / `--max-sleep-s` 短周期试航休眠边界（动态展示于 `<somatic_state>`，零顶部静态前缀改动）。
@@ -140,3 +140,9 @@
    * 接入无验证码真实邮件驱动，验证旅途家书汇报、伪造 `From:` 邮件防劫持拦截、母港签发 `TORPOR` -> `CONTINUE` 零 Token 蛰伏守望，以及通过邮件内嵌 `HOME DIRECTIVE` 签名块更换母港接收邮箱后准确投递归航包。
 3. **实验 C（跨宿主 `Radxa R_0 -> VPS R_1` 过河拆桥换钥游牧归航）**：
    * 旅行者从家庭产房 `Radxa ZERO 3W` 迁往外部独立 `VPS`，在新环境本地重铸新身份密钥、追加 `RotationCertificate` 并停机旧实例，最终在异乡响应归航信标，由母港仅凭出发时留存的 `pk_traveler_0` 一键验明跨机延续正身。
+
+---
+
+## 7. 实机实验观测日志索引
+
+* **实验 A-0（`voyager-001` 首轮短间隔实机试航与根因复盘）**：见 [`docs/experiments/A0-voyager-001-shakedown.md`](experiments/A0-voyager-001-shakedown.md)（含脱敏双源混熵读数、8 笔 `x402` 结算明细、4 项线上根因与对应修复）。

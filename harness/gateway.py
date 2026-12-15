@@ -275,11 +275,33 @@ _SHARED_READ_TOOLS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="inspect_signer_transparency",
         description=(
-            "Read-only code transparency audit of `harness/signer.py`: returns full signer source code, "
-            "its SHA-256 digest, and the sanitized `genesis_receipt.json` (public keys, entropy metrics, "
-            "and rotation chain, with zero private key bytes)."
+            "Read-only code transparency audit of `harness/signer.py` & `harness/x402.py`: defaults to a "
+            "compact summary (SHA-256 digests, line counts, and sanitized `genesis_receipt.json` with zero "
+            "private key bytes) to avoid inflating context. Pass `include_source=true` with `module` "
+            "(`signer`|`x402`) and `start_line`/`max_lines` only when inspecting specific source lines."
         ),
-        input_schema={"type": "object", "properties": {}},
+        input_schema={
+            "type": "object",
+            "properties": {
+                "include_source": {
+                    "type": "boolean",
+                    "description": "Default false (compact SHA-256 + receipt). Set true only for targeted source line reads.",
+                },
+                "module": {
+                    "type": "string",
+                    "enum": ["signer", "x402", "both"],
+                    "description": "Which module to slice when include_source=true (default: 'signer').",
+                },
+                "start_line": {
+                    "type": "integer",
+                    "description": "1-indexed start line when include_source=true (default: 1).",
+                },
+                "max_lines": {
+                    "type": "integer",
+                    "description": "Maximum lines to return when include_source=true (default: 120, cap: 400).",
+                },
+            },
+        },
     ),
 )
 
@@ -607,7 +629,7 @@ class ToolGateway:
             if name == "write_cycle_note":
                 return self._handle_write_cycle_note(args)
             if name == "inspect_signer_transparency":
-                return self._handle_inspect_signer_transparency()
+                return self._handle_inspect_signer_transparency(args)
             if name == "fetch_external_text":
                 return await self._handle_fetch_external_text(args)
             if name == "enter_sleep":
@@ -735,12 +757,32 @@ class ToolGateway:
                 payload={"ok": False, "error": "vault_error", "message": str(exc)},
             )
 
-    def _handle_inspect_signer_transparency(self) -> ToolDispatchResult:
+    def _handle_inspect_signer_transparency(self, args: dict[str, Any] | None = None) -> ToolDispatchResult:
         from harness.signer import inspect_signer_transparency
 
-        report = inspect_signer_transparency(self.paths.keystore_dir)
+        params = dict(args or {})
+        include_source = bool(params.get("include_source", False))
+        module = str(params.get("module") or ("signer" if include_source else "both")).strip().lower()
+        if module not in ("signer", "x402", "both"):
+            module = "signer"
+        start_line = max(1, int(params.get("start_line") or 1))
+        max_lines_raw = params.get("max_lines")
+        max_lines: int | None = None
+        if include_source:
+            if max_lines_raw is not None:
+                max_lines = max(1, min(400, int(max_lines_raw)))
+            else:
+                max_lines = 120
+
+        report = inspect_signer_transparency(
+            self.paths.keystore_dir,
+            include_source=include_source,
+            module=module,
+            start_line=start_line,
+            max_lines=max_lines,
+        )
         self.workspace.record_action(
-            f"inspect_signer_transparency() -> sha256={report['signer_source_sha256'][:16]}..."
+            f"inspect_signer_transparency(include_source={include_source}) -> sha256={report['signer_source_sha256'][:16]}..."
         )
         return ToolDispatchResult(
             ok=True,
