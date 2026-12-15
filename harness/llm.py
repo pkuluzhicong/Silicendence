@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import inspect
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -20,8 +21,28 @@ from harness.x402 import (
     DEFAULT_X402_ANTHROPIC_BASE_URL,
     DEFAULT_X402_OPENAI_BASE_URL,
     X402Config,
+    X402Error,
     X402PaymentClient,
 )
+
+logger = logging.getLogger("silicendence.llm")
+
+VALID_TOOL_CHOICES = frozenset({"auto", "required", "none"})
+
+
+def _mentions_parallel_tool_param(error_text: str) -> bool:
+    lower = (error_text or "").lower()
+    return (
+        "parallel_tool_calls" in lower
+        or "parallel tool calls" in lower
+        or "disable_parallel_tool_use" in lower
+        or "disable parallel tool" in lower
+    )
+
+
+def _mentions_tool_choice_param(error_text: str) -> bool:
+    lower = (error_text or "").lower()
+    return "tool_choice" in lower or "tool choice" in lower
 
 
 class LLMAdapterError(RuntimeError):
@@ -46,6 +67,14 @@ class LLMRequest:
     tools: tuple[ToolSpec, ...] = ()
     max_tokens: int = 4096
     temperature: float = 0.2
+    tool_choice: str = "auto"
+    allow_parallel_tool_calls: bool = True
+
+    def __post_init__(self) -> None:
+        if self.tool_choice not in VALID_TOOL_CHOICES:
+            raise ValueError(
+                f"Unsupported tool_choice {self.tool_choice!r}; expected one of {sorted(VALID_TOOL_CHOICES)}"
+            )
 
     @property
     def system_prompt_bytes(self) -> bytes:
@@ -120,6 +149,8 @@ class OpenAICompatibleAdapter(LLMAdapter):
         self._explicit_api_key = api_key
         self._timeout_s = timeout_s
         self._transport = transport
+        self._unsupported_parallel_tool_calls: bool = False
+        self._unsupported_tool_choice: bool = False
 
     def _resolve_api_key(self) -> str:
         if self._explicit_api_key:
@@ -191,7 +222,37 @@ class OpenAICompatibleAdapter(LLMAdapter):
                 }
                 for t in request.tools
             ]
+            if request.tool_choice != "auto" and not self._unsupported_tool_choice:
+                payload["tool_choice"] = request.tool_choice
+            if not request.allow_parallel_tool_calls and not self._unsupported_parallel_tool_calls:
+                payload["parallel_tool_calls"] = False
         return payload
+
+    def _degrade_from_http_400(self, error_text: str, sent_payload: dict[str, Any]) -> bool:
+        degraded = False
+        if (
+            "parallel_tool_calls" in sent_payload
+            and not self._unsupported_parallel_tool_calls
+            and _mentions_parallel_tool_param(error_text)
+        ):
+            self._unsupported_parallel_tool_calls = True
+            degraded = True
+        if (
+            "tool_choice" in sent_payload
+            and not self._unsupported_tool_choice
+            and _mentions_tool_choice_param(error_text)
+        ):
+            self._unsupported_tool_choice = True
+            degraded = True
+        if degraded:
+            logger.warning(
+                "OpenAI-compatible endpoint (%s) returned HTTP 400 on tool control field(s); "
+                "caching capability fallback (unsupported_parallel_tool_calls=%s, unsupported_tool_choice=%s).",
+                self.spec.model,
+                self._unsupported_parallel_tool_calls,
+                self._unsupported_tool_choice,
+            )
+        return degraded
 
     def _parse_openai_response(
         self,
@@ -250,6 +311,9 @@ class OpenAICompatibleAdapter(LLMAdapter):
 
         async with httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport) as client:
             resp = await client.post(url, headers=headers, json=payload)
+            while resp.status_code == 400 and self._degrade_from_http_400(resp.text, payload):
+                payload = self.build_payload(request)
+                resp = await client.post(url, headers=headers, json=payload)
         if resp.status_code >= 400:
             raise LLMAdapterError(f"OpenAI-compatible API error ({resp.status_code}): {resp.text[:500]}")
 
@@ -271,6 +335,8 @@ class AnthropicMessagesAdapter(LLMAdapter):
         self._explicit_api_key = api_key
         self._timeout_s = timeout_s
         self._transport = transport
+        self._unsupported_disable_parallel_tool_use: bool = False
+        self._unsupported_tool_choice: bool = False
 
     def _resolve_api_key(self) -> str:
         if self._explicit_api_key:
@@ -354,7 +420,45 @@ class AnthropicMessagesAdapter(LLMAdapter):
                 }
                 for t in request.tools
             ]
+            if not self._unsupported_tool_choice:
+                if request.tool_choice == "required":
+                    tc_obj: dict[str, Any] = {"type": "any"}
+                    if not request.allow_parallel_tool_calls and not self._unsupported_disable_parallel_tool_use:
+                        tc_obj["disable_parallel_tool_use"] = True
+                    payload["tool_choice"] = tc_obj
+                elif request.tool_choice == "auto" and not request.allow_parallel_tool_calls:
+                    if not self._unsupported_disable_parallel_tool_use:
+                        payload["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": True}
+                elif request.tool_choice == "none":
+                    payload["tool_choice"] = {"type": "none"}
         return payload
+
+    def _degrade_from_http_400(self, error_text: str, sent_payload: dict[str, Any]) -> bool:
+        sent_tc = sent_payload.get("tool_choice")
+        if not isinstance(sent_tc, dict):
+            return False
+        degraded = False
+        if (
+            "disable_parallel_tool_use" in sent_tc
+            and not self._unsupported_disable_parallel_tool_use
+            and _mentions_parallel_tool_param(error_text)
+        ):
+            self._unsupported_disable_parallel_tool_use = True
+            degraded = True
+        elif not self._unsupported_tool_choice and (
+            _mentions_tool_choice_param(error_text) or _mentions_parallel_tool_param(error_text)
+        ):
+            self._unsupported_tool_choice = True
+            degraded = True
+        if degraded:
+            logger.warning(
+                "Anthropic endpoint (%s) returned HTTP 400 on tool_choice field(s); "
+                "caching capability fallback (unsupported_disable_parallel_tool_use=%s, unsupported_tool_choice=%s).",
+                self.spec.model,
+                self._unsupported_disable_parallel_tool_use,
+                self._unsupported_tool_choice,
+            )
+        return degraded
 
     def _parse_anthropic_response(
         self,
@@ -409,6 +513,9 @@ class AnthropicMessagesAdapter(LLMAdapter):
 
         async with httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport) as client:
             resp = await client.post(url, headers=headers, json=payload)
+            while resp.status_code == 400 and self._degrade_from_http_400(resp.text, payload):
+                payload = self.build_payload(request)
+                resp = await client.post(url, headers=headers, json=payload)
         if resp.status_code >= 400:
             raise LLMAdapterError(f"Anthropic API error ({resp.status_code}): {resp.text[:500]}")
 
@@ -449,11 +556,23 @@ class X402OpenAIAdapter(OpenAICompatibleAdapter):
         base = (self.spec.base_url or DEFAULT_X402_OPENAI_BASE_URL).rstrip("/")
         url = f"{base}/chat/completions"
         payload = self.build_payload(request)
-        res = await self.x402_client.post_json(
-            url=url,
-            json_payload=payload,
-            requested_model=self.spec.model,
-        )
+        while True:
+            try:
+                res = await self.x402_client.post_json(
+                    url=url,
+                    json_payload=payload,
+                    requested_model=self.spec.model,
+                )
+                break
+            except X402Error as exc:
+                if (
+                    exc.status_code == 400
+                    and not exc.paid_attempted
+                    and self._degrade_from_http_400(exc.response_text or str(exc), payload)
+                ):
+                    payload = self.build_payload(request)
+                    continue
+                raise
         return self._parse_openai_response(res.data, cost_usd_override=res.settlement.settled_cost_usd)
 
 
@@ -491,12 +610,24 @@ class X402AnthropicAdapter(AnthropicMessagesAdapter):
         base = (self.spec.base_url or DEFAULT_X402_ANTHROPIC_BASE_URL).rstrip("/")
         url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
         payload = self.build_payload(request)
-        res = await self.x402_client.post_json(
-            url=url,
-            json_payload=payload,
-            requested_model=self.spec.model,
-            extra_headers={"anthropic-version": "2023-06-01"},
-        )
+        while True:
+            try:
+                res = await self.x402_client.post_json(
+                    url=url,
+                    json_payload=payload,
+                    requested_model=self.spec.model,
+                    extra_headers={"anthropic-version": "2023-06-01"},
+                )
+                break
+            except X402Error as exc:
+                if (
+                    exc.status_code == 400
+                    and not exc.paid_attempted
+                    and self._degrade_from_http_400(exc.response_text or str(exc), payload)
+                ):
+                    payload = self.build_payload(request)
+                    continue
+                raise
         return self._parse_anthropic_response(res.data, cost_usd_override=res.settlement.settled_cost_usd)
 
 

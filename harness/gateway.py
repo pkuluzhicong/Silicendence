@@ -263,11 +263,18 @@ _SHARED_READ_TOOLS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="write_cycle_note",
-        description="Append an ephemeral observation note to the current cycle scratchpad.",
+        description=(
+            "Explicitly record an internal reflection, hypothesis synthesis, or observation note into the "
+            "current cycle scratchpad (`<= 360 chars`; truncated deterministically if longer). Use this "
+            "atomic tool in `WAKE` whenever your immediate impulse is pure inner thought rather than external I/O."
+        ),
         input_schema={
             "type": "object",
             "properties": {
-                "note": {"type": "string", "description": "Observation or reasoning note for this cycle."}
+                "note": {
+                    "type": "string",
+                    "description": "Concise internal reflection, hypothesis, or observation note (`<= 360 chars`).",
+                }
             },
             "required": ["note"],
         },
@@ -416,6 +423,19 @@ SLEEP_ONLY_TOOLS: tuple[ToolSpec, ...] = (
 
 WAKE_TOOL_NAMES = frozenset(t.name for t in (*_SHARED_READ_TOOLS, *WAKE_ONLY_TOOLS))
 SLEEP_TOOL_NAMES = frozenset(t.name for t in (*_SHARED_READ_TOOLS, *SLEEP_ONLY_TOOLS))
+
+
+def clamp_cycle_note_text(raw_note: str, *, max_chars: int) -> tuple[str, bool]:
+    """Sanitize and deterministically clamp a `write_cycle_note` entry to `max_chars` (trailing `...`)."""
+    cleaned = sanitize_untrusted_text(str(raw_note or "").strip())
+    if not cleaned:
+        return "", False
+    limit = int(max_chars)
+    if len(cleaned) <= limit:
+        return cleaned, False
+    if limit <= 3:
+        return cleaned[:limit], True
+    return cleaned[: limit - 3] + "...", True
 
 
 class ToolGateway:
@@ -866,19 +886,27 @@ class ToolGateway:
         )
 
     def _handle_write_cycle_note(self, args: dict[str, Any]) -> ToolDispatchResult:
-        note = sanitize_untrusted_text(str(args.get("note", "")).strip())
-        if not note:
+        stored, truncated = clamp_cycle_note_text(
+            str(args.get("note", "")),
+            max_chars=self.config.max_cycle_note_chars,
+        )
+        if not stored:
             return ToolDispatchResult(
                 ok=False,
                 tool_name="write_cycle_note",
                 payload={"ok": False, "error": "empty_note", "message": "Note cannot be empty"},
             )
-        self.workspace.cycle_notes.append(note)
-        self.workspace.record_action(f"write_cycle_note({note[:80]!r})")
+        self.workspace.cycle_notes.append(stored)
+        self.workspace.record_action(f"write_cycle_note({stored[:80]!r})")
         return ToolDispatchResult(
             ok=True,
             tool_name="write_cycle_note",
-            payload={"ok": True, "note_index": len(self.workspace.cycle_notes)},
+            payload={
+                "ok": True,
+                "note_index": len(self.workspace.cycle_notes),
+                "stored_chars": len(stored),
+                "truncated": truncated,
+            },
         )
 
     async def _handle_fetch_external_text(self, args: dict[str, Any]) -> ToolDispatchResult:

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -1570,7 +1571,7 @@ async def test_cyber_archaeology_residual_memory_discrepancy_annotation_e2e(
     arch_clock = ManualClock(datetime(2026, 12, 16, 7, 0, 0, tzinfo=timezone.utc))
     home_info = HomePortManager(tmp_path / "home_arch").init_home(now=arch_clock())
     paths = DataPaths.from_root(tmp_path / "voyager_archaeology")
-    cfg = _make_mock_traveler_config()
+    cfg = replace(_make_mock_traveler_config(), wake_max_tool_calls_per_tick=0)
 
     _charter, _receipt, init_info = initialize_traveler_data_dir(
         paths,

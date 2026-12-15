@@ -15,7 +15,7 @@ from typing import Any
 
 from bridge.service import BridgeService
 from harness.config import DataPaths, HarnessConfig
-from harness.context import ContextAssembler, TurnMessage
+from harness.context import ContextAssembler, TurnMessage, clamp_wake_impulse_text
 from harness.external import ExternalTextFetcher
 from harness.gateway import CycleWorkspace, SleepCommitProposal, ToolDispatchResult, ToolGateway
 from harness.git_repo import InstanceGitRepo, format_utc_iso
@@ -45,6 +45,30 @@ def _update_context_watermark(current_tokens: int, usage: LLMUsage, fallback_con
 
 def _one_line(text: str) -> str:
     return " ".join(text.splitlines()).strip()
+
+
+IDLE_SPEECH_REJECTED_MESSAGE = (
+    "No interlocutor exists; speech-only output changed zero state. "
+    "Emit exactly 1 atomic tool call (use `write_cycle_note` for inner thought, "
+    "or `enter_sleep` / `prepare_homecoming`)."
+)
+
+
+def _build_single_tool_limit_result(tool_name: str, max_tool_calls_per_tick: int) -> ToolDispatchResult:
+    return ToolDispatchResult(
+        ok=False,
+        tool_name=tool_name,
+        payload={
+            "ok": False,
+            "error": "micro_action_single_tool_limit",
+            "mode": "WAKE",
+            "max_tool_calls_per_tick": max_tool_calls_per_tick,
+            "message": (
+                "WAKE micro-action contract executes at most 1 atomic tool call per tick; "
+                "observe the first action's result before issuing the next impulse."
+            ),
+        },
+    )
 
 
 @dataclass
@@ -453,6 +477,7 @@ class HarnessRunner:
         # Phase 1: WAKE Mode Loop
         # ==========================
         wake_turns = 0
+        consecutive_idle_wake_ticks = 0
         while workspace.mode == "WAKE":
             if wake_turns >= self.config.max_wake_turns:
                 forced_sleep_reason = "max_wake_turns_reached"
@@ -483,12 +508,20 @@ class HarnessRunner:
             )
             pending_trusted_envelope = ""
 
+            micro_wake_active = bool(self.config.wake_micro_action_mode)
+            wake_max_tokens = (
+                min(self.config.wake_max_output_tokens, self.config.primary_model.max_output_tokens)
+                if micro_wake_active
+                else self.config.primary_model.max_output_tokens
+            )
             req = LLMRequest(
                 system_prompt=assembled.static_system_prefix,
                 messages=tuple(assembled.messages),
                 tools=gateway.available_tools(),
-                max_tokens=self.config.primary_model.max_output_tokens,
+                max_tokens=wake_max_tokens,
                 temperature=self.config.primary_model.temperature,
+                tool_choice="required" if micro_wake_active else "auto",
+                allow_parallel_tool_calls=not micro_wake_active,
             )
             resp = await self.primary_adapter.complete(req)
 
@@ -504,9 +537,15 @@ class HarnessRunner:
             )
             uncompacted_tokens = _update_context_watermark(uncompacted_tokens, resp.usage, resp.content)
 
+            full_sanitized_content = sanitize_untrusted_text(resp.content)
+            history_content = (
+                clamp_wake_impulse_text(resp.content, max_chars=self.config.wake_max_impulse_chars)
+                if micro_wake_active and self.config.wake_max_impulse_chars > 0
+                else full_sanitized_content
+            )
             assistant_msg = TurnMessage(
                 role="assistant",
-                content=sanitize_untrusted_text(resp.content),
+                content=history_content,
                 tool_calls=resp.tool_calls,
             )
             history.append(assistant_msg)
@@ -516,7 +555,9 @@ class HarnessRunner:
                 "wake_llm_turn",
                 {
                     "turn": wake_turns,
-                    "content": assistant_msg.content,
+                    "content": full_sanitized_content,
+                    "history_content": history_content,
+                    "impulse_truncated": history_content != full_sanitized_content,
                     "tool_calls": [asdict(tc) for tc in resp.tool_calls],
                     "prompt_tokens": resp.usage.prompt_tokens,
                     "completion_tokens": resp.usage.completion_tokens,
@@ -542,20 +583,33 @@ class HarnessRunner:
                 )
 
             if resp.tool_calls:
+                consecutive_idle_wake_ticks = 0
+                entered_dispatch_in_wake = workspace.mode == "WAKE"
+                enforce_single_tool_gate = (
+                    entered_dispatch_in_wake
+                    and micro_wake_active
+                    and self.config.wake_max_tool_calls_per_tick > 0
+                )
                 for idx_tc, tc in enumerate(resp.tool_calls):
-                    try:
-                        result = await gateway.dispatch(tc, now=self._now())
-                    except KeystoreIsolationError as exc:
-                        result = ToolDispatchResult(
-                            ok=False,
-                            tool_name=tc.name,
-                            payload={
-                                "ok": False,
-                                "error": "keystore_isolation_violation",
-                                "mode": workspace.mode,
-                                "message": str(exc),
-                            },
+                    if enforce_single_tool_gate and idx_tc >= self.config.wake_max_tool_calls_per_tick:
+                        result = _build_single_tool_limit_result(
+                            tc.name,
+                            self.config.wake_max_tool_calls_per_tick,
                         )
+                    else:
+                        try:
+                            result = await gateway.dispatch(tc, now=self._now())
+                        except KeystoreIsolationError as exc:
+                            result = ToolDispatchResult(
+                                ok=False,
+                                tool_name=tc.name,
+                                payload={
+                                    "ok": False,
+                                    "error": "keystore_isolation_violation",
+                                    "mode": workspace.mode,
+                                    "message": str(exc),
+                                },
+                            )
                     result_json = result.to_sanitized_json()
                     uncompacted_tokens += _estimate_text_tokens(result_json)
 
@@ -593,9 +647,48 @@ class HarnessRunner:
                 interrupt_xml_for_batch = ""
             else:
                 if workspace.mode == "WAKE":
-                    nudge = "Continue WAKE exploration or call `enter_sleep(summary)` when ready to reconsolidate memory."
-                    uncompacted_tokens += _estimate_text_tokens(nudge)
-                    history.append(TurnMessage(role="user", content=nudge))
+                    consecutive_idle_wake_ticks += 1
+                    if consecutive_idle_wake_ticks >= self.config.max_consecutive_idle_wake_ticks:
+                        forced_sleep_reason = "idle_impulse_stall"
+                        stall_detail = (
+                            f"Emitted {consecutive_idle_wake_ticks} consecutive toolless WAKE turns "
+                            f"(reaching max_consecutive_idle_wake_ticks={self.config.max_consecutive_idle_wake_ticks}) "
+                            "with zero state change; forcing transition to SLEEP."
+                        )
+                        workspace.mode = "SLEEP"
+                        workspace.entered_sleep_summary = f"Forced SLEEP via {forced_sleep_reason}"
+                        pending_trusted_envelope = ContextAssembler.build_trusted_interrupt_xml(
+                            forced_sleep_reason,
+                            stall_detail,
+                        )
+                        self._append_cycle_log(
+                            cycle_log_path,
+                            "idle_impulse_stall",
+                            {
+                                "turn": wake_turns,
+                                "consecutive_idle_wake_ticks": consecutive_idle_wake_ticks,
+                                "max_consecutive_idle_wake_ticks": self.config.max_consecutive_idle_wake_ticks,
+                                "detail": stall_detail,
+                            },
+                        )
+                        break
+                    if micro_wake_active:
+                        idle_xml = ContextAssembler.build_trusted_interrupt_xml(
+                            "idle_speech_rejected",
+                            IDLE_SPEECH_REJECTED_MESSAGE,
+                        )
+                        uncompacted_tokens += _estimate_text_tokens(idle_xml)
+                        history.append(
+                            TurnMessage(
+                                role="user",
+                                content="",
+                                trusted_system_envelope=idle_xml,
+                            )
+                        )
+                    else:
+                        nudge = "Continue WAKE exploration or call `enter_sleep(summary)` when ready to reconsolidate memory."
+                        uncompacted_tokens += _estimate_text_tokens(nudge)
+                        history.append(TurnMessage(role="user", content=nudge))
                 elif interrupt_xml_for_batch:
                     pending_trusted_envelope = interrupt_xml_for_batch
 

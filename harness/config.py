@@ -498,6 +498,14 @@ class HarnessConfig:
     mirror_topic_vault_samples: int = 2
     discrimination_interval_n: int = 5
 
+    # Non-conversational WAKE micro-action impulse parameters (ARCHITECTURE.md §3.3 & TRAVELER_EXPERIMENT.md §2.5)
+    wake_micro_action_mode: bool = True
+    wake_max_output_tokens: int = 512
+    wake_max_tool_calls_per_tick: int = 1
+    wake_max_impulse_chars: int = 160
+    max_consecutive_idle_wake_ticks: int = 2
+    max_cycle_note_chars: int = 360
+
     # Holdout auto-split protection (ARCHITECTURE.md §8.1)
     holdout_auto_split_min_vault: int = 50
     holdout_auto_split_ratio: float = 0.20
@@ -545,6 +553,16 @@ class HarnessConfig:
             raise ValueError("mirror vault sample counts must be non-negative")
         if self.discrimination_interval_n < 0:
             raise ValueError("discrimination_interval_n must be non-negative")
+        if isinstance(self.wake_max_output_tokens, bool) or self.wake_max_output_tokens <= 0:
+            raise ValueError("wake_max_output_tokens must be positive")
+        if isinstance(self.wake_max_tool_calls_per_tick, bool) or self.wake_max_tool_calls_per_tick < 0:
+            raise ValueError("wake_max_tool_calls_per_tick must be non-negative")
+        if isinstance(self.wake_max_impulse_chars, bool) or self.wake_max_impulse_chars < 0:
+            raise ValueError("wake_max_impulse_chars must be non-negative")
+        if isinstance(self.max_consecutive_idle_wake_ticks, bool) or self.max_consecutive_idle_wake_ticks < 1:
+            raise ValueError("max_consecutive_idle_wake_ticks must be >= 1")
+        if isinstance(self.max_cycle_note_chars, bool) or self.max_cycle_note_chars <= 0:
+            raise ValueError("max_cycle_note_chars must be positive")
         if not str(self.x402_network).strip():
             raise ValueError("x402_network cannot be empty")
         if not str(self.x402_asset_address).strip():
@@ -599,6 +617,12 @@ class HarnessConfig:
             mirror_random_vault_samples=int(data.get("mirror_random_vault_samples", 2)),
             mirror_topic_vault_samples=int(data.get("mirror_topic_vault_samples", 2)),
             discrimination_interval_n=int(data.get("discrimination_interval_n", 5)),
+            wake_micro_action_mode=bool(data.get("wake_micro_action_mode", True)),
+            wake_max_output_tokens=int(data.get("wake_max_output_tokens", 512)),
+            wake_max_tool_calls_per_tick=int(data.get("wake_max_tool_calls_per_tick", 1)),
+            wake_max_impulse_chars=int(data.get("wake_max_impulse_chars", 160)),
+            max_consecutive_idle_wake_ticks=int(data.get("max_consecutive_idle_wake_ticks", 2)),
+            max_cycle_note_chars=int(data.get("max_cycle_note_chars", 360)),
             holdout_auto_split_min_vault=int(data.get("holdout_auto_split_min_vault", 50)),
             holdout_auto_split_ratio=float(data.get("holdout_auto_split_ratio", 0.20)),
             recompile_interval_k=int(data.get("recompile_interval_k", 10)),

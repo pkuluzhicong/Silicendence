@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 from datetime import datetime, timezone
 from email.message import EmailMessage
 import hashlib
@@ -528,7 +529,7 @@ async def test_keystore_hard_isolation_and_zero_secret_transparency_audit(
     mirror_mock = MockLLMAdapter(cfg.mirror_model, default_role="mirror")
     runner = TravelerRunner(
         paths=paths,
-        config=cfg,
+        config=replace(cfg, wake_max_tool_calls_per_tick=0),
         primary_adapter=primary_mock,
         mirror_adapter=mirror_mock,
         mail_driver=mail_drv,
@@ -865,7 +866,7 @@ async def test_mail_spoofing_defense_signed_email_rotation_and_pluggable_drivers
     mirror_mock = MockLLMAdapter(cfg.mirror_model, default_role="mirror")
     runner_1 = TravelerRunner(
         paths=paths,
-        config=cfg,
+        config=replace(cfg, wake_max_tool_calls_per_tick=0),
         primary_adapter=primary_c1,
         mirror_adapter=mirror_mock,
         mail_driver=maildir,

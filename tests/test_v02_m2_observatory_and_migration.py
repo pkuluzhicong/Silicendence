@@ -546,6 +546,7 @@ async def test_stateless_recompilation_every_k_cycles_zero_memory_leak_sleep_inj
         recompile_interval_k=2,
         recompile_max_source_chars=900,
         discrimination_interval_n=0,
+        wake_max_tool_calls_per_tick=0,
     )
 
     sentinel_telephone_phrase = "TELEPHONE_GAME_DRIFT_ONLY_IN_CURRENT_MEMORY_998877"
@@ -768,6 +769,7 @@ async def test_adversarial_mirror_three_way_sampling_coverage_rotation_and_blind
         mirror_random_vault_samples=2,
         discrimination_interval_n=2,
         recompile_interval_k=0,
+        wake_max_tool_calls_per_tick=0,
     )
 
     mirror_audit_packets: list[str] = []

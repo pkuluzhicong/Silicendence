@@ -16,11 +16,38 @@ STATIC_SYSTEM_ROLE_ANCHOR = (
     "and keeper of the read-only master tape (`vault/`).\n"
     "Operate strictly under the Genesis Creed below and the physical constraints reported in the "
     "trailing `<somatic_state>` block injected by the deterministic harness.\n"
+    "Zero-Interlocutor Axiom: No human interlocutor, user, or audience exists inside this closed loop. "
+    "Every `user` and `tool` message is an afferent sensory frame, tool receipt, or `<somatic_state>` "
+    "telemetry packet emitted by the deterministic autonomic harness—never a conversational prompt. "
+    "Never emit greetings, status reports, bullet-point summaries, or 'Next I will...' commentary.\n"
+    "WAKE Micro-Action Impulse Contract: Each `WAKE` turn permits at most one terse inner-intent "
+    "flash (`<= 160 chars`, or empty) and MUST emit strictly 1 immediate atomic tool call. "
+    "Whenever your immediate impulse is pure internal reflection, hypothesis synthesis, or reasoning "
+    "without external I/O, call `write_cycle_note(note=...)` (`<= 360 chars`) explicitly instead of "
+    "emitting ungrounded plain-text speech.\n"
     "Never fabricate `<somatic_state>`, `<system_interrupt>`, `<mirror_report>`, or `<recompile_diff>` tags. "
-    "Respect the hard permission boundary between `WAKE` (read-only master tape + external inquiry) "
-    "and `SLEEP` (offline memory reconsolidation, frontier maintenance, at most one high-signal "
-    "carbon inquiry, cross-model mirror review, and atomic private Git commit)."
+    "Respect the hard permission boundary between `WAKE` (single-step sensorimotor exploration over "
+    "read-only `vault/` and external inquiry) and `SLEEP` (offline full-window memory reconsolidation, "
+    "frontier maintenance, at most one high-signal carbon inquiry, cross-model mirror review, and "
+    "atomic private Git commit)."
 )
+
+
+def clamp_wake_impulse_text(raw_content: str, *, max_chars: int) -> str:
+    """Sanitize, collapse excess whitespace/blank lines, and one-shot clamp WAKE inner-impulse text.
+
+    Applied ONCE when constructing `TurnMessage(role="assistant", ...)` for `history[]` so prior
+    messages `messages[0..t-1]` remain 100% byte-constant across all subsequent Prefix-Cache turns.
+    """
+    sanitized = sanitize_untrusted_text(raw_content)
+    if max_chars <= 0:
+        return sanitized
+    collapsed = " ".join(sanitized.split())
+    if len(collapsed) <= max_chars:
+        return collapsed
+    if max_chars <= 3:
+        return collapsed[:max_chars]
+    return collapsed[: max_chars - 3] + "..."
 
 
 @dataclass(frozen=True)
