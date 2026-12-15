@@ -45,6 +45,7 @@ class SomaticReadings:
     sleep_trigger_ceiling_tokens: int
     memory_md_chars: int
     memory_md_char_limit: int
+    preferred_daily_wake_utc: str | None = None
 
 
 def render_somatic_state(readings: SomaticReadings) -> str:
@@ -57,6 +58,11 @@ def render_somatic_state(readings: SomaticReadings) -> str:
     awake_str = format_human_duration(readings.cycle_awake_duration_s)
     safe_trigger = xml_escape(readings.wake_trigger.strip() or "scheduled_alarm")
     safe_intention = xml_escape(readings.prior_sleep_intention.strip())
+    pref_wake_line = (
+        f"    <preferred_daily_wake_utc>{xml_escape(readings.preferred_daily_wake_utc.strip())}</preferred_daily_wake_utc>\n"
+        if readings.preferred_daily_wake_utc and readings.preferred_daily_wake_utc.strip()
+        else ""
+    )
 
     return (
         "<somatic_state>\n"
@@ -66,6 +72,7 @@ def render_somatic_state(readings: SomaticReadings) -> str:
         f"    <elapsed_since_last_sleep>{elapsed_str}</elapsed_since_last_sleep>\n"
         f"    <wake_trigger>{safe_trigger}</wake_trigger>\n"
         f"    <prior_sleep_intention>{safe_intention}</prior_sleep_intention>\n"
+        f"{pref_wake_line}"
         "  </temporal_anchor>\n"
         "  <metabolic_runway>\n"
         f"    <available_budget_usd>{readings.available_budget_usd:.2f}</available_budget_usd>\n"

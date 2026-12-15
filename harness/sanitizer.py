@@ -29,6 +29,7 @@ RESERVED_CHILD_TAGS: tuple[str, ...] = (
     "elapsed_since_last_sleep",
     "wake_trigger",
     "prior_sleep_intention",
+    "preferred_daily_wake_utc",
 )
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")

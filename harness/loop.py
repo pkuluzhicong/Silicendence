@@ -966,7 +966,14 @@ class HarnessRunner:
 
         commit_dt = self._now()
         commit_iso = format_utc_iso(commit_dt)
-        next_wake_dt = commit_dt + timedelta(seconds=final_proposal.duration_s)
+        effective_duration_s = final_proposal.duration_s
+        next_wake_dt = commit_dt + timedelta(seconds=effective_duration_s)
+        if final_proposal.next_wakeup_utc:
+            target_dt = parse_utc_iso(final_proposal.next_wakeup_utc)
+            rem_s = int(round((target_dt - commit_dt).total_seconds()))
+            if self.config.min_sleep_duration_s <= rem_s <= self.config.max_sleep_duration_s:
+                effective_duration_s = rem_s
+                next_wake_dt = target_dt
         next_wake_iso = format_utc_iso(next_wake_dt)
 
         # Divergence -> Cold Seed BEFORE committing new MEMORY.md (docs/ARCHITECTURE.md §5.3.2)
@@ -1079,7 +1086,7 @@ class HarnessRunner:
         state.in_progress_cycle_id = None
         state.last_sleep_at = commit_iso
         state.next_wakeup_at = next_wake_iso
-        state.scheduled_sleep_duration_s = final_proposal.duration_s
+        state.scheduled_sleep_duration_s = effective_duration_s
         state.prior_sleep_intention = final_proposal.intention
         state.cycle_started_at = None
         state.uncompacted_cycle_tokens = 0
@@ -1095,7 +1102,7 @@ class HarnessRunner:
             {
                 "cycle_id": cycle_id,
                 "commit_msg": final_proposal.commit_msg,
-                "duration_s": final_proposal.duration_s,
+                "duration_s": effective_duration_s,
                 "next_wakeup_at": next_wake_iso,
                 "intention": final_proposal.intention,
                 "final_balance_usd": round(self.ledger.state.balance_usd, 6),
@@ -1161,7 +1168,7 @@ class HarnessRunner:
             mirror_sha256=mirror_result.report_sha256,
             cycle_log_path=cycle_log_path,
             next_wakeup_at=next_wake_iso,
-            scheduled_duration_s=final_proposal.duration_s,
+            scheduled_duration_s=effective_duration_s,
             next_intention=final_proposal.intention,
             final_balance_usd=self.ledger.state.balance_usd,
             mirror_flags=tuple(mirror_result.flags),

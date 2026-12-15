@@ -13,6 +13,7 @@ import logging
 import os
 from pathlib import Path
 import random
+import re
 import signal
 import subprocess
 from typing import Any
@@ -26,6 +27,7 @@ from harness.config import (
     HarnessConfig,
     default_x402_mirror_model,
     default_x402_primary_model,
+    default_x402_scout_model,
 )
 from harness.context import ContextAssembler, ToolCallRecord, TurnMessage
 from harness.external import ExternalFetchError, ExternalTextFetcher
@@ -39,6 +41,7 @@ from harness.gateway import (
     _KEYSTORE_PATH_ARG_KEYS,
     _PATH_LIKE_ARG_KEYS,
     _SHARED_READ_TOOLS,
+    resolve_sleep_schedule_duration,
 )
 from harness.git_repo import InstanceGitRepo, format_utc_iso, initialize_data_dir
 from harness.ledger import MetabolicLedger, parse_utc_iso
@@ -78,6 +81,7 @@ from harness.vault_store import (
     references_isolated_observation_dir,
 )
 from traveler.beacon import DEFAULT_CLOUDFLARE_DOH_URL, BeaconPoller
+from traveler.genesis import seed_traveler_genesis_pack
 from traveler.home import (
     build_unsigned_homecoming_core,
     finalize_unsigned_homecoming_bundle,
@@ -93,6 +97,7 @@ from traveler.mail import (
     build_mail_driver,
     process_inbound_emails,
 )
+from traveler.scout import DISPATCH_SCOUT_TOOL, ScoutExecutionResult, ScoutRunner
 
 logger = logging.getLogger("silicendence.traveler.runner")
 
@@ -217,6 +222,9 @@ def build_traveler_static_prefix(
     return f"{TRAVELER_STATIC_ROLE_ANCHOR}\n\n{creed_text}\n\n{charter.render_immutable_header()}"
 
 
+_DAILY_WAKE_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
 @dataclass(frozen=True)
 class TravelerRuntimeConfig:
     """Operational transport and limit settings stored in `$SILICENDENCE_DATA_DIR/traveler.yaml`."""
@@ -227,12 +235,40 @@ class TravelerRuntimeConfig:
     max_homecoming_chars: int = 12000
     creed_path: Path = DEFAULT_TRAVELER_CREED_PATH
 
+    # Low-bandwidth stateless scout parameters (TRAVELER_EXPERIMENT.md §2.4)
+    low_bandwidth_scout_only: bool = True
+    max_scouts_per_cycle: int = 8
+    max_scout_turns: int = 4
+    max_scout_fetches: int = 5
+    max_scout_fetch_chars_per_url: int = 12000
+    max_scout_report_chars: int = 1500
+
+    # Optional circadian daily wakeup preference ("HH:MM" 24-hour UTC, e.g. "07:00")
+    preferred_daily_wake_utc: str | None = None
+
     def validate(self) -> None:
         self.mail.validate()
         if self.torpor_poll_interval_s <= 0:
             raise ValueError("torpor_poll_interval_s must be positive")
         if self.max_homecoming_chars <= 0:
             raise ValueError("max_homecoming_chars must be positive")
+        if self.max_scouts_per_cycle <= 0:
+            raise ValueError("max_scouts_per_cycle must be positive")
+        if self.max_scout_turns <= 0:
+            raise ValueError("max_scout_turns must be positive")
+        if self.max_scout_fetches <= 0:
+            raise ValueError("max_scout_fetches must be positive")
+        if self.max_scout_fetch_chars_per_url <= 0:
+            raise ValueError("max_scout_fetch_chars_per_url must be positive")
+        if self.max_scout_report_chars <= 0:
+            raise ValueError("max_scout_report_chars must be positive")
+        if self.preferred_daily_wake_utc is not None:
+            cleaned_hhmm = self.preferred_daily_wake_utc.strip()
+            if not _DAILY_WAKE_HHMM_RE.match(cleaned_hhmm):
+                raise ValueError(
+                    f"preferred_daily_wake_utc must match 24-hour 'HH:MM' UTC format "
+                    f"(e.g. '07:00', got {self.preferred_daily_wake_utc!r})"
+                )
 
     def to_yaml_dict(self) -> dict[str, Any]:
         return {
@@ -241,6 +277,15 @@ class TravelerRuntimeConfig:
             "torpor_poll_interval_s": int(self.torpor_poll_interval_s),
             "max_homecoming_chars": int(self.max_homecoming_chars),
             "creed_path": str(self.creed_path),
+            "low_bandwidth_scout_only": bool(self.low_bandwidth_scout_only),
+            "max_scouts_per_cycle": int(self.max_scouts_per_cycle),
+            "max_scout_turns": int(self.max_scout_turns),
+            "max_scout_fetches": int(self.max_scout_fetches),
+            "max_scout_fetch_chars_per_url": int(self.max_scout_fetch_chars_per_url),
+            "max_scout_report_chars": int(self.max_scout_report_chars),
+            "preferred_daily_wake_utc": (
+                self.preferred_daily_wake_utc.strip() if self.preferred_daily_wake_utc else None
+            ),
         }
 
     def save(self, path: Path) -> None:
@@ -259,12 +304,21 @@ class TravelerRuntimeConfig:
                 if raw.get("creed_path")
                 else DEFAULT_TRAVELER_CREED_PATH
             )
+            raw_pref_wake = raw.get("preferred_daily_wake_utc")
+            pref_wake = str(raw_pref_wake).strip() if raw_pref_wake is not None and str(raw_pref_wake).strip() else None
             cfg = cls(
                 mail=mail_cfg,
                 doh_endpoint=str(raw.get("doh_endpoint", DEFAULT_CLOUDFLARE_DOH_URL)),
                 torpor_poll_interval_s=int(raw.get("torpor_poll_interval_s", 86400)),
                 max_homecoming_chars=int(raw.get("max_homecoming_chars", 12000)),
                 creed_path=creed_p,
+                low_bandwidth_scout_only=bool(raw.get("low_bandwidth_scout_only", True)),
+                max_scouts_per_cycle=int(raw.get("max_scouts_per_cycle", 8)),
+                max_scout_turns=int(raw.get("max_scout_turns", 4)),
+                max_scout_fetches=int(raw.get("max_scout_fetches", 5)),
+                max_scout_fetch_chars_per_url=int(raw.get("max_scout_fetch_chars_per_url", 12000)),
+                max_scout_report_chars=int(raw.get("max_scout_report_chars", 1500)),
+                preferred_daily_wake_utc=pref_wake,
             )
             cfg.validate()
             return cfg
@@ -349,9 +403,12 @@ class TravelerRuntimeState:
 
 @dataclass
 class TravelerCycleWorkspace(CycleWorkspace):
-    """Per-cycle workspace extended with Traveler mail quota, TORPOR request, and Homecoming state."""
+    """Per-cycle workspace extended with Traveler scout quota, mail quota, TORPOR request, and Homecoming state."""
 
     mails_sent_in_cycle: int = 0
+    scouts_dispatched_in_cycle: int = 0
+    scout_turns_in_cycle: int = 0
+    scout_cost_usd_in_cycle: float = 0.0
     requested_torpor_reason: str | None = None
     homecoming_prepared: bool = False
     homecoming_summary: str = ""
@@ -431,13 +488,29 @@ PREPARE_HOMECOMING_TOOL = ToolSpec(
     },
 )
 
-TRAVELER_WAKE_TOOLS: tuple[ToolSpec, ...] = (
+_WAKE_TOOLS_WITHOUT_RAW_FETCH: tuple[ToolSpec, ...] = tuple(
+    t for t in WAKE_ONLY_TOOLS if t.name != "fetch_external_text"
+)
+
+TRAVELER_WAKE_LOW_BANDWIDTH_TOOLS: tuple[ToolSpec, ...] = (
     *TRAVELER_SHARED_READ_TOOLS,
+    DISPATCH_SCOUT_TOOL,
+    *_WAKE_TOOLS_WITHOUT_RAW_FETCH,
+    SEND_TRAVELER_MAIL_TOOL,
+    ENTER_TORPOR_TOOL,
+    PREPARE_HOMECOMING_TOOL,
+)
+
+TRAVELER_WAKE_FULL_TOOLS: tuple[ToolSpec, ...] = (
+    *TRAVELER_SHARED_READ_TOOLS,
+    DISPATCH_SCOUT_TOOL,
     *WAKE_ONLY_TOOLS,
     SEND_TRAVELER_MAIL_TOOL,
     ENTER_TORPOR_TOOL,
     PREPARE_HOMECOMING_TOOL,
 )
+
+TRAVELER_WAKE_TOOLS: tuple[ToolSpec, ...] = TRAVELER_WAKE_LOW_BANDWIDTH_TOOLS
 
 _BASE_SLEEP_TOOLS_WITHOUT_CARBON_BRIDGE: tuple[ToolSpec, ...] = tuple(
     t for t in SLEEP_ONLY_TOOLS if t.name != "post_carbon_inquiry"
@@ -456,10 +529,12 @@ TRAVELER_HOMING_TOOLS: tuple[ToolSpec, ...] = (
     PREPARE_HOMECOMING_TOOL,
 )
 
-TRAVELER_WAKE_TOOL_NAMES = frozenset(t.name for t in TRAVELER_WAKE_TOOLS)
+TRAVELER_WAKE_LOW_BANDWIDTH_TOOL_NAMES = frozenset(t.name for t in TRAVELER_WAKE_LOW_BANDWIDTH_TOOLS)
+TRAVELER_WAKE_FULL_TOOL_NAMES = frozenset(t.name for t in TRAVELER_WAKE_FULL_TOOLS)
+TRAVELER_WAKE_TOOL_NAMES = TRAVELER_WAKE_LOW_BANDWIDTH_TOOL_NAMES
 TRAVELER_SLEEP_TOOL_NAMES = frozenset(t.name for t in TRAVELER_SLEEP_TOOLS)
 TRAVELER_HOMING_TOOL_NAMES = frozenset(t.name for t in TRAVELER_HOMING_TOOLS)
-ALL_TRAVELER_TOOL_NAMES = TRAVELER_WAKE_TOOL_NAMES | TRAVELER_SLEEP_TOOL_NAMES | TRAVELER_HOMING_TOOL_NAMES
+ALL_TRAVELER_TOOL_NAMES = TRAVELER_WAKE_FULL_TOOL_NAMES | TRAVELER_SLEEP_TOOL_NAMES | TRAVELER_HOMING_TOOL_NAMES
 
 
 class TravelerToolGateway:
@@ -478,6 +553,8 @@ class TravelerToolGateway:
         workspace: TravelerCycleWorkspace,
         parent_email_getter: Callable[[], str],
         inbound_letters_getter: Callable[[], list[SanitizedInboundLetter]],
+        scout_runner: ScoutRunner | None = None,
+        on_scout_completed: Callable[[ScoutExecutionResult], None] | None = None,
         on_mail_sent: Callable[[], None] | None = None,
         low_balance_checker: Callable[[datetime | None], bool] | None = None,
     ) -> None:
@@ -491,13 +568,19 @@ class TravelerToolGateway:
         self.workspace = workspace
         self._parent_email_getter = parent_email_getter
         self._inbound_letters_getter = inbound_letters_getter
+        self.scout_runner = scout_runner
+        self._on_scout_completed = on_scout_completed
         self._on_mail_sent = on_mail_sent
         self._low_balance_checker = low_balance_checker
 
     def available_tools(self) -> tuple[ToolSpec, ...]:
         mode = self.workspace.mode
         if mode == "WAKE":
-            return TRAVELER_WAKE_TOOLS
+            return (
+                TRAVELER_WAKE_LOW_BANDWIDTH_TOOLS
+                if self.runtime_config.low_bandwidth_scout_only
+                else TRAVELER_WAKE_FULL_TOOLS
+            )
         if mode == "SLEEP":
             return TRAVELER_SLEEP_TOOLS
         if mode == "HOMING":
@@ -553,6 +636,26 @@ class TravelerToolGateway:
 
         for k, v in args.items():
             _scan(str(k), v, check_all_strings=not known_tool)
+
+        if tool_name == "dispatch_scout":
+            canonical_ks = str(self.paths.keystore_dir.expanduser().resolve(strict=False))
+            raw_ks = str(self.paths.keystore_dir.expanduser())
+            for prose_key in ("brief", "focus"):
+                raw_prose = args.get(prose_key)
+                if isinstance(raw_prose, str) and raw_prose.strip():
+                    if (canonical_ks and canonical_ks in raw_prose) or (raw_ks and raw_prose and raw_ks in raw_prose):
+                        raise KeystoreIsolationError(
+                            f"Brain-body keystore isolation violation: `dispatch_scout` {prose_key} references `keystore/`."
+                        )
+                    for token in re.split(r"[\s'\"=()\[\]<>]+", raw_prose.strip()):
+                        tok = token.strip().rstrip(".,;")
+                        if tok and ("/" in tok or "\\" in tok or tok.lower().startswith("file:")):
+                            assert_no_keystore_reference(
+                                tok,
+                                data_root=self.paths.root,
+                                keystore_dir=self.paths.keystore_dir,
+                                candidate_bases=bases,
+                            )
 
     def _argument_violates_observation_isolation(self, args: dict[str, Any]) -> str | None:
         bases = (self.paths.instance_dir, self.paths.vault_dir, self.paths.bridge_dir)
@@ -636,18 +739,41 @@ class TravelerToolGateway:
                     "message": f"Tool '{name}' is hard-blocked in TORPOR sentinel mode.",
                 },
             )
-        if mode == "WAKE" and name not in TRAVELER_WAKE_TOOL_NAMES:
-            self.workspace.record_action(f"[BLOCKED:WAKE] Denied tool '{name}'")
-            return ToolDispatchResult(
-                ok=False,
-                tool_name=name,
-                payload={
-                    "ok": False,
-                    "error": "permission_denied_in_wake",
-                    "mode": "WAKE",
-                    "message": f"Tool '{name}' is hard-blocked in WAKE mode.",
-                },
+        if mode == "WAKE":
+            if name == "fetch_external_text" and self.runtime_config.low_bandwidth_scout_only:
+                self.workspace.record_action(
+                    "[BLOCKED:WAKE] Denied raw 'fetch_external_text' under low_bandwidth_scout_only=True"
+                )
+                return ToolDispatchResult(
+                    ok=False,
+                    tool_name=name,
+                    payload={
+                        "ok": False,
+                        "error": "permission_denied_in_wake",
+                        "mode": "WAKE",
+                        "message": (
+                            "Raw `fetch_external_text` is disabled in low-bandwidth WAKE mode to protect main "
+                            "context clarity. Use `dispatch_scout(brief=..., seed_urls=[...], focus=...)` instead."
+                        ),
+                    },
+                )
+            allowed_wake_names = (
+                TRAVELER_WAKE_LOW_BANDWIDTH_TOOL_NAMES
+                if self.runtime_config.low_bandwidth_scout_only
+                else TRAVELER_WAKE_FULL_TOOL_NAMES
             )
+            if name not in allowed_wake_names:
+                self.workspace.record_action(f"[BLOCKED:WAKE] Denied tool '{name}'")
+                return ToolDispatchResult(
+                    ok=False,
+                    tool_name=name,
+                    payload={
+                        "ok": False,
+                        "error": "permission_denied_in_wake",
+                        "mode": "WAKE",
+                        "message": f"Tool '{name}' is hard-blocked in WAKE mode.",
+                    },
+                )
         if mode == "SLEEP" and name not in TRAVELER_SLEEP_TOOL_NAMES:
             self.workspace.record_action(f"[BLOCKED:SLEEP] Denied tool '{name}'")
             return ToolDispatchResult(
@@ -686,6 +812,8 @@ class TravelerToolGateway:
                 return self._handle_write_cycle_note(args)
             if name == "inspect_signer_transparency":
                 return self._handle_inspect_signer_transparency()
+            if name == "dispatch_scout":
+                return await self._handle_dispatch_scout(args, now=now)
             if name == "fetch_external_text":
                 return await self._handle_fetch_external_text(args)
             if name == "send_traveler_mail":
@@ -883,6 +1011,96 @@ class TravelerToolGateway:
             ok=True,
             tool_name="inspect_signer_transparency",
             payload={"ok": True, **report},
+        )
+
+    async def _handle_dispatch_scout(
+        self,
+        args: dict[str, Any],
+        *,
+        now: datetime | None = None,
+    ) -> ToolDispatchResult:
+        if self.workspace.scouts_dispatched_in_cycle >= self.runtime_config.max_scouts_per_cycle:
+            self.workspace.record_action(
+                f"[REJECTED] dispatch_scout: per-cycle quota ({self.runtime_config.max_scouts_per_cycle}) exhausted"
+            )
+            return ToolDispatchResult(
+                ok=False,
+                tool_name="dispatch_scout",
+                payload={
+                    "ok": False,
+                    "error": "scout_quota_exceeded",
+                    "limit_per_cycle": self.runtime_config.max_scouts_per_cycle,
+                    "message": (
+                        f"Hard limit reached: at most {self.runtime_config.max_scouts_per_cycle} scout dispatches "
+                        "are permitted per WAKE cycle."
+                    ),
+                },
+            )
+
+        brief = str(args.get("brief", "")).strip()
+        if not brief:
+            return ToolDispatchResult(
+                ok=False,
+                tool_name="dispatch_scout",
+                payload={"ok": False, "error": "empty_brief", "message": "brief is required for dispatch_scout."},
+            )
+
+        raw_seeds = args.get("seed_urls")
+        if raw_seeds is None:
+            seed_urls: list[str] = []
+        elif isinstance(raw_seeds, (list, tuple)):
+            seed_urls = [str(item).strip() for item in raw_seeds if str(item).strip()]
+        elif isinstance(raw_seeds, str):
+            seed_urls = [raw_seeds.strip()] if raw_seeds.strip() else []
+        else:
+            return ToolDispatchResult(
+                ok=False,
+                tool_name="dispatch_scout",
+                payload={"ok": False, "error": "invalid_seed_urls", "message": "seed_urls must be a list of URLs."},
+            )
+
+        focus = str(args.get("focus", "")).strip() if args.get("focus") is not None else ""
+
+        runner_obj = self.scout_runner
+        if runner_obj is None:
+            runner_obj = ScoutRunner(
+                paths=self.paths,
+                scout_adapter=MockLLMAdapter(default_role="scout"),
+                external_fetcher=self.external_fetcher,
+                ledger_getter=lambda: MetabolicLedger(self.paths.ledger_json, vault_dir=self.paths.vault_dir),
+                homing_reserve_floor_usd=self.charter.homing_reserve_floor_usd,
+                max_scout_turns=self.runtime_config.max_scout_turns,
+                max_scout_fetches=self.runtime_config.max_scout_fetches,
+                max_scout_fetch_chars_per_url=self.runtime_config.max_scout_fetch_chars_per_url,
+                max_scout_report_chars=self.runtime_config.max_scout_report_chars,
+                clock=(lambda: now) if now is not None else None,
+            )
+
+        scout_res = await runner_obj.run_scout(
+            brief=brief,
+            seed_urls=seed_urls,
+            focus=focus,
+            cycle_id=self.workspace.cycle_id,
+        )
+        self.workspace.scouts_dispatched_in_cycle += 1
+        self.workspace.scout_turns_in_cycle += scout_res.scout_turns
+        self.workspace.scout_cost_usd_in_cycle += scout_res.scout_cost_usd
+        if self._on_scout_completed is not None:
+            self._on_scout_completed(scout_res)
+
+        self.workspace.record_action(
+            f"dispatch_scout(fetches={scout_res.fetches_used}, turns={scout_res.scout_turns}, "
+            f"cost=${scout_res.scout_cost_usd:.6f}, brief={sanitize_untrusted_text(brief)[:70]!r})"
+        )
+        return ToolDispatchResult(
+            ok=True,
+            tool_name="dispatch_scout",
+            payload={
+                **scout_res.to_tool_payload(),
+                "remaining_scouts_this_cycle": (
+                    self.runtime_config.max_scouts_per_cycle - self.workspace.scouts_dispatched_in_cycle
+                ),
+            },
         )
 
     async def _handle_fetch_external_text(self, args: dict[str, Any]) -> ToolDispatchResult:
@@ -1250,13 +1468,17 @@ class TravelerToolGateway:
     ) -> ToolDispatchResult:
         commit_msg = sanitize_untrusted_text(str(args.get("commit_msg", "")).strip())
         intention = sanitize_untrusted_text(str(args.get("intention", "")).strip())
-        try:
-            duration_s = int(args.get("duration_s", 0))
-        except (TypeError, ValueError):
+        duration_s, computed_next_wakeup_utc, explicit_wakeup_utc, sched_err = resolve_sleep_schedule_duration(
+            args,
+            min_sleep_duration_s=self.config.min_sleep_duration_s,
+            max_sleep_duration_s=self.config.max_sleep_duration_s,
+            now=now,
+        )
+        if sched_err is not None and sched_err.get("error") in ("invalid_next_wakeup_utc", "invalid_duration"):
             return ToolDispatchResult(
                 ok=False,
                 tool_name="commit_sleep_and_schedule",
-                payload={"ok": False, "error": "invalid_duration", "message": "duration_s must be an integer"},
+                payload=sched_err,
             )
         if not commit_msg or not intention:
             return ToolDispatchResult(
@@ -1264,18 +1486,11 @@ class TravelerToolGateway:
                 tool_name="commit_sleep_and_schedule",
                 payload={"ok": False, "error": "empty_fields", "message": "commit_msg and intention are required"},
             )
-        if not (self.config.min_sleep_duration_s <= duration_s <= self.config.max_sleep_duration_s):
+        if sched_err is not None:
             return ToolDispatchResult(
                 ok=False,
                 tool_name="commit_sleep_and_schedule",
-                payload={
-                    "ok": False,
-                    "error": "duration_out_of_bounds",
-                    "message": (
-                        f"duration_s ({duration_s}) must lie within "
-                        f"[{self.config.min_sleep_duration_s}, {self.config.max_sleep_duration_s}]."
-                    ),
-                },
+                payload=sched_err,
             )
         precheck = self.validate_sleep_files_on_disk(now=now)
         if precheck is not None:
@@ -1285,12 +1500,20 @@ class TravelerToolGateway:
             commit_msg=commit_msg,
             duration_s=duration_s,
             intention=intention,
+            next_wakeup_utc=explicit_wakeup_utc,
         )
-        self.workspace.record_action(f"commit_sleep_and_schedule(duration_s={duration_s})")
+        self.workspace.record_action(
+            f"commit_sleep_and_schedule(duration_s={duration_s}, next_wakeup_utc={computed_next_wakeup_utc!r})"
+        )
         return ToolDispatchResult(
             ok=True,
             tool_name="commit_sleep_and_schedule",
-            payload={"ok": True, "duration_s": duration_s, "intention": intention},
+            payload={
+                "ok": True,
+                "duration_s": duration_s,
+                "next_wakeup_utc": computed_next_wakeup_utc,
+                "intention": intention,
+            },
             triggered_sleep_commit=True,
         )
 
@@ -1309,6 +1532,9 @@ def initialize_traveler_data_dir(
     harness_config: HarnessConfig | None = None,
     runtime_config: TravelerRuntimeConfig | None = None,
     use_x402: bool = False,
+    initial_wakeup_utc: str | None = None,
+    seed_genesis_pack: bool = True,
+    temperament_override: str | None = None,
     frequency_hz: int = DEFAULT_SDR_FREQ_HZ,
     sample_rate_hz: int = DEFAULT_SDR_SAMPLE_RATE_HZ,
     gain_db: float = DEFAULT_SDR_GAIN_DB,
@@ -1330,10 +1556,16 @@ def initialize_traveler_data_dir(
             raise ValueError(f"Expected YAML mapping in {paths.config_file}")
         loaded_cfg = HarnessConfig.load(paths.config_file)
         if use_x402:
+            scout_spec = (
+                loaded_cfg.scout_model
+                if (isinstance(raw_cfg_data.get("scout_model"), dict) or loaded_cfg.scout_model is not None)
+                else default_x402_scout_model()
+            )
             base_cfg = replace(
                 loaded_cfg,
                 primary_model=default_x402_primary_model(),
                 mirror_model=default_x402_mirror_model(),
+                scout_model=scout_spec,
                 daily_allowance_usd=0.0,
                 creed_path=loaded_cfg.creed_path if raw_cfg_data.get("creed_path") else DEFAULT_TRAVELER_CREED_PATH,
             )
@@ -1347,6 +1579,7 @@ def initialize_traveler_data_dir(
         base_cfg = HarnessConfig(
             primary_model=default_x402_primary_model(),
             mirror_model=default_x402_mirror_model(),
+            scout_model=default_x402_scout_model(),
             daily_allowance_usd=0.0,
             creed_path=DEFAULT_TRAVELER_CREED_PATH,
         )
@@ -1359,6 +1592,13 @@ def initialize_traveler_data_dir(
     now_dt = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
     now_iso = format_utc_iso(now_dt)
     deadline_iso = return_deadline_utc or format_utc_iso(now_dt + timedelta(days=30))
+    if initial_wakeup_utc is not None and initial_wakeup_utc.strip():
+        initial_wake_dt = parse_utc_iso(initial_wakeup_utc.strip())
+        initial_wake_iso = format_utc_iso(initial_wake_dt)
+        initial_sched_duration_s = max(0, int(round((initial_wake_dt - now_dt).total_seconds())))
+    else:
+        initial_wake_iso = now_iso
+        initial_sched_duration_s = 0
 
     if homing_reserve_floor_usd <= base_cfg.sleep_reserve_floor_usd:
         raise ValueError(
@@ -1421,6 +1661,27 @@ def initialize_traveler_data_dir(
 
     init_info = initialize_data_dir(paths, config=base_cfg, now=now_dt)
 
+    if seed_genesis_pack:
+        pack_info = seed_traveler_genesis_pack(
+            paths.vault_dir,
+            traveler_id=charter.traveler_id,
+            persona_seed_hex=genesis_receipt.persona_seed_hex,
+            temperament_override=temperament_override,
+            now=now_dt,
+        )
+        init_info["temperament_summary"] = str(pack_info["temperament_summary"])
+        init_info["temperament_derivation"] = str(pack_info["temperament_derivation"])
+        init_info["temperament_fragment_id"] = str(pack_info["temperament_fragment_id"])
+        init_info["compass_fragment_id"] = str(pack_info["compass_fragment_id"])
+    else:
+        init_info["temperament_summary"] = ""
+        init_info["temperament_derivation"] = "disabled"
+        init_info["temperament_fragment_id"] = ""
+        init_info["compass_fragment_id"] = ""
+
+    init_info["persona_seed_hex"] = genesis_receipt.persona_seed_hex
+    init_info["next_wakeup_at"] = initial_wake_iso
+
     if not paths.traveler_charter_json.exists():
         charter.save(paths.traveler_charter_json)
     else:
@@ -1434,8 +1695,8 @@ def initialize_traveler_data_dir(
         mode="SLEEP",
         cycle_id=0,
         last_sleep_at=now_iso,
-        next_wakeup_at=now_iso,
-        scheduled_sleep_duration_s=0,
+        next_wakeup_at=initial_wake_iso,
+        scheduled_sleep_duration_s=initial_sched_duration_s,
         prior_sleep_intention="初醒自检：核验签名器代码透明收据，检索 vault 任务行囊并开启首轮勘探。",
         last_wake_trigger="scheduled_alarm",
         last_harness_version=base_cfg.harness_version,
@@ -1487,6 +1748,7 @@ class TravelerRunner:
         config: HarnessConfig,
         primary_adapter: LLMAdapter,
         mirror_adapter: LLMAdapter,
+        scout_adapter: LLMAdapter | None = None,
         charter: TravelerCharter | None = None,
         runtime_config: TravelerRuntimeConfig | None = None,
         beacon_poller: BeaconPoller | None = None,
@@ -1511,6 +1773,7 @@ class TravelerRunner:
 
         self.primary_adapter = primary_adapter
         self.mirror_adapter = mirror_adapter
+        self.scout_adapter = scout_adapter or primary_adapter
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.sleep_hook = sleep_hook
         self.rng = rng
@@ -1523,7 +1786,11 @@ class TravelerRunner:
         self.git_repo = InstanceGitRepo(paths.instance_dir)
         self.ledger = MetabolicLedger(paths.ledger_json, vault_dir=paths.vault_dir)
 
-        for adapter in (self.primary_adapter, self.mirror_adapter):
+        seen_adapter_ids: set[int] = set()
+        for adapter in (self.primary_adapter, self.mirror_adapter, self.scout_adapter):
+            if id(adapter) in seen_adapter_ids:
+                continue
+            seen_adapter_ids.add(id(adapter))
             x402_cli = getattr(adapter, "x402_client", None)
             if x402_cli is not None:
                 x402_cli.bind_runtime_context(
@@ -1646,6 +1913,7 @@ class TravelerRunner:
             sleep_trigger_ceiling_tokens=self.config.sleep_trigger_ceiling_tokens,
             memory_md_chars=self._effective_memory_chars(cycle_id),
             memory_md_char_limit=self.config.max_memory_chars,
+            preferred_daily_wake_utc=self.runtime_config.preferred_daily_wake_utc,
         )
 
     @staticmethod
@@ -1681,17 +1949,24 @@ class TravelerRunner:
         return (
             self.config.primary_model.provider.strip().lower().startswith("x402")
             or self.config.mirror_model.provider.strip().lower().startswith("x402")
+            or (
+                self.config.scout_model is not None
+                and self.config.scout_model.provider.strip().lower().startswith("x402")
+            )
             or hasattr(self.primary_adapter, "x402_client")
             or hasattr(self.mirror_adapter, "x402_client")
+            or hasattr(self.scout_adapter, "x402_client")
         )
 
     def _should_sync_onchain_balance(self) -> bool:
         if not self.config.x402_sync_onchain_balance or not self._uses_x402_provider():
             return False
-        both_mock = isinstance(self.primary_adapter, MockLLMAdapter) and isinstance(
-            self.mirror_adapter, MockLLMAdapter
+        all_mock = (
+            isinstance(self.primary_adapter, MockLLMAdapter)
+            and isinstance(self.mirror_adapter, MockLLMAdapter)
+            and isinstance(self.scout_adapter, MockLLMAdapter)
         )
-        return (not both_mock) or (self.rpc_transport is not None)
+        return (not all_mock) or (self.rpc_transport is not None)
 
     async def _reconcile_onchain_balance_if_enabled(self, now_dt: datetime) -> float | None:
         """0-Token Base JSON-RPC `USDC.balanceOf` reconciliation with graceful local-ledger fallback."""
@@ -1918,6 +2193,37 @@ class TravelerRunner:
         def _increment_total_mail() -> None:
             state.emails_sent_total += 1
 
+        def _on_scout_completed(scout_res: ScoutExecutionResult) -> None:
+            nonlocal llm_calls
+            llm_calls += scout_res.scout_turns
+            self._append_cycle_log(
+                cycle_log_path,
+                "scout_completed",
+                {
+                    "cycle_id": cycle_id,
+                    "model": self.scout_adapter.spec.model,
+                    "scout_turns": scout_res.scout_turns,
+                    "fetches_used": scout_res.fetches_used,
+                    "scout_cost_usd": round(scout_res.scout_cost_usd, 6),
+                    "truncated": scout_res.truncated,
+                    "halted_by_reserve_floor": scout_res.halted_by_reserve_floor,
+                    "visited_urls": scout_res.visited_urls,
+                },
+            )
+
+        scout_runner = ScoutRunner(
+            paths=self.paths,
+            scout_adapter=self.scout_adapter,
+            external_fetcher=self.external_fetcher,
+            ledger_getter=lambda: self.ledger,
+            homing_reserve_floor_usd=self.charter.homing_reserve_floor_usd,
+            max_scout_turns=self.runtime_config.max_scout_turns,
+            max_scout_fetches=self.runtime_config.max_scout_fetches,
+            max_scout_fetch_chars_per_url=self.runtime_config.max_scout_fetch_chars_per_url,
+            max_scout_report_chars=self.runtime_config.max_scout_report_chars,
+            clock=self._now,
+        )
+
         gateway = TravelerToolGateway(
             paths=self.paths,
             config=self.config,
@@ -1929,6 +2235,8 @@ class TravelerRunner:
             workspace=workspace,
             parent_email_getter=lambda: state.parent_contact_email,
             inbound_letters_getter=lambda: inbound_letters,
+            scout_runner=scout_runner,
+            on_scout_completed=_on_scout_completed,
             on_mail_sent=_increment_total_mail,
             low_balance_checker=lambda dt: (
                 self.ledger.preview_balance(dt or self._now()) <= self.charter.homing_reserve_floor_usd
@@ -2080,6 +2388,24 @@ class TravelerRunner:
                     if workspace.homecoming_prepared and homing_reason is None:
                         homing_reason = "voluntary_homecoming"
                         workspace.mode = "HOMING"
+                    elif (
+                        workspace.mode == "WAKE"
+                        and homing_reason is None
+                        and self.ledger.preview_balance(self._now()) <= self.charter.homing_reserve_floor_usd
+                    ):
+                        homing_reason = "homing_reserve_floor_reached"
+                        workspace.mode = "HOMING"
+                        floor_xml = ContextAssembler.build_trusted_interrupt_xml(
+                            "homing_reserve_floor_reached",
+                            (
+                                f"Available budget (${self.ledger.preview_balance(self._now()):.4f}) reached "
+                                f"homing_reserve_floor_usd (${self.charter.homing_reserve_floor_usd:.4f}) during "
+                                "tool execution. External tools revoked; transitioning to HOMING finalization."
+                            ),
+                        )
+                        interrupt_xml_batch = (
+                            f"{interrupt_xml_batch}\n\n{floor_xml}" if interrupt_xml_batch else floor_xml
+                        )
 
                     is_last = idx_tc == len(resp.tool_calls) - 1
                     history.append(
@@ -2182,7 +2508,7 @@ class TravelerRunner:
         if history and history[-1].role == "assistant":
             sleep_intro = (
                 "Entered SLEEP mode. Update `MEMORY.md` (with provenance tags) / `FRONTIER.md` and call "
-                "`commit_sleep_and_schedule(commit_msg, duration_s, intention)`."
+                "`commit_sleep_and_schedule(commit_msg, intention, next_wakeup_utc=..., duration_s=...)`."
             )
             history.append(
                 TurnMessage(
@@ -2293,7 +2619,10 @@ class TravelerRunner:
                             llm_calls=llm_calls,
                         )
             else:
-                nudge = "Call `commit_sleep_and_schedule(commit_msg, duration_s, intention)` to complete SLEEP."
+                nudge = (
+                    "Call `commit_sleep_and_schedule(commit_msg, intention, next_wakeup_utc=..., duration_s=...)` "
+                    "to complete SLEEP."
+                )
                 history.append(TurnMessage(role="user", content=nudge))
 
         assert workspace.pending_sleep_proposal is not None
@@ -2395,12 +2724,18 @@ class TravelerRunner:
         commit_dt = self._now()
         commit_iso = format_utc_iso(commit_dt)
         resting_mode = "TORPOR" if workspace.requested_torpor_reason else "SLEEP"
-        duration_s = (
-            self.runtime_config.torpor_poll_interval_s
-            if resting_mode == "TORPOR"
-            else final_prop.duration_s
-        )
-        next_wake_iso = format_utc_iso(commit_dt + timedelta(seconds=duration_s))
+        if resting_mode == "TORPOR":
+            duration_s = self.runtime_config.torpor_poll_interval_s
+            next_wake_iso = format_utc_iso(commit_dt + timedelta(seconds=duration_s))
+        else:
+            duration_s = final_prop.duration_s
+            next_wake_iso = format_utc_iso(commit_dt + timedelta(seconds=duration_s))
+            if final_prop.next_wakeup_utc:
+                target_dt = parse_utc_iso(final_prop.next_wakeup_utc)
+                rem_s = int(round((target_dt - commit_dt).total_seconds()))
+                if self.config.min_sleep_duration_s <= rem_s <= self.config.max_sleep_duration_s:
+                    duration_s = rem_s
+                    next_wake_iso = format_utc_iso(target_dt)
 
         state.pending_letters = []
         state.mode = resting_mode
@@ -2991,6 +3326,7 @@ def collect_traveler_status(paths: DataPaths) -> dict[str, Any]:
         "mode": state.mode,
         "cycle_id": state.cycle_id,
         "max_cycles": charter.max_cycles,
+        "next_wakeup_at": state.next_wakeup_at,
         "return_deadline_utc": charter.return_deadline_utc,
         "head_commit": repo.head_commit(),
         "sovereignty": {
@@ -3002,6 +3338,7 @@ def collect_traveler_status(paths: DataPaths) -> dict[str, Any]:
             "payment_network": receipt.payment_network,
             "payment_asset": receipt.payment_asset,
             "payment_key_epoch": receipt.payment_key_epoch,
+            "persona_seed_hex": receipt.persona_seed_hex,
             "rtl_sdr_used": receipt.entropy_receipt.rtl_sdr_used,
             "hwrng_detected": receipt.entropy_receipt.hwrng_detected,
             "shannon_entropy_bits": receipt.entropy_receipt.shannon_entropy_bits,

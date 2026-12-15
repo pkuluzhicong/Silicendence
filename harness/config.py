@@ -378,6 +378,21 @@ def default_x402_mirror_model() -> ModelSpec:
     )
 
 
+def default_x402_scout_model() -> ModelSpec:
+    return ModelSpec(
+        provider="x402_openai",
+        model="openai/gpt-4.1-mini",
+        family="gpt",
+        base_url="https://blockrun.ai/api/v1",
+        api_key_env=None,
+        input_cost_per_1m_usd=0.40,
+        output_cost_per_1m_usd=1.60,
+        cached_input_cost_per_1m_usd=0.10,
+        max_output_tokens=1536,
+        temperature=0.1,
+    )
+
+
 @dataclass(frozen=True)
 class HarnessConfig:
     """Deterministic physical limits, metabolic parameters, and model specifications."""
@@ -385,6 +400,7 @@ class HarnessConfig:
     harness_version: str = "0.2.0"
     primary_model: ModelSpec = field(default_factory=default_primary_model)
     mirror_model: ModelSpec = field(default_factory=default_mirror_model)
+    scout_model: ModelSpec | None = None
     allow_same_model_family: bool = False
 
     # Metabolic ledger defaults
@@ -436,6 +452,8 @@ class HarnessConfig:
             self.mirror_model,
             allow_same_family=self.allow_same_model_family,
         )
+        if self.scout_model is not None and not str(self.scout_model.model).strip():
+            raise ValueError("scout_model.model cannot be empty when scout_model is configured")
         if self.daily_allowance_usd < 0:
             raise ValueError("daily_allowance_usd must be non-negative")
         if self.max_buffer_usd <= self.sleep_reserve_floor_usd:
@@ -482,11 +500,17 @@ class HarnessConfig:
             if isinstance(data.get("mirror_model"), dict)
             else default_mirror_model()
         )
+        scout = (
+            ModelSpec.from_dict(data["scout_model"])
+            if isinstance(data.get("scout_model"), dict)
+            else None
+        )
         creed_path = Path(data["creed_path"]).expanduser().resolve() if data.get("creed_path") else DEFAULT_CREED_PATH
         cfg = cls(
             harness_version=str(data.get("harness_version", "0.2.0")).strip() or "0.2.0",
             primary_model=primary,
             mirror_model=mirror,
+            scout_model=scout,
             allow_same_model_family=bool(data.get("allow_same_model_family", False)),
             initial_balance_usd=float(data.get("initial_balance_usd", 5.00)),
             daily_allowance_usd=float(data.get("daily_allowance_usd", 1.50)),

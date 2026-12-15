@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 from typing import Any
@@ -13,7 +13,8 @@ from bridge.service import BridgeError, BridgeService
 from harness.config import DataPaths, HarnessConfig
 from harness.context import ToolCallRecord
 from harness.external import ExternalFetchError, ExternalTextFetcher
-from harness.ledger import MetabolicLedger
+from harness.git_repo import format_utc_iso
+from harness.ledger import MetabolicLedger, parse_utc_iso
 from harness.llm import ToolSpec
 from harness.provenance import count_effective_memory_chars, validate_memory_provenance
 from harness.sanitizer import sanitize_untrusted_text
@@ -34,7 +35,7 @@ from harness.vault_store import (
 RAW_MEMORY_TAG_OVERHEAD_CAP = 4000
 _PATH_LIKE_ARG_KEYS = frozenset({"path", "file", "filepath", "target", "dir", "directory", "fragment_id", "rel_path"})
 _KEYSTORE_PATH_ARG_KEYS = _PATH_LIKE_ARG_KEYS | frozenset(
-    {"url", "uri", "source", "dest", "destination", "filename", "bundle", "key", "key_path", "id"}
+    {"url", "uri", "urls", "seed_urls", "source", "dest", "destination", "filename", "bundle", "key", "key_path", "id"}
 )
 
 
@@ -49,6 +50,120 @@ class SleepCommitProposal:
     commit_msg: str
     duration_s: int
     intention: str
+    next_wakeup_utc: str | None = None
+
+
+def resolve_sleep_schedule_duration(
+    args: dict[str, Any],
+    *,
+    min_sleep_duration_s: int,
+    max_sleep_duration_s: int,
+    now: datetime | None = None,
+) -> tuple[int, str, str | None, dict[str, Any] | None]:
+    """Deterministically resolve `(duration_s, computed_next_wakeup_utc, explicit_wakeup_utc, error_payload)`."""
+    if now is not None:
+        ref_now = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+    else:
+        ref_now = datetime.now(timezone.utc)
+
+    raw_next_wakeup = args.get("next_wakeup_utc")
+    has_next_wakeup = raw_next_wakeup is not None and (
+        not isinstance(raw_next_wakeup, str) or raw_next_wakeup.strip() != ""
+    )
+
+    if has_next_wakeup:
+        if not isinstance(raw_next_wakeup, str):
+            return (
+                0,
+                "",
+                None,
+                {
+                    "ok": False,
+                    "error": "invalid_next_wakeup_utc",
+                    "message": "next_wakeup_utc must be a UTC ISO-8601 timestamp string.",
+                },
+            )
+        cleaned_wakeup = raw_next_wakeup.strip()
+        try:
+            target_dt = parse_utc_iso(cleaned_wakeup)
+        except (TypeError, ValueError):
+            return (
+                0,
+                "",
+                None,
+                {
+                    "ok": False,
+                    "error": "invalid_next_wakeup_utc",
+                    "message": (
+                        f"Invalid UTC ISO-8601 timestamp for next_wakeup_utc: "
+                        f"{sanitize_untrusted_text(cleaned_wakeup)!r}"
+                    ),
+                },
+            )
+
+        delta_s = (target_dt - ref_now).total_seconds()
+        if delta_s <= 0:
+            return (
+                0,
+                "",
+                None,
+                {
+                    "ok": False,
+                    "error": "invalid_next_wakeup_utc",
+                    "now_utc": format_utc_iso(ref_now),
+                    "next_wakeup_utc": format_utc_iso(target_dt),
+                    "message": (
+                        f"next_wakeup_utc ({format_utc_iso(target_dt)}) must be strictly in the future "
+                        f"relative to current UTC time ({format_utc_iso(ref_now)})."
+                    ),
+                },
+            )
+        duration_s = int(round(delta_s))
+        explicit_wakeup_utc: str | None = format_utc_iso(ref_now + timedelta(seconds=duration_s))
+    else:
+        raw_dur = args.get("duration_s")
+        if raw_dur is None or isinstance(raw_dur, bool):
+            return (
+                0,
+                "",
+                None,
+                {
+                    "ok": False,
+                    "error": "invalid_duration",
+                    "message": "Provide either next_wakeup_utc (UTC ISO-8601) or an integer duration_s.",
+                },
+            )
+        try:
+            duration_s = int(raw_dur)
+        except (TypeError, ValueError):
+            return (
+                0,
+                "",
+                None,
+                {"ok": False, "error": "invalid_duration", "message": "duration_s must be an integer"},
+            )
+        explicit_wakeup_utc = None
+
+    if not (min_sleep_duration_s <= duration_s <= max_sleep_duration_s):
+        return (
+            0,
+            "",
+            None,
+            {
+                "ok": False,
+                "error": "duration_out_of_bounds",
+                "min_sleep_duration_s": min_sleep_duration_s,
+                "max_sleep_duration_s": max_sleep_duration_s,
+                "actual_duration_s": duration_s,
+                "message": (
+                    f"duration_s ({duration_s}) must lie within "
+                    f"[{min_sleep_duration_s}, {max_sleep_duration_s}]."
+                ),
+            },
+        )
+
+    computed_next_wakeup_utc = format_utc_iso(ref_now + timedelta(seconds=duration_s))
+    return duration_s, computed_next_wakeup_utc, explicit_wakeup_utc, None
 
 
 @dataclass
@@ -108,7 +223,7 @@ _SHARED_READ_TOOLS: tuple[ToolSpec, ...] = (
                 "source_type": {
                     "type": "string",
                     "description": (
-                        "Optional source_type filter (essay, note, dialogue, decision_log, bridge_reply, action_trace)."
+                        "Optional source_type filter (essay, note, doc, dialogue, decision_log, bridge_reply, action_trace)."
                     ),
                 },
                 "limit": {"type": "integer", "default": 5},
@@ -251,15 +366,28 @@ SLEEP_ONLY_TOOLS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="commit_sleep_and_schedule",
-        description="Trigger Cross-Model Mirror audit (and atomic private Git commit) then schedule 0-token sleep.",
+        description=(
+            "Trigger Cross-Model Mirror audit (and atomic private Git commit) then schedule 0-token sleep "
+            "using either target `next_wakeup_utc` (UTC ISO-8601 alarm) or `duration_s` (seconds)."
+        ),
         input_schema={
             "type": "object",
             "properties": {
                 "commit_msg": {"type": "string", "description": "Git commit summary explaining memory evolution."},
-                "duration_s": {"type": "integer", "description": "Sleep duration in seconds before next alarm."},
+                "next_wakeup_utc": {
+                    "type": "string",
+                    "description": (
+                        "Optional target UTC ISO-8601 wakeup timestamp (e.g. '2026-12-16T07:00:00Z'). "
+                        "Provide at least one of `next_wakeup_utc` or `duration_s` (if provided, `next_wakeup_utc` takes precedence)."
+                    ),
+                },
+                "duration_s": {
+                    "type": "integer",
+                    "description": "Optional sleep duration in seconds before next alarm (used when `next_wakeup_utc` is omitted).",
+                },
                 "intention": {"type": "string", "description": "Explicit cross-time intention for the next wakeup."},
             },
-            "required": ["commit_msg", "duration_s", "intention"],
+            "required": ["commit_msg", "intention"],
         },
     ),
 )
@@ -1151,13 +1279,17 @@ class ToolGateway:
     ) -> ToolDispatchResult:
         commit_msg = sanitize_untrusted_text(str(args.get("commit_msg", "")).strip())
         intention = sanitize_untrusted_text(str(args.get("intention", "")).strip())
-        try:
-            duration_s = int(args.get("duration_s", 0))
-        except (TypeError, ValueError):
+        duration_s, computed_next_wakeup_utc, explicit_wakeup_utc, sched_err = resolve_sleep_schedule_duration(
+            args,
+            min_sleep_duration_s=self.config.min_sleep_duration_s,
+            max_sleep_duration_s=self.config.max_sleep_duration_s,
+            now=now,
+        )
+        if sched_err is not None and sched_err.get("error") in ("invalid_next_wakeup_utc", "invalid_duration"):
             return ToolDispatchResult(
                 ok=False,
                 tool_name="commit_sleep_and_schedule",
-                payload={"ok": False, "error": "invalid_duration", "message": "duration_s must be an integer"},
+                payload=sched_err,
             )
 
         if not commit_msg:
@@ -1172,21 +1304,11 @@ class ToolGateway:
                 tool_name="commit_sleep_and_schedule",
                 payload={"ok": False, "error": "empty_intention", "message": "intention cannot be empty"},
             )
-        if not (self.config.min_sleep_duration_s <= duration_s <= self.config.max_sleep_duration_s):
+        if sched_err is not None:
             return ToolDispatchResult(
                 ok=False,
                 tool_name="commit_sleep_and_schedule",
-                payload={
-                    "ok": False,
-                    "error": "duration_out_of_bounds",
-                    "min_sleep_duration_s": self.config.min_sleep_duration_s,
-                    "max_sleep_duration_s": self.config.max_sleep_duration_s,
-                    "actual_duration_s": duration_s,
-                    "message": (
-                        f"duration_s ({duration_s}) must lie within "
-                        f"[{self.config.min_sleep_duration_s}, {self.config.max_sleep_duration_s}]."
-                    ),
-                },
+                payload=sched_err,
             )
 
         precheck_err = self.validate_sleep_files_on_disk(now=now)
@@ -1201,9 +1323,11 @@ class ToolGateway:
             commit_msg=commit_msg,
             duration_s=duration_s,
             intention=intention,
+            next_wakeup_utc=explicit_wakeup_utc,
         )
         self.workspace.record_action(
-            f"commit_sleep_and_schedule(duration_s={duration_s}, commit_msg={commit_msg[:80]!r})"
+            f"commit_sleep_and_schedule(duration_s={duration_s}, next_wakeup_utc={computed_next_wakeup_utc!r}, "
+            f"commit_msg={commit_msg[:80]!r})"
         )
         stage_msg = (
             "Sleep commit updated during Single Reconcile Turn; proceeding to atomic Git commit."
@@ -1216,6 +1340,7 @@ class ToolGateway:
             payload={
                 "ok": True,
                 "duration_s": duration_s,
+                "next_wakeup_utc": computed_next_wakeup_utc,
                 "intention": intention,
                 "message": stage_msg,
             },
