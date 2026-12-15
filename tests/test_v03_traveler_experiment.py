@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 from datetime import datetime, timezone
 from email.message import EmailMessage
 import hashlib
@@ -443,7 +444,7 @@ async def test_keystore_hard_isolation_and_zero_secret_transparency_audit(
     for mode in ("WAKE", "SLEEP"):
         gw_ok = TravelerToolGateway(
             paths=paths,
-            config=cfg,
+            config=replace(cfg, bicameral_wake_mode=False),
             runtime_config=TravelerRuntimeConfig(),
             charter=charter,
             vault_reader=reader,
@@ -528,7 +529,7 @@ async def test_keystore_hard_isolation_and_zero_secret_transparency_audit(
     mirror_mock = MockLLMAdapter(cfg.mirror_model, default_role="mirror")
     runner = TravelerRunner(
         paths=paths,
-        config=cfg,
+        config=replace(cfg, bicameral_wake_mode=False),
         primary_adapter=primary_mock,
         mirror_adapter=mirror_mock,
         mail_driver=mail_drv,
@@ -1206,7 +1207,7 @@ async def test_e2e_torpor_zero_token_sentinel_rotation_and_cli_homecoming_verifi
 
     runner = TravelerRunner(
         paths=paths,
-        config=cfg,
+        config=replace(cfg, bicameral_wake_mode=False),
         primary_adapter=primary_mock,
         mirror_adapter=mirror_mock,
         dropoff_transport=httpx.MockTransport(_dropoff_handler),

@@ -98,6 +98,19 @@ EIP3009_TRANSFER_TYPES: dict[str, list[dict[str, str]]] = {
 class X402Error(RuntimeError):
     """Base error for x402 payment challenges, HTTP settlement, and on-chain RPC queries."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        paid_attempted: bool = False,
+        response_text: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.paid_attempted = bool(paid_attempted)
+        self.response_text = str(response_text)
+
 
 class X402SecurityError(X402Error):
     """Raised BEFORE signing when an HTTP 402 challenge or response violates hard security guardrails."""
@@ -1596,7 +1609,12 @@ class X402PaymentClient:
                 )
 
             if initial_resp.status_code != 402:
-                raise X402Error(f"x402 endpoint HTTP {initial_resp.status_code}: {initial_resp.text[:500]}")
+                raise X402Error(
+                    f"x402 endpoint HTTP {initial_resp.status_code}: {initial_resp.text[:500]}",
+                    status_code=initial_resp.status_code,
+                    paid_attempted=False,
+                    response_text=initial_resp.text[:1000],
+                )
 
             challenge = self._parse_402_challenge(initial_resp)
             (
@@ -1650,7 +1668,12 @@ class X402PaymentClient:
                     ) from exc
 
         if paid_resp.status_code >= 400:
-            raise X402Error(f"x402 paid request failed (HTTP {paid_resp.status_code}): {paid_resp.text[:500]}")
+            raise X402Error(
+                f"x402 paid request failed (HTTP {paid_resp.status_code}): {paid_resp.text[:500]}",
+                status_code=paid_resp.status_code,
+                paid_attempted=True,
+                response_text=paid_resp.text[:1000],
+            )
 
         data = paid_resp.json()
         if not isinstance(data, dict):

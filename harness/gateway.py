@@ -263,11 +263,17 @@ _SHARED_READ_TOOLS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="write_cycle_note",
-        description="Append an ephemeral observation note to the current cycle scratchpad.",
+        description=(
+            "Record a private inner reflection, hypothesis, or observation memo into the current cycle scratchpad "
+            "(`<= 360 chars`; deterministically truncated if longer). Does NOT wake or spend Executor compute."
+        ),
         input_schema={
             "type": "object",
             "properties": {
-                "note": {"type": "string", "description": "Observation or reasoning note for this cycle."}
+                "note": {
+                    "type": "string",
+                    "description": "Concise private reflection, hypothesis, or observation note (`<= 360 chars`).",
+                }
             },
             "required": ["note"],
         },
@@ -417,6 +423,24 @@ SLEEP_ONLY_TOOLS: tuple[ToolSpec, ...] = (
 WAKE_TOOL_NAMES = frozenset(t.name for t in (*_SHARED_READ_TOOLS, *WAKE_ONLY_TOOLS))
 SLEEP_TOOL_NAMES = frozenset(t.name for t in (*_SHARED_READ_TOOLS, *SLEEP_ONLY_TOOLS))
 
+PRINCIPAL_BICAMERAL_WAKE_TOOLS: tuple[ToolSpec, ...] = tuple(
+    t for t in (*_SHARED_READ_TOOLS, *WAKE_ONLY_TOOLS) if t.name in ("write_cycle_note", "enter_sleep")
+)
+PRINCIPAL_BICAMERAL_WAKE_TOOL_NAMES = frozenset(t.name for t in PRINCIPAL_BICAMERAL_WAKE_TOOLS)
+
+
+def clamp_cycle_note_text(raw_note: str, *, max_chars: int) -> tuple[str, bool]:
+    """Sanitize and deterministically clamp a `write_cycle_note` entry to `max_chars` (trailing `...`)."""
+    cleaned = sanitize_untrusted_text(str(raw_note or "").strip())
+    if not cleaned:
+        return "", False
+    limit = int(max_chars)
+    if len(cleaned) <= limit:
+        return cleaned, False
+    if limit <= 3:
+        return cleaned[:limit], True
+    return cleaned[: limit - 3] + "...", True
+
 
 class ToolGateway:
     """Deterministic WAKE / SLEEP permission enforcement gateway (docs/ARCHITECTURE.md §4 & §5.1)."""
@@ -442,6 +466,8 @@ class ToolGateway:
 
     def available_tools(self) -> tuple[ToolSpec, ...]:
         if self.workspace.mode == "WAKE":
+            if self.config.bicameral_wake_mode:
+                return PRINCIPAL_BICAMERAL_WAKE_TOOLS
             return (*_SHARED_READ_TOOLS, *WAKE_ONLY_TOOLS)
         if self.workspace.mode == "SLEEP":
             return (*_SHARED_READ_TOOLS, *SLEEP_ONLY_TOOLS)
@@ -577,18 +603,38 @@ class ToolGateway:
             )
 
         # 2. Enforce WAKE / SLEEP Hard Permission Matrix
-        if mode == "WAKE" and name not in WAKE_TOOL_NAMES:
-            self.workspace.record_action(f"[BLOCKED:WAKE] Denied tool '{name}'")
-            reason = (
-                f"Tool '{name}' is hard-blocked in WAKE mode. Transition to SLEEP via enter_sleep(summary) first."
-                if name in SLEEP_TOOL_NAMES
-                else f"Unknown or forbidden tool '{name}' in WAKE mode."
-            )
-            return ToolDispatchResult(
-                ok=False,
-                tool_name=name,
-                payload={"ok": False, "error": "permission_denied_in_wake", "mode": "WAKE", "message": reason},
-            )
+        if mode == "WAKE":
+            if self.config.bicameral_wake_mode and name not in PRINCIPAL_BICAMERAL_WAKE_TOOL_NAMES:
+                self.workspace.record_action(f"[BLOCKED:WAKE] Denied tool '{name}' in bicameral Principal WAKE mode")
+                if name in WAKE_TOOL_NAMES:
+                    reason = (
+                        f"Tool '{name}' belongs to the lower-chamber Executor in bicameral WAKE mode. "
+                        "Do not call retrieval/fetch tools directly; emit a direct first-person natural-language "
+                        "instruction (with zero tool calls) to dispatch your Executor."
+                    )
+                elif name in SLEEP_TOOL_NAMES:
+                    reason = (
+                        f"Tool '{name}' is hard-blocked in WAKE mode. Transition to SLEEP via enter_sleep(summary) first."
+                    )
+                else:
+                    reason = f"Unknown or forbidden tool '{name}' in WAKE mode."
+                return ToolDispatchResult(
+                    ok=False,
+                    tool_name=name,
+                    payload={"ok": False, "error": "permission_denied_in_wake", "mode": "WAKE", "message": reason},
+                )
+            if name not in WAKE_TOOL_NAMES:
+                self.workspace.record_action(f"[BLOCKED:WAKE] Denied tool '{name}'")
+                reason = (
+                    f"Tool '{name}' is hard-blocked in WAKE mode. Transition to SLEEP via enter_sleep(summary) first."
+                    if name in SLEEP_TOOL_NAMES
+                    else f"Unknown or forbidden tool '{name}' in WAKE mode."
+                )
+                return ToolDispatchResult(
+                    ok=False,
+                    tool_name=name,
+                    payload={"ok": False, "error": "permission_denied_in_wake", "mode": "WAKE", "message": reason},
+                )
 
         if mode == "SLEEP" and name not in SLEEP_TOOL_NAMES:
             self.workspace.record_action(f"[BLOCKED:SLEEP] Denied tool '{name}'")
@@ -866,19 +912,27 @@ class ToolGateway:
         )
 
     def _handle_write_cycle_note(self, args: dict[str, Any]) -> ToolDispatchResult:
-        note = sanitize_untrusted_text(str(args.get("note", "")).strip())
-        if not note:
+        stored, truncated = clamp_cycle_note_text(
+            str(args.get("note", "")),
+            max_chars=self.config.max_cycle_note_chars,
+        )
+        if not stored:
             return ToolDispatchResult(
                 ok=False,
                 tool_name="write_cycle_note",
                 payload={"ok": False, "error": "empty_note", "message": "Note cannot be empty"},
             )
-        self.workspace.cycle_notes.append(note)
-        self.workspace.record_action(f"write_cycle_note({note[:80]!r})")
+        self.workspace.cycle_notes.append(stored)
+        self.workspace.record_action(f"write_cycle_note({stored[:80]!r})")
         return ToolDispatchResult(
             ok=True,
             tool_name="write_cycle_note",
-            payload={"ok": True, "note_index": len(self.workspace.cycle_notes)},
+            payload={
+                "ok": True,
+                "note_index": len(self.workspace.cycle_notes),
+                "stored_chars": len(stored),
+                "truncated": truncated,
+            },
         )
 
     async def _handle_fetch_external_text(self, args: dict[str, Any]) -> ToolDispatchResult:

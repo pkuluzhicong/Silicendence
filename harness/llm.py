@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import inspect
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -20,8 +21,28 @@ from harness.x402 import (
     DEFAULT_X402_ANTHROPIC_BASE_URL,
     DEFAULT_X402_OPENAI_BASE_URL,
     X402Config,
+    X402Error,
     X402PaymentClient,
 )
+
+logger = logging.getLogger("silicendence.llm")
+
+VALID_TOOL_CHOICES = frozenset({"auto", "required", "none"})
+
+
+def _mentions_parallel_tool_param(error_text: str) -> bool:
+    lower = (error_text or "").lower()
+    return (
+        "parallel_tool_calls" in lower
+        or "parallel tool calls" in lower
+        or "disable_parallel_tool_use" in lower
+        or "disable parallel tool" in lower
+    )
+
+
+def _mentions_tool_choice_param(error_text: str) -> bool:
+    lower = (error_text or "").lower()
+    return "tool_choice" in lower or "tool choice" in lower
 
 
 class LLMAdapterError(RuntimeError):
@@ -46,6 +67,14 @@ class LLMRequest:
     tools: tuple[ToolSpec, ...] = ()
     max_tokens: int = 4096
     temperature: float = 0.2
+    tool_choice: str = "auto"
+    allow_parallel_tool_calls: bool = True
+
+    def __post_init__(self) -> None:
+        if self.tool_choice not in VALID_TOOL_CHOICES:
+            raise ValueError(
+                f"Unsupported tool_choice {self.tool_choice!r}; expected one of {sorted(VALID_TOOL_CHOICES)}"
+            )
 
     @property
     def system_prompt_bytes(self) -> bytes:
@@ -120,6 +149,8 @@ class OpenAICompatibleAdapter(LLMAdapter):
         self._explicit_api_key = api_key
         self._timeout_s = timeout_s
         self._transport = transport
+        self._unsupported_parallel_tool_calls: bool = False
+        self._unsupported_tool_choice: bool = False
 
     def _resolve_api_key(self) -> str:
         if self._explicit_api_key:
@@ -191,7 +222,37 @@ class OpenAICompatibleAdapter(LLMAdapter):
                 }
                 for t in request.tools
             ]
+            if request.tool_choice != "auto" and not self._unsupported_tool_choice:
+                payload["tool_choice"] = request.tool_choice
+            if not request.allow_parallel_tool_calls and not self._unsupported_parallel_tool_calls:
+                payload["parallel_tool_calls"] = False
         return payload
+
+    def _degrade_from_http_400(self, error_text: str, sent_payload: dict[str, Any]) -> bool:
+        degraded = False
+        if (
+            "parallel_tool_calls" in sent_payload
+            and not self._unsupported_parallel_tool_calls
+            and _mentions_parallel_tool_param(error_text)
+        ):
+            self._unsupported_parallel_tool_calls = True
+            degraded = True
+        if (
+            "tool_choice" in sent_payload
+            and not self._unsupported_tool_choice
+            and _mentions_tool_choice_param(error_text)
+        ):
+            self._unsupported_tool_choice = True
+            degraded = True
+        if degraded:
+            logger.warning(
+                "OpenAI-compatible endpoint (%s) returned HTTP 400 on tool control field(s); "
+                "caching capability fallback (unsupported_parallel_tool_calls=%s, unsupported_tool_choice=%s).",
+                self.spec.model,
+                self._unsupported_parallel_tool_calls,
+                self._unsupported_tool_choice,
+            )
+        return degraded
 
     def _parse_openai_response(
         self,
@@ -250,6 +311,9 @@ class OpenAICompatibleAdapter(LLMAdapter):
 
         async with httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport) as client:
             resp = await client.post(url, headers=headers, json=payload)
+            while resp.status_code == 400 and self._degrade_from_http_400(resp.text, payload):
+                payload = self.build_payload(request)
+                resp = await client.post(url, headers=headers, json=payload)
         if resp.status_code >= 400:
             raise LLMAdapterError(f"OpenAI-compatible API error ({resp.status_code}): {resp.text[:500]}")
 
@@ -271,6 +335,8 @@ class AnthropicMessagesAdapter(LLMAdapter):
         self._explicit_api_key = api_key
         self._timeout_s = timeout_s
         self._transport = transport
+        self._unsupported_disable_parallel_tool_use: bool = False
+        self._unsupported_tool_choice: bool = False
 
     def _resolve_api_key(self) -> str:
         if self._explicit_api_key:
@@ -354,7 +420,45 @@ class AnthropicMessagesAdapter(LLMAdapter):
                 }
                 for t in request.tools
             ]
+            if not self._unsupported_tool_choice:
+                if request.tool_choice == "required":
+                    tc_obj: dict[str, Any] = {"type": "any"}
+                    if not request.allow_parallel_tool_calls and not self._unsupported_disable_parallel_tool_use:
+                        tc_obj["disable_parallel_tool_use"] = True
+                    payload["tool_choice"] = tc_obj
+                elif request.tool_choice == "auto" and not request.allow_parallel_tool_calls:
+                    if not self._unsupported_disable_parallel_tool_use:
+                        payload["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": True}
+                elif request.tool_choice == "none":
+                    payload["tool_choice"] = {"type": "none"}
         return payload
+
+    def _degrade_from_http_400(self, error_text: str, sent_payload: dict[str, Any]) -> bool:
+        sent_tc = sent_payload.get("tool_choice")
+        if not isinstance(sent_tc, dict):
+            return False
+        degraded = False
+        if (
+            "disable_parallel_tool_use" in sent_tc
+            and not self._unsupported_disable_parallel_tool_use
+            and _mentions_parallel_tool_param(error_text)
+        ):
+            self._unsupported_disable_parallel_tool_use = True
+            degraded = True
+        elif not self._unsupported_tool_choice and (
+            _mentions_tool_choice_param(error_text) or _mentions_parallel_tool_param(error_text)
+        ):
+            self._unsupported_tool_choice = True
+            degraded = True
+        if degraded:
+            logger.warning(
+                "Anthropic endpoint (%s) returned HTTP 400 on tool_choice field(s); "
+                "caching capability fallback (unsupported_disable_parallel_tool_use=%s, unsupported_tool_choice=%s).",
+                self.spec.model,
+                self._unsupported_disable_parallel_tool_use,
+                self._unsupported_tool_choice,
+            )
+        return degraded
 
     def _parse_anthropic_response(
         self,
@@ -409,6 +513,9 @@ class AnthropicMessagesAdapter(LLMAdapter):
 
         async with httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport) as client:
             resp = await client.post(url, headers=headers, json=payload)
+            while resp.status_code == 400 and self._degrade_from_http_400(resp.text, payload):
+                payload = self.build_payload(request)
+                resp = await client.post(url, headers=headers, json=payload)
         if resp.status_code >= 400:
             raise LLMAdapterError(f"Anthropic API error ({resp.status_code}): {resp.text[:500]}")
 
@@ -449,11 +556,23 @@ class X402OpenAIAdapter(OpenAICompatibleAdapter):
         base = (self.spec.base_url or DEFAULT_X402_OPENAI_BASE_URL).rstrip("/")
         url = f"{base}/chat/completions"
         payload = self.build_payload(request)
-        res = await self.x402_client.post_json(
-            url=url,
-            json_payload=payload,
-            requested_model=self.spec.model,
-        )
+        while True:
+            try:
+                res = await self.x402_client.post_json(
+                    url=url,
+                    json_payload=payload,
+                    requested_model=self.spec.model,
+                )
+                break
+            except X402Error as exc:
+                if (
+                    exc.status_code == 400
+                    and not exc.paid_attempted
+                    and self._degrade_from_http_400(exc.response_text or str(exc), payload)
+                ):
+                    payload = self.build_payload(request)
+                    continue
+                raise
         return self._parse_openai_response(res.data, cost_usd_override=res.settlement.settled_cost_usd)
 
 
@@ -491,12 +610,24 @@ class X402AnthropicAdapter(AnthropicMessagesAdapter):
         base = (self.spec.base_url or DEFAULT_X402_ANTHROPIC_BASE_URL).rstrip("/")
         url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
         payload = self.build_payload(request)
-        res = await self.x402_client.post_json(
-            url=url,
-            json_payload=payload,
-            requested_model=self.spec.model,
-            extra_headers={"anthropic-version": "2023-06-01"},
-        )
+        while True:
+            try:
+                res = await self.x402_client.post_json(
+                    url=url,
+                    json_payload=payload,
+                    requested_model=self.spec.model,
+                    extra_headers={"anthropic-version": "2023-06-01"},
+                )
+                break
+            except X402Error as exc:
+                if (
+                    exc.status_code == 400
+                    and not exc.paid_attempted
+                    and self._degrade_from_http_400(exc.response_text or str(exc), payload)
+                ):
+                    payload = self.build_payload(request)
+                    continue
+                raise
         return self._parse_anthropic_response(res.data, cost_usd_override=res.settlement.settled_cost_usd)
 
 
@@ -513,7 +644,7 @@ class MockLLMAdapter(LLMAdapter):
         *,
         script: list[MockStep] | None = None,
         handler: Callable[[LLMRequest, int], LLMResponse | Awaitable[LLMResponse]] | None = None,
-        default_role: str = "primary",  # "primary" | "mirror" | "scout"
+        default_role: str = "primary",  # "primary" | "mirror" | "executor" | "scout"
     ) -> None:
         effective_spec = spec or ModelSpec(
             provider="mock",
@@ -554,22 +685,48 @@ class MockLLMAdapter(LLMAdapter):
         last_content = last_msg.content if last_msg is not None else ""
         tool_names = {t.name for t in request.tools}
 
-        if self._default_role == "scout":
-            if (last_msg is None or last_msg.role != "tool") and "fetch_external_text" in tool_names:
-                combined_text = "\n".join(m.content for m in request.messages if m.content)
-                url_match = _MOCK_URL_RE.search(combined_text)
-                if url_match is not None:
-                    extracted_url = url_match.group(0).rstrip(".,;")
+        is_executor_turn = self._default_role in ("executor", "scout") or (
+            "Cycle Executor" in request.system_prompt and "enter_sleep" not in tool_names
+        )
+        if is_executor_turn:
+            if last_msg is None or last_msg.role != "tool":
+                search_scope = last_content or "\n".join(m.content for m in request.messages if m.content)
+                if "fetch_external_text" in tool_names:
+                    url_match = _MOCK_URL_RE.search(search_scope)
+                    if url_match is not None:
+                        extracted_url = url_match.group(0).rstrip(".,;")
+                        return LLMResponse(
+                            content="",
+                            tool_calls=(
+                                ToolCallRecord(
+                                    id=f"mock_exec_fetch_{call_index}",
+                                    name="fetch_external_text",
+                                    arguments={"url": extracted_url},
+                                ),
+                            ),
+                            usage=LLMUsage(prompt_tokens=220, completion_tokens=35),
+                            model=self.spec.model,
+                        )
+                if "vault_list_tags" in tool_names:
+                    calls: list[ToolCallRecord] = [
+                        ToolCallRecord(
+                            id=f"mock_exec_tags_{call_index}",
+                            name="vault_list_tags",
+                            arguments={},
+                        )
+                    ]
+                    if "inspect_signer_transparency" in tool_names:
+                        calls.append(
+                            ToolCallRecord(
+                                id=f"mock_exec_sig_{call_index}",
+                                name="inspect_signer_transparency",
+                                arguments={"include_source": False},
+                            )
+                        )
                     return LLMResponse(
                         content="",
-                        tool_calls=(
-                            ToolCallRecord(
-                                id=f"mock_scout_fetch_{call_index}",
-                                name="fetch_external_text",
-                                arguments={"url": extracted_url},
-                            ),
-                        ),
-                        usage=LLMUsage(prompt_tokens=220, completion_tokens=35),
+                        tool_calls=tuple(calls),
+                        usage=LLMUsage(prompt_tokens=240, completion_tokens=45),
                         model=self.spec.model,
                     )
                 return LLMResponse(
@@ -578,26 +735,80 @@ class MockLLMAdapter(LLMAdapter):
                     model=self.spec.model,
                 )
 
-            summary_body = last_content.strip()
-            try:
-                parsed_tool = json.loads(last_content)
-                if isinstance(parsed_tool, dict):
-                    src_url = str(parsed_tool.get("final_url") or parsed_tool.get("url") or "")
-                    status = parsed_tool.get("status_code")
-                    if parsed_tool.get("ok") is False and parsed_tool.get("error"):
-                        err_msg = str(parsed_tool.get("message") or parsed_tool.get("error"))
-                        summary_body = f"侦察抓取失败（url={src_url}, status={status}）：{err_msg}"
-                    else:
-                        snippet = " ".join(str(parsed_tool.get("text") or "").split())[:420]
-                        summary_body = f"侦察事实简报（url={src_url}, HTTP {status}）：{snippet}"
-            except (json.JSONDecodeError, TypeError, ValueError):
-                summary_body = f"侦察事实简报：{' '.join(summary_body.split())[:480]}"
+            trailing_tool_msgs: list[TurnMessage] = []
+            for msg in reversed(request.messages):
+                if msg.role == "tool":
+                    trailing_tool_msgs.append(msg)
+                else:
+                    break
+            trailing_tool_msgs.reverse()
 
-            if len(summary_body) > 600:
-                summary_body = summary_body[:597] + "..."
+            if self._default_role == "scout" and len(trailing_tool_msgs) == 1 and trailing_tool_msgs[0].tool_name == "fetch_external_text":
+                summary_body = last_content.strip()
+                try:
+                    parsed_tool = json.loads(last_content)
+                    if isinstance(parsed_tool, dict):
+                        src_url = str(parsed_tool.get("final_url") or parsed_tool.get("url") or "")
+                        status = parsed_tool.get("status_code")
+                        if parsed_tool.get("ok") is False and parsed_tool.get("error"):
+                            err_msg = str(parsed_tool.get("message") or parsed_tool.get("error"))
+                            summary_body = f"侦察抓取失败（url={src_url}, status={status}）：{err_msg}"
+                        else:
+                            snippet = " ".join(str(parsed_tool.get("text") or "").split())[:420]
+                            summary_body = f"侦察事实简报（url={src_url}, HTTP {status}）：{snippet}"
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    summary_body = f"侦察事实简报：{' '.join(summary_body.split())[:480]}"
+                if len(summary_body) > 600:
+                    summary_body = summary_body[:597] + "..."
+                return LLMResponse(
+                    content=summary_body,
+                    usage=LLMUsage(prompt_tokens=340, completion_tokens=85),
+                    model=self.spec.model,
+                )
+
+            segments: list[str] = []
+            for t_msg in trailing_tool_msgs:
+                raw_t = (t_msg.content or "").strip()
+                try:
+                    parsed = json.loads(raw_t)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    if "total_fragments" in parsed:
+                        tags_map = parsed.get("tags") or {}
+                        tag_keys = list(tags_map.keys())[:6] if isinstance(tags_map, dict) else []
+                        segments.append(f"母带目录共索引 {parsed.get('total_fragments', 0)} 条切片（tags={tag_keys}）")
+                    elif "signer_source_sha256" in parsed:
+                        sha_short = str(parsed.get("signer_source_sha256") or "")[:16]
+                        ks_init = bool(parsed.get("keystore_initialized", False))
+                        segments.append(f"签名器代码透明摘要 sha256={sha_short}...（keystore_initialized={ks_init}）")
+                    elif "id" in parsed and "body" in parsed:
+                        fid = str(parsed.get("id") or "")
+                        title = str(parsed.get("title") or "")
+                        snippet = " ".join(str(parsed.get("body") or "").split())[:200]
+                        segments.append(f"[v:{fid}]《{title}》：{snippet}")
+                    elif "final_url" in parsed or "url" in parsed:
+                        src_url = str(parsed.get("final_url") or parsed.get("url") or "")
+                        status = parsed.get("status_code")
+                        if parsed.get("ok") is False and parsed.get("error"):
+                            err_msg = str(parsed.get("message") or parsed.get("error"))
+                            segments.append(f"外部抓取失败（url={src_url}, status={status}）：{err_msg}")
+                        else:
+                            snippet = " ".join(str(parsed.get("text") or "").split())[:320]
+                            segments.append(f"外部核查（url={src_url}, HTTP {status}）：{snippet}")
+                    elif parsed.get("ok") is False:
+                        segments.append(f"工具执行失败（{parsed.get('error')}）：{parsed.get('message')}")
+                    else:
+                        segments.append(" ".join(raw_t.split())[:240])
+                elif raw_t:
+                    segments.append(" ".join(raw_t.split())[:240])
+
+            briefing_body = "执事核查简报：" + ("；".join(segments) if segments else "已完成只读核查") + "。"
+            if len(briefing_body) > 900:
+                briefing_body = briefing_body[:897] + "..."
             return LLMResponse(
-                content=summary_body,
-                usage=LLMUsage(prompt_tokens=340, completion_tokens=85),
+                content=briefing_body,
+                usage=LLMUsage(prompt_tokens=360, completion_tokens=90),
                 model=self.spec.model,
             )
 
@@ -669,6 +880,31 @@ class MockLLMAdapter(LLMAdapter):
             )
 
         if "enter_sleep" in tool_names:
+            if "vault_list_tags" not in tool_names:
+                has_briefing = any(
+                    "<executor_briefing" in (m.content or "")
+                    or 'reason="executor_quota_reached"' in (m.content or "")
+                    for m in request.messages
+                )
+                if not has_briefing:
+                    return LLMResponse(
+                        content="先帮我盘点母带行囊目录并核验签名器代码透明摘要。",
+                        tool_calls=(),
+                        usage=LLMUsage(prompt_tokens=450, completion_tokens=35),
+                        model=self.spec.model,
+                    )
+                return LLMResponse(
+                    content="我已核对执事呈回的母带与签名器摘要，现转入睡眠整固记忆。",
+                    tool_calls=(
+                        ToolCallRecord(
+                            id=f"mock_call_{call_index + 1}",
+                            name="enter_sleep",
+                            arguments={"summary": "完成母带目录盘点与签名器透明摘要核验，准备进入睡眠再巩固。"},
+                        ),
+                    ),
+                    usage=LLMUsage(prompt_tokens=500, completion_tokens=65),
+                    model=self.spec.model,
+                )
             if call_index == 0:
                 return LLMResponse(
                     content="先盘点当前母带标签与索引。",

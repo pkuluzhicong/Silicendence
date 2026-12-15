@@ -606,7 +606,7 @@ async def test_p1_regression_multi_turn_wake_tokens_do_not_accumulate_quadratica
     # Ceiling is 32,000 tokens. Across 4 WAKE turns, prompt_tokens grows realistically:
     # 9,000 -> 11,000 -> 13,000 -> 15,000.
     # Under the old quadratic bug, 9000 + 11000 + 13000 = 33,000 would have prematurely crashed into SLEEP on Turn 3!
-    cfg_32k = replace(test_config, sleep_trigger_ceiling_tokens=32000)
+    cfg_32k = replace(test_config, sleep_trigger_ceiling_tokens=32000, bicameral_wake_mode=False)
 
     script = [
         LLMResponse(

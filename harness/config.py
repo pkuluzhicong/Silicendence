@@ -411,6 +411,13 @@ def default_x402_scout_model() -> ModelSpec:
     )
 
 
+def default_x402_executor_model() -> ModelSpec:
+    return default_x402_scout_model()
+
+
+VALID_EXECUTOR_BACKENDS = frozenset({"builtin", "pi"})
+
+
 _KNOWN_X402_PRICING_USD_PER_1M: dict[str, tuple[float, float, float | None]] = {
     "deepseek/deepseek-v4.1-flash": (0.093, 0.186, 0.005),
     "deepseek/deepseek-chat": (0.093, 0.186, 0.005),
@@ -444,7 +451,7 @@ def build_x402_model_spec(model_id: str, *, role: str = "primary") -> ModelSpec:
         lower,
         (2.0, 10.0, 0.20) if is_anthropic else (1.0, 4.0, 0.10),
     )
-    if role == "scout":
+    if role in ("scout", "executor"):
         max_out, temp = 1536, 0.1
     elif role == "mirror":
         max_out, temp = 2048, 0.1
@@ -472,7 +479,21 @@ class HarnessConfig:
     primary_model: ModelSpec = field(default_factory=default_primary_model)
     mirror_model: ModelSpec = field(default_factory=default_mirror_model)
     scout_model: ModelSpec | None = None
+    executor_model: ModelSpec | None = None
     allow_same_model_family: bool = False
+
+    # Bicameral Mind & pluggable dual-harness parameters (ARCHITECTURE.md §3.3 & TRAVELER_EXPERIMENT.md §2.5)
+    bicameral_wake_mode: bool = True
+    executor_backend: str = "builtin"
+    principal_wake_max_tokens: int = 600
+    max_consecutive_idle_wake_ticks: int = 2
+    max_cycle_note_chars: int = 360
+    executor_max_turns_per_dispatch: int = 6
+    executor_max_fetches_per_dispatch: int = 6
+    executor_max_dispatches_per_cycle: int = 8
+    executor_max_briefing_chars: int = 1800
+    pi_binary: str = "pi"
+    pi_timeout_s: float = 90.0
 
     # Metabolic ledger defaults
     initial_balance_usd: float = 5.00
@@ -515,6 +536,20 @@ class HarnessConfig:
 
     creed_path: Path = DEFAULT_CREED_PATH
 
+    def __post_init__(self) -> None:
+        clean_backend = str(self.executor_backend or "builtin").strip().lower()
+        if clean_backend != self.executor_backend:
+            object.__setattr__(self, "executor_backend", clean_backend)
+        if self.executor_model is None and self.scout_model is not None:
+            object.__setattr__(self, "executor_model", self.scout_model)
+        elif self.scout_model is None and self.executor_model is not None:
+            object.__setattr__(self, "scout_model", self.executor_model)
+
+    @property
+    def effective_executor_model(self) -> ModelSpec:
+        """Resolve lower-chamber Executor model (`executor_model` -> `scout_model` -> `primary_model`)."""
+        return self.executor_model or self.scout_model or self.primary_model
+
     def validate(self) -> None:
         if not str(self.harness_version).strip():
             raise ValueError("harness_version cannot be empty")
@@ -525,6 +560,30 @@ class HarnessConfig:
         )
         if self.scout_model is not None and not str(self.scout_model.model).strip():
             raise ValueError("scout_model.model cannot be empty when scout_model is configured")
+        if self.executor_model is not None and not str(self.executor_model.model).strip():
+            raise ValueError("executor_model.model cannot be empty when executor_model is configured")
+        if self.executor_backend not in VALID_EXECUTOR_BACKENDS:
+            raise ValueError(
+                f"executor_backend must be one of {sorted(VALID_EXECUTOR_BACKENDS)} (got {self.executor_backend!r})"
+            )
+        if self.principal_wake_max_tokens <= 0:
+            raise ValueError("principal_wake_max_tokens must be positive")
+        if self.max_consecutive_idle_wake_ticks < 1:
+            raise ValueError("max_consecutive_idle_wake_ticks must be >= 1")
+        if self.max_cycle_note_chars <= 0:
+            raise ValueError("max_cycle_note_chars must be positive")
+        if self.executor_max_turns_per_dispatch <= 0:
+            raise ValueError("executor_max_turns_per_dispatch must be positive")
+        if self.executor_max_fetches_per_dispatch <= 0:
+            raise ValueError("executor_max_fetches_per_dispatch must be positive")
+        if self.executor_max_dispatches_per_cycle <= 0:
+            raise ValueError("executor_max_dispatches_per_cycle must be positive")
+        if self.executor_max_briefing_chars <= 0:
+            raise ValueError("executor_max_briefing_chars must be positive")
+        if not str(self.pi_binary).strip():
+            raise ValueError("pi_binary cannot be empty")
+        if self.pi_timeout_s <= 0:
+            raise ValueError("pi_timeout_s must be positive")
         if self.daily_allowance_usd < 0:
             raise ValueError("daily_allowance_usd must be non-negative")
         if self.max_buffer_usd <= self.sleep_reserve_floor_usd:
@@ -576,13 +635,32 @@ class HarnessConfig:
             if isinstance(data.get("scout_model"), dict)
             else None
         )
+        executor = (
+            ModelSpec.from_dict(data["executor_model"])
+            if isinstance(data.get("executor_model"), dict)
+            else None
+        )
+        resolved_executor = executor or scout
+        resolved_scout = scout or executor
         creed_path = Path(data["creed_path"]).expanduser().resolve() if data.get("creed_path") else DEFAULT_CREED_PATH
         cfg = cls(
             harness_version=str(data.get("harness_version", "0.2.0")).strip() or "0.2.0",
             primary_model=primary,
             mirror_model=mirror,
-            scout_model=scout,
+            scout_model=resolved_scout,
+            executor_model=resolved_executor,
             allow_same_model_family=bool(data.get("allow_same_model_family", False)),
+            bicameral_wake_mode=bool(data.get("bicameral_wake_mode", True)),
+            executor_backend=str(data.get("executor_backend", "builtin")).strip().lower() or "builtin",
+            principal_wake_max_tokens=int(data.get("principal_wake_max_tokens", 600)),
+            max_consecutive_idle_wake_ticks=int(data.get("max_consecutive_idle_wake_ticks", 2)),
+            max_cycle_note_chars=int(data.get("max_cycle_note_chars", 360)),
+            executor_max_turns_per_dispatch=int(data.get("executor_max_turns_per_dispatch", 6)),
+            executor_max_fetches_per_dispatch=int(data.get("executor_max_fetches_per_dispatch", 6)),
+            executor_max_dispatches_per_cycle=int(data.get("executor_max_dispatches_per_cycle", 8)),
+            executor_max_briefing_chars=int(data.get("executor_max_briefing_chars", 1800)),
+            pi_binary=str(data.get("pi_binary", "pi")).strip() or "pi",
+            pi_timeout_s=float(data.get("pi_timeout_s", 90.0)),
             initial_balance_usd=float(data.get("initial_balance_usd", 5.00)),
             daily_allowance_usd=float(data.get("daily_allowance_usd", 1.50)),
             max_buffer_usd=float(data.get("max_buffer_usd", 15.00)),

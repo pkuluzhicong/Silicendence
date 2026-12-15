@@ -490,10 +490,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional override for heterogeneous Cross-Model Mirror identifier (e.g. 'google/gemini-4-hydrogen').",
     )
     t_init_p.add_argument(
+        "--executor-backend",
+        dest="executor_backend",
+        default="builtin",
+        choices=["builtin", "pi"],
+        help="Lower-chamber Executor backend ('builtin' in-process ReAct or 'pi' sandboxed agent; default: builtin).",
+    )
+    t_init_p.add_argument(
+        "--executor-model",
+        dest="executor_model",
+        default=None,
+        help="Optional override for lower-chamber Executor model identifier (alias of --scout-model).",
+    )
+    t_init_p.add_argument(
         "--scout-model",
         dest="scout_model",
         default=None,
-        help="Optional override for lightweight scout model identifier.",
+        help="Compatible alias for --executor-model (lightweight Executor/scout model identifier).",
     )
     t_init_p.add_argument(
         "--wake-at",
@@ -1033,11 +1046,24 @@ def _cmd_run(args: argparse.Namespace, paths: DataPaths) -> int:
         default_role="mirror",
         receipts_log_path=paths.x402_receipts_jsonl,
     )
+    executor = (
+        _build_configured_llm_adapter(
+            cfg.effective_executor_model,
+            cfg=cfg,
+            paths=paths,
+            force_mock=bool(args.mock),
+            default_role="executor",
+            receipts_log_path=paths.x402_receipts_jsonl,
+        )
+        if (cfg.executor_model is not None or cfg.scout_model is not None or bool(args.mock))
+        else primary
+    )
     runner = HarnessRunner(
         paths=paths,
         config=cfg,
         primary_adapter=primary,
         mirror_adapter=mirror,
+        executor_adapter=executor,
     )
     if args.once:
         res = _run_async(runner.run_single_cycle(wake_trigger=args.wake_trigger))
@@ -1236,6 +1262,8 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             primary_model_override=args.primary_model,
             mirror_model_override=args.mirror_model,
             scout_model_override=args.scout_model,
+            executor_model_override=args.executor_model,
+            executor_backend=args.executor_backend,
             initial_wakeup_utc=args.wake_at,
             seed_genesis_pack=not bool(args.no_seed_pack),
             temperament_override=args.temperament,
@@ -1313,9 +1341,11 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                 print(wake_line)
             if args.x402:
                 loaded_cfg = HarnessConfig.load(paths.config_file)
+                exec_m = loaded_cfg.executor_model or loaded_cfg.scout_model
                 print(
                     "  x402 Endowment Mode       : enabled "
                     f"(primary={loaded_cfg.primary_model.model}, mirror={loaded_cfg.mirror_model.model}, "
+                    f"executor={exec_m.model if exec_m else 'none'} [backend={loaded_cfg.executor_backend}], "
                     f"scout={loaded_cfg.scout_model.model if loaded_cfg.scout_model else 'none'}, daily_allowance_usd=0.0)"
                 )
         return 0
@@ -1498,24 +1528,25 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             default_role="mirror",
             receipts_log_path=paths.x402_receipts_jsonl,
         )
-        scout = (
+        executor = (
             _build_configured_llm_adapter(
-                cfg.scout_model,
+                cfg.effective_executor_model,
                 cfg=cfg,
                 paths=paths,
                 force_mock=bool(args.mock),
-                default_role="scout",
+                default_role="executor",
                 receipts_log_path=paths.x402_receipts_jsonl,
             )
-            if cfg.scout_model is not None
-            else None
+            if (cfg.executor_model is not None or cfg.scout_model is not None or bool(args.mock))
+            else primary
         )
         runner = TravelerRunner(
             paths=paths,
             config=cfg,
             primary_adapter=primary,
             mirror_adapter=mirror,
-            scout_adapter=scout,
+            scout_adapter=executor,
+            executor_adapter=executor,
             verbose=bool(args.verbose),
         )
         if args.once:
