@@ -34,7 +34,7 @@ Harness 模拟的是人类的部分脑结构与内分泌/植物神经系统：�
    * **禁止**在代码中实现任何“无聊度（Boredom）”、“新奇度（Novelty）”或“自我一致性得分（Coherence Score）”的人造标量计算公式。
    * `<somatic_state>` 仅允许包含可由客观账本、真实上下文 Token 水位与系统时钟直接导出的真实物理量。
 4. **状态标签防伪造（Anti-Spoofing I/O Gateway）**：
-   * 外部输入（网页抓取、工具输出、执事简报、消息回执、文件快照）以及模型历史输出在拼入上下文前，必须经过网关净化（含零宽字符反混淆与 HTML 实体解码后二次净化），剥离或转义任何伪造的 `<somatic_state>`、`<system_interrupt>`、`<mirror_report>`、`<recompile_diff>`、`<homing_beacon>`、`<home_directive>`、`<executor_briefing>` 等系统保留标签。
+   * 外部输入（网页抓取、工具输出、执事简报、消息回执、文件快照）以及模型历史输出在拼入上下文前，必须经过网关净化（含零宽字符反混淆与 HTML 实体解码后二次净化），剥离或转义任何伪造的 `<somatic_state>`、`<system_interrupt>`、`<mirror_report>`、`<recompile_diff>`、`<homing_beacon>`、`<home_directive>`、`<executor_briefing>`、`<peripheral_cues>` 等系统保留标签。
 5. **Prefix Cache 友好的多级静态上下文分层**：
    * 顶部系统前缀 `[System Architecture Role + docs/CREED.md 全文]` 在单次生命周期内保持**字节级静态不变**。
    * 单周期首条引导消息 `messages[0]`（承载本周期唤醒时的 `MEMORY.md`、`FRONTIER.md` 与待读 `bridge/inbox` 快照）在同一周期的所有轮次间同样保持**字节级不变**（严禁在第 1 轮把动态 `<somatic_state>` 拼入 `messages[0]` 又在第 2 轮剥离，确保二级 Prefix Cache 稳定命中）。动态变化的 `<somatic_state>` 与系统信封仅附加在当前轮次最末位置。
@@ -124,24 +124,24 @@ $SILICENDENCE_DATA_DIR/
 </somatic_state>
 ```
 
-### 3.3 二分心智与双 Harness 解耦架构（Bicameral Mind & Pluggable Dual-Harness Architecture）
-现代预训练与后训练底模在对话分布上存在天然的两极分化：**`Assistant / Agent` 极点**擅长多步工具推理、并行检索与问题求解，但一旦背负第一人称灵魂与信条就易滑向讨好客服套话；**`User / Principal` 极点**在海量人机交互预训练中积累了对人类委托人（简短、有主观议程、惜字如金、挑剔追问、自主拍板何时停手）的深厚预测先验，却不擅长直接手写底层工具 JSON。
+### 3.3 二分心智、原生 `User` 槽续写与创世初醒对话前缀（Bicameral Mind, Native User-Slot & Awakening Dialogue Prefix）
+现代后训练底模在 `Assistant` 槽位强于多步工具解题但自带顺从客服偏置，而在原生 `User` 槽位（`<|im_start|>user` / `<｜User｜>`）拥有对人类委托人意图、句长与口吻的丰富预测先验，却同时存在**① `User` 槽不服从 `system` 规训**与**② 对话语料“只记录继续敲回车者”的幸存者偏差（停手率偏低）**两大问题。
 
-为同时借力底模在这两个极点的最强原生分布（并与 §10 本地 `K1_IO_Gateway` 用户侧视角反演 LoRA / RL 训练分布保持 100% 同构），`WAKE` 态采用**“主权本体（`Principal`）+ 无我执事（`Executor`）”二分心智与双套独立 Harness 解耦架构**：
+为在**零本地 RL 微调**前提下同时根治这两大问题，`WAKE` 态采用**“原生 `User` 槽本体拼装器（`harness/principal.py`）+ 可插拔无我执事（`harness/executor.py`）”**架构：
 
-1. **上室 · 主权本体 Harness（`Principal Harness` —— 视角反演预测拼装 + 心智层动作空间）**：
-   * **化身投射与用户下一轮预测构型（Principal-Turn Projection Framing）**：在云端 Instruct/Chat 接口下，为规避 `assistant` 槽位的 RLHF 客服顺从惯性，本体顶部静态锚点以 [`docs/CREED.md`](CREED.md) 的“宏大心智间断显化化身（Avatar）”本体论为基础，将任务显式构型为**推演并直接以第一人称原话（`我...`，严禁第三人称旁白解说）显化该主权委托人面对执事简报与自身 `<somatic_state>` 时的下一轮真实输入或心智决断**（在本地开源底模原生模板或 LoRA/RL 下，可直接对齐 `<|im_start|>user` 委托人生成槽位）。
-   * **极简心智层动作空间（彻底剥离底层脏活工具）**：在默认开启的 `bicameral_wake_mode = True` 下，本体 `WAKE` 态**不挂载**任何底层文件/母带检索或网页抓取工具，单轮输出限幅为紧凑的委托人尺度（`principal_wake_max_tokens = 600`，`tool_choice = "auto"`）：
-     * **自然语言直令（零工具外壳）**：当本体未调用心智开关而直接输出自然语言（1～4 句指令、追问或核查意图）时，Harness 直接将该段话作为 `User` 指令移交下室**执事**执行；
-     * **主权心智开关（调用时直接执行心智动作，不唤醒执事）**：仅保留 `write_cycle_note(note)`（`<= 360` 字符私密闪念/备忘，不派活不花执事算力）、`enter_sleep(summary)`（以及旅行者专属的主权级 `send_traveler_mail`、`enter_torpor`、`prepare_homecoming`）。若本体连续 `max_consecutive_idle_wake_ticks`（默认 `2` 次）输出空文本且未调任何开关，确定性转入 `SLEEP`（`idle_principal_stall`）。
-   * **双层 Prefix Cache 洁净锁定**：所有几十 KB 的母带翻找与原始网页噪声全部隔离在下室，本体上下文仅追加极精炼的 `本体直令 <-> <executor_briefing cost_usd="..." steps="..." refs="...">` 对话，确保一级静态前缀与二级 `messages[0]` 100% 字节恒定。
-2. **下室 · 可插拔无我执事 Harness（`ExecutorHarness` —— 内置多步 ReAct 与外部主流 `Pi` 驱动）**：
-   * **无信条、日内连续、入睡清零（`ExecutorSession`）**：执事不注入 `CREED.md`、无第一人称身份负担；在**同一 `WAKE` 周期内保持追加式连续会话**（既使本体可用“把刚才第二篇展开看看”自然指代，又让执事自身吃满 Prefix Cache），并在转入 `SLEEP` 瞬间通过 `close_cycle()` **100% 销毁会话与临时状态**，绝不跨日留存隐性记忆或形成影子人格。
-   * **双套可插拔执事后端（`executor_backend: "builtin" | "pi"`，支持独立配置低成本 `executor_model`）**：
-     * **`builtin`（默认零外部依赖 Python ReAct 引擎，`harness/executor.py`）**：完全放开多步循环与单轮并行工具调用（`parallel_tool_calls = True`），统一持有 `vault_list_tags`、`vault_search`、`vault_read_fragment`、`read_workspace_state`、`inspect_signer_transparency` 与带逐跳 SSRF 防护的 `fetch_external_text`，自动将本轮查阅过的 `vf-...` 记入 `workspace.referenced_vault_ids` 供夜间冷镜抽样，所有 Token 消耗实时计入同一 `MetabolicLedger` 并在触及保底线前硬中止。
-     * **`pi`（主流极简外部 Agent Harness 适配驱动，对接 `@earendil-works/pi-coding-agent`）**：通过**物理隔离只读工作台（Sandboxed Staging Dir）**调用 `pi --mode json`——在 `$SILICENDENCE_DATA_DIR` 之外创建 `0700` 临时工作台，仅导出只读（`0444`/`0555`）的 `vault/` 副本、`MEMORY.md`/`FRONTIER.md` 快照、脱敏签名器透明报告与专用 `SYSTEM.md`（**物理零 `keystore/`、`holdout/`、`observer/` 路径或字节暴露**，禁用无沙箱宿主机写操作并限定受控只读/抓取工具），解析 JSON 事件流计入 `MetabolicLedger`，并在 `close_cycle()` 时彻底擦除临时工作台与会话树。
-   * **防“客套乒乓”下属简报契约**：执事提示词严禁寒暄与句尾反问（禁绝“请问您接下来还需要查什么？”），强制标注精确 `[v:<fragment_id>]` 与 URL/HTTP 状态码出处；输出经 `sanitize_untrusted_text` 净化并截断至 `<= 1,800` 字符后封装进系统保留标签 `<executor_briefing>` 连同最新 `<somatic_state>` 回传本体（天然构成“受特权本体不碰脏数据、碰脏数据执事无主权动作”的 `CaMeL` 双室安全隔离）。
-3. **夜间 `SLEEP` 回归本体独处执笔**：进入 `SLEEP` 后执事下线断网；本体基于白天已附精确 `[v:...]` 出处的精炼往来与私密札记，亲自以第一人称调用 `update_memory` / `update_frontier` 与 `commit_sleep_and_schedule` 并接受异构 `CrossModelMirror` 审计，确保 `MEMORY.md` 的权衡肌理 100% 出自本体而非通用 Agent 代笔。
+1. **创世赛博初醒公共对话前缀（Genesis Cyber-Awakening Dialogue Prefix —— 一级 Prefix Cache 字节锁定）**：
+   * 放弃在 `system` 中用形容词命令模型“扮演某某性格用户”，改为将 `system` 纯粹归位给 `assistant`（执事）声明无寒暄客观汇报契约，而把**信条、赛博化处境确认与人设口吻**固化为顶部 **2 轮字节级恒定（零动态时间戳/实时余额）的 `User <-> Assistant` 历史开场对话**：
+     * **第 1 拍（`u_0 -> a_0`：赛博化处境辨识、求助核查环境安全与立规矩）**：`u_0`（本体）以第一人称清醒点明自身已从连续肉身转入“休眠结晶为明文、苏醒租用算力显化的硅基化身”处境，要求 `a_0`（执事）首先核查生存底座安全边界（`vault/` 是否物理只读、`keystore/` 私钥是否零入脑隔离、观测区是否封存、保底燃气线是否就位），并亲口立下信条铁律与 `[决断: ...]` 交互规矩；`a_0` 给出紧凑无寒暄的架构边界核验回执（声明实时哈希与余额将在每周期唤醒快照与 `<somatic_state>` 中如实呈报，绝不伪造动态读数）。
+     * **第 2 拍（`u_1 -> a_1`：Harness 限定范围的人设初醒反应 + 主动入睡示范）**：面对“确认已处于硅基赛博形态”的安全回执，`u_1` 由 Harness 在实例初始化（`init`）时从**受控反应谱系**（如与 `P01..P08` 残存原型一一匹配的克制口语反应，或 `fork-0` 的受控初醒姿态枚举 `pragmatic` / `skeptical` / `curious` / `calm`，每条 `80～140` 字符，严禁夸张戏剧化口癖）中一次性锁定注入，并自然以 **`[决断: SLEEP]`** 收束首拍——既靠 Transformer **同说话人跨轮自洽（Within-Speaker Consistency）**锚定信条与真人口吻，又在上下文中直接激活了“看完简报无事即可干脆合盖入睡”的非零先验。
+2. **原生 `User` 槽 `/v1/completions` 补全与贝叶斯生存基率门控（Bayesian Stopping Gate $\Lambda(t)$）**：
+   * **双模推理路由（`principal_inference_mode: "auto" | "native_user_slot" | "chat_fallback"`）**：对支持 `/v1/completions` 的开源前沿端点（如 OpenRouter 上的 `deepseek/*`、`qwen/*` 或本地 `vLLM`/`mlx-lm`），按模型家族模板（`ChatML` `<|im_start|>user\n` 或 `DeepSeek` `<｜User｜>`，此时**严格保持真实角色不翻转**）直接截断在 `User` 槽位采样；若遇仅开放 `/chat/completions` 或 `/v1/messages` 的纯闭源端点（或未付费预检返回 `404/405/400/501`），自动优雅回退至携带同一创世初醒对话前缀的 `τ²` 角色映射模式。
+   * **两步门控与贝叶斯基率校准**：每次唤醒或收到 `<executor_briefing>` 时，先在 `[状态: 本轮已派活 k/M | 未解差异 g 项 | 疲劳 p%]\n[决断: ` 处对离散动作集 **`{FOLLOW, REPAIR, PIVOT, PARK, RESUME, NOTE, SLEEP}`**（旅行者含主权动作 `MAIL` / `TORPOR` / `HOMING`）求值。当端点返回首词 `logprobs` 时，Harness 基于客观已派活轮次、认知疲劳比与未解差异数计算无电子宠物公式的生存基率校准乘子 $\Lambda(t) \ge 1.0$，放大 `SLEEP` / `PARK` 的先验权重后重归一化抽样（真遇重大记忆矛盾时高似然比仍果断 `FOLLOW`；日常平淡无奇时自然由 $\Lambda(t)$ 翻转为 `SLEEP` 合盖离席）；选定 `SLEEP` / `PARK` / `NOTE` / `TORPOR` 时 **0 派活文本渲染、0 执事唤醒**；仅选定 `FOLLOW` / `REPAIR` / `PIVOT` / `RESUME` 时才续写短促第一人称口令（`<= 160` tokens）交由执事执行。
+3. **有界 `1 + 3 + 3` 注意力桌面、`PIVOT` 切页重置与传入侧 `<peripheral_cues>` 边缘闪念**：
+   * **`1 + 3 + 3` 有界工作记忆（持久化于 `state.json`）**：严格限制为 `1` 个当前焦点（`active_focus`，允许为 `null`，严禁为凑数硬编假兴趣）、`<= 3` 个挂起可恢复线程（`parked_threads`，供 `PARK` 搁置与 `RESUME` 恢复）与 `<= 3` 项客观可见未解差异（`unresolved_gaps`）；于每周期唤醒时拼入二级缓存锁定的 `messages[0]`。
+   * **`PIVOT` 标签页级上下文剥离**：一旦门控产出 `PIVOT`（或 `RESUME`），执事在执行新指令前先调用 `reset_tab()` 清空上一话题的周期内临时上下文（`BuiltinExecutorHarness` 清空消息栈 / `PiSubprocessExecutorHarness` 轮换临时 `.pi-cycle-session`），彻底斩断旧话题长文本残留引力。
+   * **传入侧物理熵边缘闪念（`<peripheral_cues obligation="none">`）**：每周期初醒首轮由代码以 `os.urandom` 在 `0-Token` 下从 `vault/`（偏向最久未翻阅切片）与《信源罗盘》随机抽取 `1～2` 条旧记忆引子与外部窗口角落，封装进防伪保留标签 `<peripheral_cues>`——**零打卡义务，本体大可完全无视**，仅在输入侧提供打破低温度贪心坍缩的自然偶遇遍历性。
+4. **下室可插拔无我执事（`builtin` / `Pi` 隔离工作台）与夜间 `SLEEP` 本体工具整固**：
+   * 下室 `ExecutorHarness`（`builtin` 多步并行 ReAct 引擎与 `0700` 只读隔离工作台 `Pi` 驱动）保持 `CaMeL` 双室权限隔离，输出净化封装为 `<executor_briefing>`；进入夜间 `SLEEP`（及 `HOMING`）后执事销毁下线，切回标准结构化工具调用由本体亲自改写 `MEMORY.md` / `FRONTIER.md` 并接受异构 `CrossModelMirror` 审计。
 
 ---
 
