@@ -34,6 +34,7 @@ logger = logging.getLogger("silicendence.signer")
 
 GENESIS_HKDF_SALT = b"silicendence-ed25519-genesis-v1"
 X402_EVM_HKDF_SALT = b"silicendence-secp256k1-x402-v1"
+PERSONA_ROLL_HKDF_SALT = b"silicendence-public-persona-roll-v1"
 KEYSTORE_RECEIPT_VERSION = "silicendence-keystore-v1"
 ROTATION_CERT_VERSION = "silicendence-rotation-v1"
 
@@ -337,6 +338,7 @@ class GenesisReceipt:
     payment_network: str = DEFAULT_PAYMENT_NETWORK
     payment_asset: str = DEFAULT_PAYMENT_ASSET
     payment_key_epoch: int = 0
+    persona_seed_hex: str = ""
 
     def to_sanitized_dict(self) -> dict[str, Any]:
         return {
@@ -351,6 +353,7 @@ class GenesisReceipt:
             "payment_network": self.payment_network,
             "payment_asset": self.payment_asset,
             "payment_key_epoch": int(self.payment_key_epoch),
+            "persona_seed_hex": self.persona_seed_hex,
             "entropy_receipt": self.entropy_receipt.to_dict(),
             "rotation_chain": [cert.to_dict() for cert in self.rotation_chain],
             "last_rotation_entropy_receipt": (
@@ -382,6 +385,7 @@ class GenesisReceipt:
             payment_network=str(data.get("payment_network") or DEFAULT_PAYMENT_NETWORK),
             payment_asset=str(data.get("payment_asset") or DEFAULT_PAYMENT_ASSET),
             payment_key_epoch=int(data.get("payment_key_epoch", 0)),
+            persona_seed_hex=str(data.get("persona_seed_hex") or ""),
         )
 
 
@@ -871,6 +875,17 @@ def _derive_ed25519_seed_from_ikm(ikm_buf: bytes | bytearray, *, hkdf_info_bytes
     return bytearray(hkdf.derive(bytes(ikm_buf)))
 
 
+def _derive_public_persona_seed_hex_from_ikm(ikm_buf: bytes | bytearray, *, entity_id: str) -> str:
+    """Derive domain-separated 32-byte public persona roll seed (lowercase 64-char hex) via HKDF-SHA256."""
+    hkdf = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=PERSONA_ROLL_HKDF_SALT,
+        info=f"{entity_id}:persona-0".encode("utf-8"),
+    )
+    return hkdf.derive(bytes(ikm_buf)).hex()
+
+
 def _derive_secp256k1_evm_key_from_ikm(
     ikm_buf: bytes | bytearray,
     *,
@@ -1069,6 +1084,7 @@ def initialize_genesis_keystore(
             entity_id=clean_entity,
             payment_epoch=0,
         )
+        persona_seed_hex = _derive_public_persona_seed_hex_from_ikm(ikm_buf, entity_id=clean_entity)
 
         priv_key = Ed25519PrivateKey.from_private_bytes(bytes(seed_buf))
         pub_raw = priv_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
@@ -1095,6 +1111,7 @@ def initialize_genesis_keystore(
             payment_network=DEFAULT_PAYMENT_NETWORK,
             payment_asset=DEFAULT_PAYMENT_ASSET,
             payment_key_epoch=0,
+            persona_seed_hex=persona_seed_hex,
         )
         _atomic_write_json_0600(receipt_path, genesis_receipt.to_sanitized_dict())
         return genesis_receipt
@@ -1274,6 +1291,7 @@ def rotate_local_key(
             payment_network=current_receipt.payment_network,
             payment_asset=current_receipt.payment_asset,
             payment_key_epoch=payment_key_epoch,
+            persona_seed_hex=current_receipt.persona_seed_hex,
         )
         _atomic_write_json_0600(receipt_path, updated_receipt.to_sanitized_dict())
         return cert, updated_receipt
@@ -1424,6 +1442,7 @@ __all__ = [
     "KeystoreIsolationError",
     "MAX_DOMINANT_BYTE_FRACTION",
     "MIN_SHANNON_ENTROPY_BITS",
+    "PERSONA_ROLL_HKDF_SALT",
     "RETIRED_KEYS_DIRNAME",
     "ROTATION_CERT_VERSION",
     "RotationCertificate",

@@ -17,7 +17,7 @@ from harness.git_repo import format_utc_iso
 if TYPE_CHECKING:
     from harness.holdout import HoldoutItem, HoldoutStore
 
-VALID_SOURCE_TYPES = frozenset({"essay", "note", "dialogue", "decision_log", "bridge_reply", "action_trace"})
+VALID_SOURCE_TYPES = frozenset({"essay", "note", "doc", "dialogue", "decision_log", "bridge_reply", "action_trace"})
 HOLDOUT_ELIGIBLE_SOURCE_TYPES = frozenset({"decision_log", "action_trace"})
 
 

@@ -323,7 +323,7 @@ def desensitize_action_digest(actions: list[str], entered_sleep_summary: str) ->
             abstract_steps.append("Read one historical master tape fragment during exploration.")
         elif low.startswith("vault_list_tags"):
             abstract_steps.append("Surveyed master tape tag distribution and fragment counts.")
-        elif low.startswith("fetch_external_text"):
+        elif low.startswith(("fetch_external_text", "dispatch_scout")):
             abstract_steps.append("Performed one controlled read-only external text observation.")
         elif low.startswith("write_cycle_note"):
             abstract_steps.append("Recorded an internal cycle scratchpad observation note.")

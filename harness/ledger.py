@@ -159,6 +159,28 @@ class MetabolicLedger:
             self.save()
         return self.state.balance_usd
 
+    def record_spend(
+        self,
+        cost_usd: float,
+        *,
+        now: datetime | None = None,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        model: str = "",
+        cycle_id: int = 0,
+        persist: bool = True,
+    ) -> float:
+        """Deduct an immediate inference/organelle spend event (including stateless scout turns) and persist."""
+        return self.settle(
+            now=now,
+            real_api_cost_usd=cost_usd,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            model=model,
+            cycle_id=cycle_id,
+            persist=persist,
+        )
+
     def reconcile_onchain_balance(self, onchain_usdc: float, *, now: datetime | None = None) -> float:
         """Calibrate `state.balance_usd` to real on-chain Base USDC balance and persist `instance/ledger.json`."""
         if onchain_usdc < 0:

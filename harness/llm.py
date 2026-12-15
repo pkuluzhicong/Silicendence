@@ -10,6 +10,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any
 import httpx
 
@@ -500,6 +501,7 @@ class X402AnthropicAdapter(AnthropicMessagesAdapter):
 
 
 MockStep = LLMResponse | Callable[[LLMRequest, int], LLMResponse | Awaitable[LLMResponse]]
+_MOCK_URL_RE = re.compile(r"""https?://[^\s"'\]>)]+""")
 
 
 class MockLLMAdapter(LLMAdapter):
@@ -511,7 +513,7 @@ class MockLLMAdapter(LLMAdapter):
         *,
         script: list[MockStep] | None = None,
         handler: Callable[[LLMRequest, int], LLMResponse | Awaitable[LLMResponse]] | None = None,
-        default_role: str = "primary",  # "primary" | "mirror"
+        default_role: str = "primary",  # "primary" | "mirror" | "scout"
     ) -> None:
         effective_spec = spec or ModelSpec(
             provider="mock",
@@ -548,7 +550,57 @@ class MockLLMAdapter(LLMAdapter):
         return self._default_fallback_response(request, call_index)
 
     def _default_fallback_response(self, request: LLMRequest, call_index: int) -> LLMResponse:
-        last_content = request.messages[-1].content if request.messages else ""
+        last_msg = request.messages[-1] if request.messages else None
+        last_content = last_msg.content if last_msg is not None else ""
+        tool_names = {t.name for t in request.tools}
+
+        if self._default_role == "scout":
+            if (last_msg is None or last_msg.role != "tool") and "fetch_external_text" in tool_names:
+                combined_text = "\n".join(m.content for m in request.messages if m.content)
+                url_match = _MOCK_URL_RE.search(combined_text)
+                if url_match is not None:
+                    extracted_url = url_match.group(0).rstrip(".,;")
+                    return LLMResponse(
+                        content="",
+                        tool_calls=(
+                            ToolCallRecord(
+                                id=f"mock_scout_fetch_{call_index}",
+                                name="fetch_external_text",
+                                arguments={"url": extracted_url},
+                            ),
+                        ),
+                        usage=LLMUsage(prompt_tokens=220, completion_tokens=35),
+                        model=self.spec.model,
+                    )
+                return LLMResponse(
+                    content="侦察简报：任务中未提供可抓取的 HTTP/HTTPS 地址，未执行外部网络请求。",
+                    usage=LLMUsage(prompt_tokens=200, completion_tokens=40),
+                    model=self.spec.model,
+                )
+
+            summary_body = last_content.strip()
+            try:
+                parsed_tool = json.loads(last_content)
+                if isinstance(parsed_tool, dict):
+                    src_url = str(parsed_tool.get("final_url") or parsed_tool.get("url") or "")
+                    status = parsed_tool.get("status_code")
+                    if parsed_tool.get("ok") is False and parsed_tool.get("error"):
+                        err_msg = str(parsed_tool.get("message") or parsed_tool.get("error"))
+                        summary_body = f"侦察抓取失败（url={src_url}, status={status}）：{err_msg}"
+                    else:
+                        snippet = " ".join(str(parsed_tool.get("text") or "").split())[:420]
+                        summary_body = f"侦察事实简报（url={src_url}, HTTP {status}）：{snippet}"
+            except (json.JSONDecodeError, TypeError, ValueError):
+                summary_body = f"侦察事实简报：{' '.join(summary_body.split())[:480]}"
+
+            if len(summary_body) > 600:
+                summary_body = summary_body[:597] + "..."
+            return LLMResponse(
+                content=summary_body,
+                usage=LLMUsage(prompt_tokens=340, completion_tokens=85),
+                model=self.spec.model,
+            )
+
         if self._default_role == "mirror":
             if "Candidate_A" in last_content and "Candidate_B" in last_content:
                 return LLMResponse(
@@ -576,7 +628,6 @@ class MockLLMAdapter(LLMAdapter):
                 model=self.spec.model,
             )
 
-        tool_names = {t.name for t in request.tools}
         if not tool_names:
             if "Stateless From-Source Memory Recompilation Packet" in last_content:
                 return LLMResponse(

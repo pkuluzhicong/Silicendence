@@ -418,8 +418,32 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Configure API-keyless x402 Base USDC endowment in `config.yaml` (`x402_anthropic` primary + "
-            "`x402_openai` mirror, `daily_allowance_usd=0.0`)."
+            "`x402_openai` mirror + lightweight `x402_openai` scout, `daily_allowance_usd=0.0`)."
         ),
+    )
+    t_init_p.add_argument(
+        "--wake-at",
+        dest="wake_at",
+        default=None,
+        help="Optional first scheduled UTC wakeup timestamp in ISO-8601 (e.g. '2026-12-16T07:00:00Z').",
+    )
+    t_init_p.add_argument(
+        "--daily-wake-utc",
+        dest="daily_wake_utc",
+        default=None,
+        help="Optional circadian daily wakeup preference anchor in 24-hour 'HH:MM' UTC (e.g. '07:00').",
+    )
+    t_init_p.add_argument(
+        "--temperament",
+        dest="temperament",
+        default=None,
+        help="Optional explicit genesis temperament text overriding physical-entropy temperament roll.",
+    )
+    t_init_p.add_argument(
+        "--no-seed-pack",
+        dest="no_seed_pack",
+        action="store_true",
+        help="Disable automatic seeding of Genesis Temperament Card & Open-World Feed Compass into `vault/`.",
     )
     t_init_p.add_argument("--json", action="store_true", dest="as_json", help="Emit initialization receipt as JSON.")
 
@@ -1028,7 +1052,8 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             mail=MailConfig(
                 driver=args.mail_driver,
                 traveler_email=args.traveler_email,
-            )
+            ),
+            preferred_daily_wake_utc=args.daily_wake_utc,
         )
         charter, receipt, info = initialize_traveler_data_dir(
             paths,
@@ -1042,6 +1067,9 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             dropoff_url=args.dropoff_url,
             runtime_config=rt_cfg,
             use_x402=bool(args.x402),
+            initial_wakeup_utc=args.wake_at,
+            seed_genesis_pack=not bool(args.no_seed_pack),
+            temperament_override=args.temperament,
             frequency_hz=args.freq,
             sample_rate_hz=args.sample_rate,
             gain_db=args.gain,
@@ -1055,10 +1083,17 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                     {
                         "data_dir": info["data_dir"],
                         "head_commit": info["head_commit"],
+                        "next_wakeup_at": info.get("next_wakeup_at"),
+                        "preferred_daily_wake_utc": rt_cfg.preferred_daily_wake_utc,
                         "x402_enabled": bool(args.x402),
                         "payment_wallet_address": receipt.payment_wallet_address,
                         "payment_network": receipt.payment_network,
                         "payment_asset": receipt.payment_asset,
+                        "persona_seed_hex": receipt.persona_seed_hex,
+                        "temperament_derivation": info.get("temperament_derivation"),
+                        "temperament_summary": info.get("temperament_summary"),
+                        "temperament_fragment_id": info.get("temperament_fragment_id"),
+                        "compass_fragment_id": info.get("compass_fragment_id"),
                         "charter": charter.to_dict(),
                         "genesis_receipt": receipt.to_sanitized_dict(),
                     },
@@ -1079,8 +1114,23 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                 f"hwrng_detected={receipt.entropy_receipt.hwrng_detected}, "
                 f"shannon_H={receipt.entropy_receipt.shannon_entropy_bits}"
             )
+            if receipt.persona_seed_hex:
+                print(f"  Persona Roll Seed         : {receipt.persona_seed_hex}")
+            if info.get("temperament_summary"):
+                print(
+                    f"  Genesis Temperament       : {info['temperament_summary']} "
+                    f"(vault={info.get('temperament_fragment_id')}, compass={info.get('compass_fragment_id')})"
+                )
+            if info.get("next_wakeup_at"):
+                wake_line = f"  Initial Wakeup (UTC)      : {info['next_wakeup_at']}"
+                if rt_cfg.preferred_daily_wake_utc:
+                    wake_line += f" (preferred_daily_wake_utc={rt_cfg.preferred_daily_wake_utc})"
+                print(wake_line)
             if args.x402:
-                print("  x402 Endowment Mode       : enabled (x402_anthropic + x402_openai, daily_allowance_usd=0.0)")
+                print(
+                    "  x402 Endowment Mode       : enabled "
+                    "(x402_anthropic + x402_openai mirror & scout, daily_allowance_usd=0.0)"
+                )
         return 0
 
     if args.traveler_cmd == "rotate-key":
@@ -1261,11 +1311,24 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             default_role="mirror",
             receipts_log_path=paths.x402_receipts_jsonl,
         )
+        scout = (
+            _build_configured_llm_adapter(
+                cfg.scout_model,
+                cfg=cfg,
+                paths=paths,
+                force_mock=bool(args.mock),
+                default_role="scout",
+                receipts_log_path=paths.x402_receipts_jsonl,
+            )
+            if cfg.scout_model is not None
+            else None
+        )
         runner = TravelerRunner(
             paths=paths,
             config=cfg,
             primary_adapter=primary,
             mirror_adapter=mirror,
+            scout_adapter=scout,
         )
         if args.once:
             step = _run_async(runner.run_step(respect_schedule=bool(args.respect_schedule)))
