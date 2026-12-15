@@ -91,6 +91,9 @@ _FORBIDDEN_RECEIPT_SECRET_KEYS = frozenset(
         "relayer_private_key",
         "waystation_relayer_private_key",
         "openrouter_api_key",
+        "openrouter_child_api_key",
+        "openrouter_management_key",
+        "openrouter_waystation_management_key",
         "raw_iq",
         "iq_bytes",
     }

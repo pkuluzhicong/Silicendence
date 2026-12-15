@@ -65,7 +65,9 @@ from traveler.runner import (
 )
 from waystation.client import WaystationPaymentClient, summarize_waystation_receipts
 from waystation.ledger import WaystationError, WaystationLedger, resolve_waystation_dir
+from waystation.openrouter_org import DEFAULT_OPENROUTER_MGMT_KEY_ENV
 from waystation.server import (
+    DEFAULT_COST_MULTIPLIER,
     DEFAULT_OPENROUTER_BASE_URL,
     DEFAULT_WAYSTATION_HOST,
     DEFAULT_WAYSTATION_PORT,
@@ -744,6 +746,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional JSON-RPC URL override for on-chain EIP-3009 relayer settlement.",
     )
+    ws_init_p.add_argument(
+        "--cost-multiplier",
+        type=float,
+        default=DEFAULT_COST_MULTIPLIER,
+        help=(
+            "Tax/fee pass-through cost multiplier in [1.0, 5.0] "
+            "(e.g. 1.20 when $12 payment yields $10 upstream credit; default: 1.0)."
+        ),
+    )
     ws_init_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
 
     ws_reg_p = ws_sub.add_parser(
@@ -753,6 +764,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ws_reg_p.add_argument("--traveler-id", required=True, help="Unique Traveler identifier.")
     ws_reg_p.add_argument("--genesis-pubkey", required=True, help="Traveler genesis Ed25519 public key (`pk_0`).")
+    ws_reg_p.add_argument(
+        "--traveler-email",
+        default="",
+        help="Optional Traveler contact/identity email for OpenRouter child-key attribution.",
+    )
     ws_reg_p.add_argument(
         "--payment-wallet",
         default=None,
@@ -777,13 +793,21 @@ def build_parser() -> argparse.ArgumentParser:
     ws_close_p = ws_sub.add_parser(
         "close-traveler",
         parents=[ws_dir_parent],
-        help="Close a Traveler's Waystation session and emit final sanitized settlement summary.",
+        help="Close a Traveler's Waystation session, optionally freeze OpenRouter child key, and emit sanitized summary.",
     )
     ws_close_p.add_argument("--traveler-id", required=True, help="Traveler ID to close.")
+    ws_close_p.add_argument(
+        "--openrouter-mgmt-key-env",
+        default=DEFAULT_OPENROUTER_MGMT_KEY_ENV,
+        help=(
+            "Environment variable holding OpenRouter Organization Management Key used to freeze the traveler's "
+            f"child API key on close (default: {DEFAULT_OPENROUTER_MGMT_KEY_ENV})."
+        ),
+    )
     ws_close_p.add_argument("--json", action="store_true", dest="as_json", help="Emit summary as JSON.")
 
     ws_serve_p = ws_sub.add_parser(
-        "waystation-serve" if False else "serve",
+        "serve",
         parents=[ws_dir_parent],
         help="Run Waystation HTTP/1.1 server (default: 127.0.0.1:8787, 2 MiB body cap).",
     )
@@ -796,13 +820,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ws_serve_p.add_argument(
         "--openrouter-base-url",
-        default=DEFAULT_OPENROUTER_BASE_URL,
-        help=f"Upstream OpenRouter API base URL (default: {DEFAULT_OPENROUTER_BASE_URL}).",
+        default=None,
+        help=f"Upstream OpenRouter API base URL override (default: config or {DEFAULT_OPENROUTER_BASE_URL}).",
+    )
+    ws_serve_p.add_argument(
+        "--openrouter-mgmt-key-env",
+        default=DEFAULT_OPENROUTER_MGMT_KEY_ENV,
+        help=(
+            "Environment variable holding OpenRouter Organization Management Key for per-traveler child-key "
+            f"provisioning, limit sync, and freeze (default: {DEFAULT_OPENROUTER_MGMT_KEY_ENV}; "
+            "falls back to --openrouter-key-env single-key mode when unset)."
+        ),
     )
     ws_serve_p.add_argument(
         "--openrouter-key-env",
         default="OPENROUTER_API_KEY",
-        help="Environment variable holding upstream OpenRouter API key (default: OPENROUTER_API_KEY).",
+        help="Environment variable holding fallback single OpenRouter API key (default: OPENROUTER_API_KEY).",
     )
     ws_serve_p.add_argument(
         "--relayer-key-env",
@@ -1831,6 +1864,7 @@ def _cmd_waystation(args: argparse.Namespace) -> int:
             treasury_address=args.treasury_address,
             allowed_chain=args.allowed_chain,
             rpc_url=args.rpc_url,
+            cost_multiplier=args.cost_multiplier,
             data_dir=data_dir_arg,
         )
         payload = {
@@ -1843,6 +1877,7 @@ def _cmd_waystation(args: argparse.Namespace) -> int:
             print(f"Initialized Waystation at {ws_dir}")
             print(f"  Treasury Address : {cfg.treasury_address}")
             print(f"  Allowed Networks : {', '.join(cfg.allowed_networks)}")
+            print(f"  Cost Multiplier  : {cfg.cost_multiplier:.2f}x")
         return 0
 
     ws_dir = resolve_waystation_dir(ws_dir_arg, data_dir=data_dir_arg)
@@ -1862,14 +1897,16 @@ def _cmd_waystation(args: argparse.Namespace) -> int:
             genesis_pubkey=args.genesis_pubkey,
             payment_wallet_address=args.payment_wallet,
             allowed_network=allowed_net,
+            traveler_email=args.traveler_email or "",
         )
         if args.as_json:
             print(json.dumps(rec.to_sanitized_dict(), ensure_ascii=False, indent=2))
         else:
+            email_note = f" email={rec.traveler_email}" if rec.traveler_email else ""
             print(
                 f"Registered Traveler '{rec.traveler_id}' on Waystation ({ws_dir}): "
-                f"pk_0={rec.genesis_pubkey[:16]}... allowed_network={rec.allowed_network} "
-                f"wallet={rec.payment_wallet_address or '(bind-on-first-topup)'}"
+                f"pk_0={rec.genesis_pubkey[:16]}... allowed_network={rec.allowed_network}"
+                f"{email_note} wallet={rec.payment_wallet_address or '(bind-on-first-topup)'}"
             )
         return 0
 
@@ -1878,6 +1915,7 @@ def _cmd_waystation(args: argparse.Namespace) -> int:
             summary = ledger.build_traveler_settlement_summary(
                 args.traveler_id,
                 treasury_address=cfg.treasury_address,
+                cost_multiplier=cfg.cost_multiplier,
             )
             if args.as_json:
                 print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -1885,12 +1923,18 @@ def _cmd_waystation(args: argparse.Namespace) -> int:
                 print(f"Waystation Traveler Status: {summary['traveler_id']} ({summary['status']})")
                 print(
                     f"  Prepaid Balance : ${summary['remaining_prepaid_usd']:.6f} "
-                    f"({summary['remaining_prepaid_nano_usd']} nano_usd)"
+                    f"({summary['remaining_prepaid_nano_usd']} nano_usd, "
+                    f"cost_multiplier={summary['cost_multiplier']:.2f}x)"
                 )
                 print(
                     f"  Topups / Spend  : {summary['topup_count']} topup(s) (${summary['total_topped_up_usd']:.6f}) | "
                     f"{summary['inference_call_count']} call(s) (${summary['total_spent_usd']:.6f})"
                 )
+                if summary.get("openrouter_key_label"):
+                    print(
+                        f"  OpenRouter Key  : {summary['openrouter_key_label']} "
+                        f"(pre-tax limit=${summary['openrouter_limit_usd']:.6f})"
+                    )
             return 0
 
         travelers = [t.to_sanitized_dict() for t in ledger.list_travelers()]
@@ -1898,6 +1942,7 @@ def _cmd_waystation(args: argparse.Namespace) -> int:
             "waystation_dir": str(ws_dir),
             "treasury_address": cfg.treasury_address,
             "allowed_networks": list(cfg.allowed_networks),
+            "cost_multiplier": float(cfg.cost_multiplier),
             "traveler_count": len(travelers),
             "travelers": travelers,
         }
@@ -1905,7 +1950,10 @@ def _cmd_waystation(args: argparse.Namespace) -> int:
             print(json.dumps(overview, ensure_ascii=False, indent=2))
         else:
             print(f"Waystation Status ({ws_dir})")
-            print(f"  Treasury Address : {cfg.treasury_address} ({', '.join(cfg.allowed_networks)})")
+            print(
+                f"  Treasury Address : {cfg.treasury_address} "
+                f"({', '.join(cfg.allowed_networks)}, cost_multiplier={cfg.cost_multiplier:.2f}x)"
+            )
             print(f"  Travelers        : {len(travelers)} whitelisted")
             for t in travelers:
                 print(
@@ -1915,7 +1963,12 @@ def _cmd_waystation(args: argparse.Namespace) -> int:
         return 0
 
     if args.waystation_cmd == "close-traveler":
-        summary = ledger.close_traveler(args.traveler_id, treasury_address=cfg.treasury_address)
+        app = WaystationApp(
+            config=cfg,
+            ledger=ledger,
+            openrouter_mgmt_key_env=args.openrouter_mgmt_key_env,
+        )
+        summary = _run_async(app.close_traveler(args.traveler_id))
         if args.as_json:
             print(json.dumps(summary, ensure_ascii=False, indent=2))
         else:
@@ -1932,12 +1985,14 @@ def _cmd_waystation(args: argparse.Namespace) -> int:
             ledger=ledger,
             openrouter_base_url=args.openrouter_base_url,
             openrouter_key_env=args.openrouter_key_env,
+            openrouter_mgmt_key_env=args.openrouter_mgmt_key_env,
             relayer_key_env=args.relayer_key_env,
         )
         server = WaystationHTTPServer(app, host=args.host, port=args.port)
         print(
             f"Serving Silicendence Waystation on http://{args.host}:{args.port} "
-            f"(treasury={cfg.treasury_address}, networks={list(cfg.allowed_networks)})"
+            f"(treasury={cfg.treasury_address}, networks={list(cfg.allowed_networks)}, "
+            f"cost_multiplier={cfg.cost_multiplier:.2f}x)"
         )
         _run_async(server.serve_forever())
         return 0

@@ -34,6 +34,8 @@ HDR_COST_USD = "X-Waystation-Cost-USD"
 HDR_BALANCE_USD = "X-Waystation-Balance-USD"
 HDR_COST_NANO_USD = "X-Waystation-Cost-Nano-USD"
 HDR_BALANCE_NANO_USD = "X-Waystation-Balance-Nano-USD"
+HDR_UPSTREAM_COST_USD = "X-Waystation-Upstream-Cost-USD"
+HDR_COST_MULTIPLIER = "X-Waystation-Cost-Multiplier"
 
 
 class WaystationAuthError(WaystationError):

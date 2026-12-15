@@ -12,7 +12,7 @@ Implements the 6 Waystation protocol endpoints (`docs/TRAVELER_EXPERIMENT.md` §
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -51,8 +51,10 @@ from harness.x402 import (
 from waystation.auth import (
     HDR_BALANCE_NANO_USD,
     HDR_BALANCE_USD,
+    HDR_COST_MULTIPLIER,
     HDR_COST_NANO_USD,
     HDR_COST_USD,
+    HDR_UPSTREAM_COST_USD,
     WaystationAuthError,
     authenticate_waystation_request,
 )
@@ -70,6 +72,14 @@ from waystation.ledger import (
     resolve_waystation_dir,
     usd_to_nano_usd,
 )
+from waystation.openrouter_org import (
+    DEFAULT_OPENROUTER_MGMT_KEY_ENV,
+    compute_billed_cost_nano_usd,
+    compute_openrouter_pretax_limit_usd,
+    create_openrouter_child_key,
+    update_openrouter_child_key,
+    validate_cost_multiplier,
+)
 
 logger = logging.getLogger("silicendence.waystation.server")
 
@@ -81,6 +91,8 @@ MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB hard request body limit
 MAX_HTTP_HEADER_BYTES = 32 * 1024  # 32 KiB hard request header limit
 DEFAULT_MIN_TOPUP_USD = 0.01
 DEFAULT_MAX_TOPUP_USD = 10.00
+DEFAULT_COST_MULTIPLIER = 1.0
+_DEFAULT_UPSTREAM_TRANSPORT: httpx.AsyncBaseTransport | None = None
 
 OnchainBroadcasterFn = Callable[
     [EIP3009SignedAuthorization, int, str, str],
@@ -112,6 +124,7 @@ class WaystationConfig:
     rpc_urls: dict[str, str] | None = None
     min_topup_usd: float = DEFAULT_MIN_TOPUP_USD
     max_topup_usd: float = DEFAULT_MAX_TOPUP_USD
+    cost_multiplier: float = DEFAULT_COST_MULTIPLIER
     openrouter_base_url: str = DEFAULT_OPENROUTER_BASE_URL
     created_at_utc: str = ""
 
@@ -144,6 +157,9 @@ class WaystationConfig:
             raise ValueError(
                 f"Invalid Waystation topup bounds: min_topup_usd={self.min_topup_usd}, max_topup_usd={self.max_topup_usd}"
             )
+
+        validated_mult = validate_cost_multiplier(self.cost_multiplier)
+        object.__setattr__(self, "cost_multiplier", validated_mult)
 
     def rpc_url_for_chain(self, chain_id: int) -> str:
         caip2 = f"eip155:{int(chain_id)}"
@@ -182,6 +198,7 @@ class WaystationConfig:
             "rpc_urls": dict(self.rpc_urls or {}),
             "min_topup_usd": float(self.min_topup_usd),
             "max_topup_usd": float(self.max_topup_usd),
+            "cost_multiplier": float(self.cost_multiplier),
             "openrouter_base_url": self.openrouter_base_url,
             "created_at_utc": self.created_at_utc,
         }
@@ -190,6 +207,8 @@ class WaystationConfig:
     def from_dict(cls, data: dict[str, Any]) -> WaystationConfig:
         raw_nets = data.get("allowed_networks")
         nets = tuple(str(n) for n in raw_nets) if isinstance(raw_nets, list) and raw_nets else (POLYGON_MAINNET_CAIP2,)
+        raw_mult = data.get("cost_multiplier")
+        eff_mult = DEFAULT_COST_MULTIPLIER if raw_mult is None else raw_mult
         return cls(
             version=str(data.get("version") or WAYSTATION_SERVER_VERSION),
             treasury_address=str(data["treasury_address"]),
@@ -197,6 +216,7 @@ class WaystationConfig:
             rpc_urls=dict(data.get("rpc_urls") or {}),
             min_topup_usd=float(data.get("min_topup_usd", DEFAULT_MIN_TOPUP_USD)),
             max_topup_usd=float(data.get("max_topup_usd", DEFAULT_MAX_TOPUP_USD)),
+            cost_multiplier=eff_mult,
             openrouter_base_url=str(data.get("openrouter_base_url") or DEFAULT_OPENROUTER_BASE_URL),
             created_at_utc=str(data.get("created_at_utc") or ""),
         )
@@ -229,6 +249,7 @@ def init_waystation_dir(
     rpc_url: str | None = None,
     min_topup_usd: float = DEFAULT_MIN_TOPUP_USD,
     max_topup_usd: float = DEFAULT_MAX_TOPUP_USD,
+    cost_multiplier: float = DEFAULT_COST_MULTIPLIER,
     openrouter_base_url: str = DEFAULT_OPENROUTER_BASE_URL,
     data_dir: str | Path | None = None,
     home_dir: str | Path | None = None,
@@ -255,6 +276,7 @@ def init_waystation_dir(
         rpc_urls=rpc_overrides,
         min_topup_usd=min_topup_usd,
         max_topup_usd=max_topup_usd,
+        cost_multiplier=cost_multiplier,
         openrouter_base_url=openrouter_base_url,
         created_at_utc=now_iso,
     )
@@ -443,6 +465,8 @@ class WaystationApp:
         ledger: WaystationLedger,
         openrouter_api_key: str | None = None,
         openrouter_key_env: str = "OPENROUTER_API_KEY",
+        openrouter_management_key: str | None = None,
+        openrouter_mgmt_key_env: str = DEFAULT_OPENROUTER_MGMT_KEY_ENV,
         openrouter_base_url: str | None = None,
         upstream_transport: httpx.AsyncBaseTransport | None = None,
         onchain_broadcaster: OnchainBroadcasterFn | None = None,
@@ -457,10 +481,14 @@ class WaystationApp:
         self.ledger = ledger
         self._explicit_openrouter_key = openrouter_api_key
         self._openrouter_key_env = openrouter_key_env
+        self._explicit_openrouter_mgmt_key = openrouter_management_key
+        self._openrouter_mgmt_key_env = openrouter_mgmt_key_env
         self.openrouter_base_url = (openrouter_base_url or config.openrouter_base_url or DEFAULT_OPENROUTER_BASE_URL).rstrip(
             "/"
         )
-        self._upstream_transport = upstream_transport
+        self._upstream_transport = (
+            upstream_transport if upstream_transport is not None else _DEFAULT_UPSTREAM_TRANSPORT
+        )
         self._onchain_broadcaster = onchain_broadcaster or make_default_relayer_broadcaster(
             relayer_key_env=relayer_key_env,
             relayer_private_key=relayer_private_key,
@@ -469,31 +497,62 @@ class WaystationApp:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._upstream_timeout_s = float(upstream_timeout_s)
         self.max_body_bytes = max(1024, int(max_body_bytes))
+        self._traveler_key_locks: dict[str, asyncio.Lock] = {}
 
     def _now(self) -> datetime:
         dt = self._clock()
         return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
+    def _resolve_management_key_optional(self) -> str:
+        """Return OpenRouter Organization Management Key when org child-key mode is active, else `''`."""
+        if self._explicit_openrouter_mgmt_key and str(self._explicit_openrouter_mgmt_key).strip():
+            return str(self._explicit_openrouter_mgmt_key).strip()
+        if self._explicit_openrouter_key and str(self._explicit_openrouter_key).strip():
+            # Explicit single-key injection (`openrouter_api_key=...`) stays in single-key direct mode.
+            return ""
+        if self._openrouter_mgmt_key_env:
+            return os.environ.get(self._openrouter_mgmt_key_env, "").strip()
+        return ""
+
     def _resolve_openrouter_key(self) -> str:
         if self._explicit_openrouter_key:
             return self._explicit_openrouter_key
-        val = os.environ.get(self._openrouter_key_env, "").strip()
+        val = os.environ.get(self._openrouter_key_env, "").strip() if self._openrouter_key_env else ""
         if not val:
             raise WaystationError("Waystation server upstream API key is not configured.")
         return val
 
-    def _scrub_server_secrets(self, text: str) -> str:
+    def _scrub_server_secrets(
+        self,
+        text: str,
+        *,
+        traveler: TravelerAccountRecord | None = None,
+        extra_secrets: Sequence[str] = (),
+    ) -> str:
         out = str(text or "")
-        for candidate in (
+        candidates: list[str] = [
+            self._explicit_openrouter_mgmt_key or "",
+            os.environ.get(self._openrouter_mgmt_key_env, "").strip() if self._openrouter_mgmt_key_env else "",
             self._explicit_openrouter_key or "",
-            os.environ.get(self._openrouter_key_env, "").strip(),
-        ):
-            if candidate and candidate in out:
+            os.environ.get(self._openrouter_key_env, "").strip() if self._openrouter_key_env else "",
+        ]
+        if traveler is not None and traveler.openrouter_child_api_key:
+            candidates.append(traveler.openrouter_child_api_key)
+        for sec in extra_secrets:
+            if sec:
+                candidates.append(str(sec))
+        for candidate in sorted({c for c in candidates if c}, key=len, reverse=True):
+            if candidate in out:
                 out = out.replace(candidate, "[REDACTED]")
         return out
 
-    @staticmethod
-    def _balance_headers(balance_nano_usd: int, *, cost_nano_usd: int | None = None) -> dict[str, str]:
+    def _balance_headers(
+        self,
+        balance_nano_usd: int,
+        *,
+        cost_nano_usd: int | None = None,
+        upstream_cost_nano_usd: int | None = None,
+    ) -> dict[str, str]:
         hdrs = {
             HDR_BALANCE_USD: format_nano_usd(balance_nano_usd),
             HDR_BALANCE_NANO_USD: str(int(balance_nano_usd)),
@@ -501,7 +560,114 @@ class WaystationApp:
         if cost_nano_usd is not None:
             hdrs[HDR_COST_USD] = format_nano_usd(cost_nano_usd)
             hdrs[HDR_COST_NANO_USD] = str(int(cost_nano_usd))
+            eff_upstream = int(cost_nano_usd) if upstream_cost_nano_usd is None else int(upstream_cost_nano_usd)
+            hdrs[HDR_UPSTREAM_COST_USD] = format_nano_usd(eff_upstream)
+            hdrs[HDR_COST_MULTIPLIER] = f"{float(self.config.cost_multiplier):.6f}"
         return hdrs
+
+    def _get_traveler_key_lock(self, traveler_id: str) -> asyncio.Lock:
+        lock = self._traveler_key_locks.get(traveler_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._traveler_key_locks[traveler_id] = lock
+        return lock
+
+    async def _ensure_traveler_openrouter_key_synced(
+        self,
+        traveler: TravelerAccountRecord,
+        *,
+        now_dt: datetime | None = None,
+    ) -> TravelerAccountRecord:
+        """Provision or sync the Traveler's OpenRouter child key credit limit when Management Key mode is enabled."""
+        mgmt_key = self._resolve_management_key_optional()
+        if not mgmt_key:
+            return traveler
+
+        eff_now = now_dt or self._now()
+        async with self._get_traveler_key_lock(traveler.traveler_id):
+            current = self.ledger.get_traveler(traveler.traveler_id) or traveler
+            target_limit_usd = compute_openrouter_pretax_limit_usd(
+                current.total_topped_up_nano_usd,
+                self.config.cost_multiplier,
+            )
+
+            if not current.openrouter_child_api_key:
+                provisioned = await create_openrouter_child_key(
+                    base_url=self.openrouter_base_url,
+                    management_key=mgmt_key,
+                    traveler_id=current.traveler_id,
+                    traveler_email=current.traveler_email,
+                    limit_usd=target_limit_usd,
+                    transport=self._upstream_transport,
+                    timeout_s=self._upstream_timeout_s,
+                )
+                return self.ledger.update_traveler_openrouter_key(
+                    traveler_id=current.traveler_id,
+                    openrouter_key_hash=provisioned.key_hash,
+                    openrouter_child_api_key=provisioned.child_api_key,
+                    openrouter_key_label=provisioned.key_label,
+                    openrouter_limit_usd=provisioned.limit_usd,
+                    now=eff_now,
+                )
+
+            cur_limit_dec = Decimal(f"{float(current.openrouter_limit_usd):.6f}")
+            tgt_limit_dec = Decimal(f"{float(target_limit_usd):.6f}")
+            if current.openrouter_key_hash and cur_limit_dec != tgt_limit_dec:
+                await update_openrouter_child_key(
+                    base_url=self.openrouter_base_url,
+                    management_key=mgmt_key,
+                    key_hash=current.openrouter_key_hash,
+                    traveler_id=current.traveler_id,
+                    traveler_email=current.traveler_email,
+                    limit_usd=target_limit_usd,
+                    disabled=False,
+                    transport=self._upstream_transport,
+                    timeout_s=self._upstream_timeout_s,
+                )
+                return self.ledger.update_traveler_openrouter_key(
+                    traveler_id=current.traveler_id,
+                    openrouter_key_hash=current.openrouter_key_hash,
+                    openrouter_limit_usd=target_limit_usd,
+                    now=eff_now,
+                )
+
+            return current
+
+    async def close_traveler(
+        self,
+        traveler_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Freeze bound OpenRouter child key (when Management Key is active) and mark Traveler session `CLOSED`."""
+        return await self.ledger.aclose_traveler(
+            traveler_id,
+            treasury_address=self.config.treasury_address,
+            cost_multiplier=self.config.cost_multiplier,
+            openrouter_management_key=self._resolve_management_key_optional() or None,
+            openrouter_base_url=self.openrouter_base_url,
+            upstream_transport=self._upstream_transport,
+            upstream_timeout_s=self._upstream_timeout_s,
+            now=now or self._now(),
+        )
+
+    def close_traveler_sync(
+        self,
+        traveler_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Synchronous wrapper around `close_traveler`."""
+        return self.ledger.close_traveler(
+            traveler_id,
+            treasury_address=self.config.treasury_address,
+            cost_multiplier=self.config.cost_multiplier,
+            openrouter_management_key=self._resolve_management_key_optional() or None,
+            openrouter_base_url=self.openrouter_base_url,
+            upstream_transport=self._upstream_transport,
+            upstream_timeout_s=self._upstream_timeout_s,
+            now=now or self._now(),
+        )
 
     async def handle_http(
         self,
@@ -537,6 +703,7 @@ class WaystationApp:
                     "accepted_assets": self.config.accepted_assets_metadata(),
                     "min_topup_usd": self.config.min_topup_usd,
                     "max_topup_usd": self.config.max_topup_usd,
+                    "cost_multiplier": float(self.config.cost_multiplier),
                 },
             )
 
@@ -592,7 +759,7 @@ class WaystationApp:
             )
 
         if clean_method == "POST" and clean_path == "/v1/close-session":
-            return self._handle_close_session(traveler, now_dt=now_dt)
+            return await self._handle_close_session(traveler, now_dt=now_dt)
 
         return WaystationHTTPResponse.json_response(404, {"error": "waystation_not_found"})
 
@@ -619,6 +786,7 @@ class WaystationApp:
                 "accepted_assets": self.config.accepted_assets_metadata(),
                 "min_topup_usd": self.config.min_topup_usd,
                 "max_topup_usd": self.config.max_topup_usd,
+                "cost_multiplier": float(self.config.cost_multiplier),
             },
             extra_headers=self._balance_headers(traveler.balance_nano_usd),
         )
@@ -752,6 +920,16 @@ class WaystationApp:
             )
 
         if existing_rcpt is not None:
+            if self._resolve_management_key_optional():
+                latest_existing = self.ledger.get_traveler(traveler.traveler_id) or traveler
+                try:
+                    await self._ensure_traveler_openrouter_key_synced(latest_existing, now_dt=now_dt)
+                except Exception as exc:
+                    logger.warning(
+                        "OpenRouter child-key sync deferred during idempotent topup replay for '%s': %s",
+                        traveler.traveler_id,
+                        self._scrub_server_secrets(str(exc), traveler=latest_existing),
+                    )
             return WaystationHTTPResponse.json_response(
                 200,
                 {"ok": True, "network": caip2, **existing_rcpt.to_dict()},
@@ -771,10 +949,11 @@ class WaystationApp:
                 502,
                 {
                     "error": "waystation_onchain_settlement_failed",
-                    "message": self._scrub_server_secrets(str(exc)),
+                    "message": self._scrub_server_secrets(str(exc), traveler=traveler),
                 },
             )
 
+        # Phase 1: Commit on-chain USDC topup to local SQLite immediately so settled USDC is never lost.
         try:
             credited_rcpt = self.ledger.credit_topup(
                 traveler_id=traveler.traveler_id,
@@ -797,6 +976,18 @@ class WaystationApp:
                 403,
                 {"error": "waystation_ledger_rejected", "message": str(exc)},
             )
+
+        # Phase 2: Provision or sync Traveler's OpenRouter child key limit (transient failures defer to next inference).
+        if self._resolve_management_key_optional():
+            latest_traveler = self.ledger.get_traveler(traveler.traveler_id) or traveler
+            try:
+                await self._ensure_traveler_openrouter_key_synced(latest_traveler, now_dt=now_dt)
+            except Exception as exc:
+                logger.warning(
+                    "OpenRouter child-key sync deferred after committed topup for '%s': %s",
+                    traveler.traveler_id,
+                    self._scrub_server_secrets(str(exc), traveler=latest_traveler),
+                )
 
         return WaystationHTTPResponse.json_response(
             200,
@@ -850,13 +1041,36 @@ class WaystationApp:
                 {"error": "waystation_missing_model", "message": "'model' field is required."},
             )
 
-        try:
-            openrouter_key = self._resolve_openrouter_key()
-        except WaystationError as exc:
-            return WaystationHTTPResponse.json_response(
-                503,
-                {"error": "waystation_upstream_unconfigured", "message": str(exc)},
-            )
+        if self._resolve_management_key_optional():
+            try:
+                traveler = await self._ensure_traveler_openrouter_key_synced(traveler, now_dt=now_dt)
+            except Exception as exc:
+                latest_traveler = self.ledger.get_traveler(traveler.traveler_id) or traveler
+                if latest_traveler.openrouter_child_api_key:
+                    logger.warning(
+                        "OpenRouter child-key limit sync warning prior to inference for '%s': %s",
+                        traveler.traveler_id,
+                        self._scrub_server_secrets(str(exc), traveler=latest_traveler),
+                    )
+                    traveler = latest_traveler
+                else:
+                    return WaystationHTTPResponse.json_response(
+                        502,
+                        {
+                            "error": "waystation_openrouter_key_sync_failed",
+                            "message": self._scrub_server_secrets(str(exc), traveler=latest_traveler),
+                        },
+                        extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+                    )
+            openrouter_key = traveler.openrouter_child_api_key
+        else:
+            try:
+                openrouter_key = self._resolve_openrouter_key()
+            except WaystationError as exc:
+                return WaystationHTTPResponse.json_response(
+                    503,
+                    {"error": "waystation_upstream_unconfigured", "message": str(exc)},
+                )
 
         # Enforce non-streaming response with exact OpenRouter cost telemetry
         upstream_payload = dict(req_payload)
@@ -889,13 +1103,21 @@ class WaystationApp:
                 502,
                 {
                     "error": "waystation_upstream_unreachable",
-                    "message": self._scrub_server_secrets(f"Upstream OpenRouter transport error: {exc}"),
+                    "message": self._scrub_server_secrets(
+                        f"Upstream OpenRouter transport error: {exc}",
+                        traveler=traveler,
+                        extra_secrets=(openrouter_key,),
+                    ),
                 },
                 extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
             )
 
         if up_resp.status_code >= 400:
-            safe_text = self._scrub_server_secrets(up_resp.text[:2000])
+            safe_text = self._scrub_server_secrets(
+                up_resp.text[:2000],
+                traveler=traveler,
+                extra_secrets=(openrouter_key,),
+            )
             try:
                 err_obj = json.loads(safe_text)
                 if isinstance(err_obj, dict):
@@ -942,10 +1164,11 @@ class WaystationApp:
                 extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
             )
 
-        prompt_tok, comp_tok, cached_tok, cost_nano = extract_upstream_usage_and_cost_nano_usd(
+        prompt_tok, comp_tok, cached_tok, upstream_cost_nano = extract_upstream_usage_and_cost_nano_usd(
             up_data,
             requested_model=requested_model,
         )
+        billed_cost_nano = compute_billed_cost_nano_usd(upstream_cost_nano, self.config.cost_multiplier)
         usage_evt = self.ledger.record_usage(
             traveler_id=traveler.traveler_id,
             endpoint=endpoint,
@@ -954,7 +1177,8 @@ class WaystationApp:
             prompt_tokens=prompt_tok,
             completion_tokens=comp_tok,
             cached_tokens=cached_tok,
-            cost_nano_usd=cost_nano,
+            cost_nano_usd=billed_cost_nano,
+            upstream_cost_nano_usd=upstream_cost_nano,
             now=now_dt,
         )
         return WaystationHTTPResponse.json_response(
@@ -963,20 +1187,17 @@ class WaystationApp:
             extra_headers=self._balance_headers(
                 usage_evt.balance_after_nano_usd,
                 cost_nano_usd=usage_evt.cost_nano_usd,
+                upstream_cost_nano_usd=usage_evt.upstream_cost_nano_usd,
             ),
         )
 
-    def _handle_close_session(
+    async def _handle_close_session(
         self,
         traveler: TravelerAccountRecord,
         *,
         now_dt: datetime,
     ) -> WaystationHTTPResponse:
-        summary = self.ledger.close_traveler(
-            traveler.traveler_id,
-            treasury_address=self.config.treasury_address,
-            now=now_dt,
-        )
+        summary = await self.close_traveler(traveler.traveler_id, now=now_dt)
         rem_nano = int(summary.get("remaining_prepaid_nano_usd", traveler.balance_nano_usd))
         return WaystationHTTPResponse.json_response(
             200,
