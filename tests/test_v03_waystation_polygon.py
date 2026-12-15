@@ -334,7 +334,7 @@ async def test_multichain_native_usdc_guardrails_and_dual_chain_claim_refund(
         POLYGON_MAINNET_CAIP2,
         137,
         "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359",
-        "https://polygon-rpc.com",
+        "https://polygon-bor-rpc.publicnode.com",
     )
     assert resolve_payment_chain_defaults("base") == (
         BASE_MAINNET_CAIP2,
@@ -1077,7 +1077,10 @@ async def test_native_user_slot_completions_logprobs_gate_and_exact_zero_markup_
             prompt_str = str(body["prompt"])
             assert "<｜User｜>" in prompt_str
             if raw_call_no == 1:
-                assert body.get("logprobs") == 5
+                assert body.get("logprobs") is True
+                assert body.get("top_logprobs") == 5
+                assert body.get("reasoning") == {"enabled": False}
+                assert body.get("provider") == {"require_parameters": True}
                 cost_usd = 0.0000412
                 expected_costs_nano.append(41_200)
                 return httpx.Response(

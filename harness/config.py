@@ -506,7 +506,7 @@ def build_waystation_model_spec(
     elif role == "mirror":
         max_out, temp = 2048, 0.1
     else:
-        max_out, temp = 2048, 0.2
+        max_out, temp = 4096, 0.2
     return ModelSpec(
         provider=provider,
         model=clean_model,
