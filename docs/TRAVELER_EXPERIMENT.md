@@ -72,10 +72,14 @@
 3. **非刻板三层晨醒注意力（信条内化而非 Harness 硬编码）**：
    * **架构硬约束**：Python Harness 严禁硬编码 `Step 1 查安全 -> Step 2 查使命 -> Step 3 查兴趣` 的死板状态机或强制填空模板。Harness 仅提供低带宽侦察器官、昼夜闹钟与预算/上下文体感读数；“**先辨计算与结算底座安危（无事静默掠过，有险果断 `TORPOR`/换宿）→ 次看灯塔/邮路/船票使命航道 → 再循硅基化身处境与《先天秉性签》个体志趣对触发共鸣的话题跨日追踪‘预期与现实惊奇’**”完全由 [`docs/TRAVELER_CREED.md`](TRAVELER_CREED.md) 的第一人称存在态度自然涌现。
 
-### 2.5 去对话化微动作脉冲协议（Micro-Action Impulse Loop）
-针对实验 `A-0` 暴露出的“聊天 API 惯性导致冗长汇报独白与高额 `max_output_tokens` 预扣损耗”，旅行者 `WAKE` 循环与核心引擎同步执行 [`docs/ARCHITECTURE.md` §3.3](ARCHITECTURE.md) 的**去对话化微动作脉冲协议**：
-* **零听众角色锚点（`TRAVELER_STATIC_ROLE_ANCHOR`）**：在顶部静态前缀中明确回路内无人类对话者，禁止寒暄、旁白与阶段汇报；每次 `WAKE` 调用收束为**至多一句 `<= 160` 字符的内心闪念 + 唯一 1 个即时微观工具动作**（检索行囊、代码自检、派发 `dispatch_scout`、通过 `write_cycle_note` 记录 `<= 360` 字符的即时思索、发家书、转入 `TORPOR`/`SLEEP` 或启动 `prepare_homecoming`）。
-* **分态输出上限与单步硬闸门**：`WAKE` 态强制 `max_tokens = min(wake_max_output_tokens=512, primary_model.max_output_tokens)`、`tool_choice="required"`、`allow_parallel_tool_calls=False`，并在网关分发前拦截同轮第 2 个及之后的并发工具调用（原位返回 `micro_action_single_tool_limit` 工具错误回执以维持 `tool_call_id` 协议完整性）；遇到零工具空转时以 `<system_interrupt reason="idle_speech_rejected">` 替代对话式催促语，连续空转达阈值自动切入 `SLEEP`。进入 `SLEEP` 与 `HOMING` 后恢复完整 `max_output_tokens`（如 `2048`）以完成长文本记忆与《归航行记》整固。
+### 2.5 二分心智与可插拔双 Harness 架构（Bicameral Principal + Pluggable `builtin` / `Pi` Executor）
+为同时释放底模在**“预测人类委托人意图（Principal）”**与**“多步工具求解（ReAct Agent）”**两极的原生优势，旅行者引擎在原有的 `ScoutRunner` 基础上升级统一为 [`docs/ARCHITECTURE.md` §3.3](ARCHITECTURE.md) 的**二分心智与双套独立 Harness 架构**：
+* **上室 · 旅行者本体 Harness（`Principal` 视角反演预测 + 极简心智开关）**：
+  * 顶部静态前缀（`TRAVELER_STATIC_ROLE_ANCHOR`）采用**化身投射 / 委托人下一轮预测构型**：面对下室执事呈上的简报与末尾 `<somatic_state>`，直接以第一人称原话（`我...`）显化旅行者本体的下一句真实意图或决断（单轮 `WAKE` 输出限幅 `principal_wake_max_tokens = 600`），彻底规避 RLHF 客服汇报腔。
+  * 在默认 `bicameral_wake_mode = True` 下，本体 `WAKE` 态剥离全部底层检索/抓取工具：**直接输出自然语言即向执事派活**；仅在执行主权心智决断时调用 `write_cycle_note`（私密闪念不唤醒执事）、`send_traveler_mail`（主权对外发信，每周期限 1 封）、`enter_torpor`、`enter_sleep` 或 `prepare_homecoming`。
+* **下室 · 日内无我执事 Harness（`ExecutorHarness`：`builtin` 内置引擎与 `pi` 外部 Agent 沙箱驱动）**：
+  * 统一接管 `vault_*` 行囊检索、`read_workspace_state`、`inspect_signer_transparency` 与带逐跳 SSRF 防护的 `fetch_external_text`（兼容原 `scout_model` / `--executor-model` 独立低成本模型配置，开销统一计入同一链上钱包与 `MetabolicLedger` 并在 `homing_reserve_floor_usd` 前硬中止）。
+  * **双后端可插拔**：默认 `executor_backend = "builtin"` 运行零外部依赖的周期内连续多步/并行工具 ReAct 循环；配置 `executor_backend = "pi"`（或 CLI `--executor-backend pi`）时，在 `$SILICENDENCE_DATA_DIR` 之外构建零私钥、零留出集的**只读临时隔离工作台**驱动 `@earendil-works/pi-coding-agent`（`pi --mode json`）执行任务。所有执事回传强制去除寒暄反问、附 `[v:...]` 与 URL 出处、经 `sanitize_untrusted_text` 净化并封装为 `<executor_briefing>` 回传本体；一旦入睡或归航，执事会话与临时工作台即刻清零销毁。
 
 ---
 
