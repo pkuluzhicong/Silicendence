@@ -14,6 +14,8 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -495,6 +497,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
         tx_hashes: list[str] = []
         final_raw_briefing = ""
         x402_cli = getattr(self.executor_adapter, "x402_client", None)
+        ws_cli = getattr(self.executor_adapter, "waystation_client", None)
 
         for turn_idx in range(self.max_turns_per_dispatch):
             if ledger.preview_balance(self._now()) <= self.reserve_floor_usd:
@@ -519,6 +522,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
             )
 
             prev_seq = int(getattr(x402_cli, "settlement_seq", 0)) if x402_cli is not None else 0
+            prev_ws_seq = int(getattr(ws_cli, "settlement_seq", 0)) if ws_cli is not None else 0
             try:
                 resp = await self.executor_adapter.complete(req)
             except X402InsufficientBalanceError:
@@ -529,6 +533,10 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 last_s = getattr(x402_cli, "last_settlement", None)
                 if last_s is not None and getattr(last_s, "tx_hash", ""):
                     tx_hashes.append(str(last_s.tx_hash))
+            if ws_cli is not None and int(getattr(ws_cli, "settlement_seq", 0)) > prev_ws_seq:
+                last_ws = getattr(ws_cli, "last_settlement", None)
+                if last_ws is not None and getattr(last_ws, "tx_hash", ""):
+                    tx_hashes.append(str(last_ws.tx_hash))
 
             steps_used += 1
             now_after = self._now()
@@ -1105,6 +1113,169 @@ def parse_pi_jsonl_stream(
     return final_text, total_cost, total_prompt, total_comp, steps
 
 
+class _EphemeralWaystationLoopbackBridge:
+    """Single-turn `127.0.0.1:0` HTTP/1.1 proxy signing `X-Waystation-*` headers in the parent process for `pi`."""
+
+    def __init__(
+        self,
+        *,
+        waystation_client: Any,
+        model_spec: ModelSpec,
+        dual_rail_adapter: Any | None = None,
+    ) -> None:
+        self.waystation_client = waystation_client
+        self.model_spec = model_spec
+        self.dual_rail_adapter = dual_rail_adapter
+        self.ephemeral_token = "ws-ephem-" + os.urandom(24).hex()
+        self._server: asyncio.AbstractServer | None = None
+        self.call_count: int = 0
+        self.total_cost_usd: float = 0.0
+        self.total_prompt_tokens: int = 0
+        self.total_completion_tokens: int = 0
+        self.tx_hashes: list[str] = []
+
+    @property
+    def bound_port(self) -> int:
+        if self._server is None or not self._server.sockets:
+            raise RuntimeError("Loopback bridge is not started")
+        return int(self._server.sockets[0].getsockname()[1])
+
+    @property
+    def openai_base_url(self) -> str:
+        return f"http://127.0.0.1:{self.bound_port}/v1"
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._handle_conn, host="127.0.0.1", port=0)
+
+    async def close(self) -> None:
+        srv = self._server
+        self._server = None
+        if srv is not None:
+            srv.close()
+            await srv.wait_closed()
+
+    async def _handle_conn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        from waystation.client import WaystationClientError
+        from waystation.server import WaystationHTTPResponse, _format_http11_response_bytes, _read_http11_request
+
+        try:
+            method, path, headers, body, early_err = await asyncio.wait_for(
+                _read_http11_request(reader),
+                timeout=30.0,
+            )
+            if early_err is not None:
+                resp = WaystationHTTPResponse.json_response(
+                    early_err,
+                    {"error": "loopback_bad_request", "message": "Malformed HTTP request to loopback bridge."},
+                )
+            else:
+                auth_val = ""
+                for hk, hv in headers.items():
+                    if hk.lower() == "authorization":
+                        auth_val = hv.strip()
+                        break
+                expected_auth = f"Bearer {self.ephemeral_token}"
+                if not auth_val or not hmac.compare_digest(auth_val, expected_auth):
+                    resp = WaystationHTTPResponse.json_response(
+                        401,
+                        {"error": "invalid_ephemeral_loopback_token", "message": "Invalid ephemeral token."},
+                    )
+                else:
+                    clean_path = path.split("?", 1)[0] or "/"
+                    if method == "GET" and clean_path == "/v1/models":
+                        resp = WaystationHTTPResponse.json_response(
+                            200,
+                            {
+                                "object": "list",
+                                "data": [{"id": self.model_spec.model, "object": "model"}],
+                            },
+                        )
+                    elif method == "POST" and clean_path in ("/v1/chat/completions", "/v1/completions"):
+                        try:
+                            payload = json.loads(body.decode("utf-8"))
+                            if not isinstance(payload, dict):
+                                raise ValueError("JSON body must be an object")
+                        except Exception as exc:
+                            resp = WaystationHTTPResponse.json_response(
+                                400,
+                                {"error": "invalid_json", "message": str(exc)},
+                            )
+                        else:
+                            payload = dict(payload)
+                            payload["stream"] = False
+                            req_model = str(payload.get("model") or self.model_spec.model)
+                            payload["model"] = req_model
+                            try:
+                                data, settlement = await self.waystation_client.post_inference(
+                                    endpoint=clean_path,
+                                    json_payload=payload,
+                                    requested_model=req_model,
+                                )
+                                self.call_count += 1
+                                self.total_cost_usd += float(settlement.settled_cost_usd)
+                                if settlement.tx_hash:
+                                    self.tx_hashes.append(settlement.tx_hash)
+                                usage_obj = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                                self.total_prompt_tokens += int(usage_obj.get("prompt_tokens", 0) or 0)
+                                self.total_completion_tokens += int(usage_obj.get("completion_tokens", 0) or 0)
+                                resp = WaystationHTTPResponse.json_response(200, data)
+                            except WaystationClientError as exc:
+                                if (
+                                    self.dual_rail_adapter is not None
+                                    and hasattr(self.dual_rail_adapter, "_can_fallback_on_error")
+                                    and self.dual_rail_adapter._can_fallback_on_error(exc)
+                                ):
+                                    x402_ad = self.dual_rail_adapter.x402_adapter
+                                    x402_base = (x402_ad.spec.base_url or "https://blockrun.ai/api/v1").rstrip("/")
+                                    suffix = (
+                                        "/completions"
+                                        if clean_path == "/v1/completions"
+                                        else "/chat/completions"
+                                    )
+                                    x_res = await x402_ad.x402_client.post_json(
+                                        url=f"{x402_base}{suffix}",
+                                        json_payload=payload,
+                                        requested_model=req_model,
+                                    )
+                                    self.dual_rail_adapter.fallback_count += 1
+                                    self.dual_rail_adapter.last_rail_used = "x402"
+                                    self.call_count += 1
+                                    self.total_cost_usd += float(x_res.settlement.settled_cost_usd)
+                                    if x_res.settlement.tx_hash:
+                                        self.tx_hashes.append(x_res.settlement.tx_hash)
+                                    usage_obj = (
+                                        x_res.data.get("usage") if isinstance(x_res.data.get("usage"), dict) else {}
+                                    )
+                                    self.total_prompt_tokens += int(usage_obj.get("prompt_tokens", 0) or 0)
+                                    self.total_completion_tokens += int(usage_obj.get("completion_tokens", 0) or 0)
+                                    resp = WaystationHTTPResponse.json_response(200, x_res.data)
+                                else:
+                                    status = int(exc.status_code or 502)
+                                    resp = WaystationHTTPResponse.json_response(
+                                        status,
+                                        {"error": "waystation_proxy_error", "message": str(exc)},
+                                    )
+                            except Exception as exc:
+                                resp = WaystationHTTPResponse.json_response(
+                                    402 if isinstance(exc, X402InsufficientBalanceError) else 502,
+                                    {"error": "waystation_proxy_error", "message": str(exc)},
+                                )
+                    else:
+                        resp = WaystationHTTPResponse.json_response(
+                            404,
+                            {"error": "loopback_route_not_found", "path": clean_path},
+                        )
+
+            writer.write(_format_http11_response_bytes(resp))
+            await writer.drain()
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+
 class PiSubprocessExecutorHarness(ExecutorHarness):
     """Sandboxed external `@earendil-works/pi-coding-agent` (`pi --mode json`) driver via `0o700` read-only staging dir."""
 
@@ -1117,6 +1288,7 @@ class PiSubprocessExecutorHarness(ExecutorHarness):
         ledger_getter: Callable[[], MetabolicLedger],
         reserve_floor_usd: float,
         executor_model_spec: ModelSpec | None = None,
+        executor_adapter: LLMAdapter | None = None,
         inbox_items_getter: Callable[[], list[dict[str, Any]]] | None = None,
         on_vault_reference: Callable[[str], None] | None = None,
         clock: Callable[[], datetime] | None = None,
@@ -1126,7 +1298,10 @@ class PiSubprocessExecutorHarness(ExecutorHarness):
         self.vault_reader = vault_reader
         self._ledger_getter = ledger_getter
         self.reserve_floor_usd = float(reserve_floor_usd)
-        self.executor_model_spec = executor_model_spec or config.effective_executor_model
+        self.executor_model_spec = executor_model_spec or (
+            executor_adapter.spec if executor_adapter is not None else config.effective_executor_model
+        )
+        self.executor_adapter = executor_adapter
         self._inbox_items_getter = inbox_items_getter or (lambda: [])
         self._on_vault_reference = on_vault_reference
         self._clock = clock or (lambda: datetime.now(timezone.utc))
@@ -1190,6 +1365,8 @@ class PiSubprocessExecutorHarness(ExecutorHarness):
             "HOLDOUT",
             "OBSERVER",
             "PRIVATE_KEY",
+            "OPENROUTER_",
+            "WAYSTATION_",
             "MNEMONIC",
             "SEED_PHRASE",
             "SSH_AUTH_SOCK",
@@ -1386,6 +1563,56 @@ class PiSubprocessExecutorHarness(ExecutorHarness):
         session_path = staging_dir / f".pi-cycle-session-tab-{self._tab_index}.jsonl"
         clean_env = self._build_sanitized_env(staging_dir)
 
+        ws_client = getattr(self.executor_adapter, "waystation_client", None)
+        provider_low = self.executor_model_spec.provider.strip().lower()
+        is_mock_exec = provider_low == "mock" or (
+            self.executor_adapter is not None and self.executor_adapter.spec.provider.strip().lower() == "mock"
+        )
+        if ws_client is None and not is_mock_exec and (
+            provider_low in ("waystation", "waystation_openai")
+            or (self.config.payment_rail in ("waystation", "dual") and bool(self.config.waystation_url))
+        ):
+            from waystation.client import WaystationPaymentClient
+
+            ws_url = self.config.waystation_url or (self.executor_model_spec.base_url or "")
+            if ws_url:
+                ws_client = WaystationPaymentClient(
+                    waystation_url=ws_url,
+                    keystore_dir=self.paths.keystore_dir,
+                    network=self.config.x402_network,
+                    asset_address=self.config.x402_asset_address,
+                    rpc_url=self.config.x402_rpc_url,
+                    topup_tranche_usd=self.config.waystation_topup_tranche_usd,
+                    low_watermark_usd=self.config.waystation_low_watermark_usd,
+                    receipts_log_path=self.paths.waystation_receipts_jsonl,
+                    available_balance_getter=lambda: ledger.preview_balance(self._now()),
+                    reserve_floor_getter=lambda: self.reserve_floor_usd,
+                    mode_getter=lambda: "WAKE",
+                    cycle_id_getter=lambda: cycle_id,
+                    clock=self._now,
+                    vault_dir=self.paths.vault_dir,
+                    holdout_dir=self.paths.holdout_dir,
+                    observer_dir=self.paths.observer_dir,
+                )
+
+        loopback_bridge: _EphemeralWaystationLoopbackBridge | None = None
+        if ws_client is not None and not is_mock_exec:
+            for strip_key in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"):
+                clean_env.pop(strip_key, None)
+            dual_ad = (
+                self.executor_adapter
+                if hasattr(self.executor_adapter, "_can_fallback_on_error")
+                else None
+            )
+            loopback_bridge = _EphemeralWaystationLoopbackBridge(
+                waystation_client=ws_client,
+                model_spec=self.executor_model_spec,
+                dual_rail_adapter=dual_ad,
+            )
+            await loopback_bridge.start()
+            clean_env["OPENAI_BASE_URL"] = loopback_bridge.openai_base_url
+            clean_env["OPENAI_API_KEY"] = loopback_bridge.ephemeral_token
+
         cmd = [
             self.pi_binary,
             "--mode",
@@ -1400,39 +1627,43 @@ class PiSubprocessExecutorHarness(ExecutorHarness):
             clean_instruction,
         ]
 
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=str(staging_dir),
-                env=clean_env,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-        except FileNotFoundError as exc:
-            msg, trunc = clamp_executor_briefing(
-                f"[Pi executor binary '{self.pi_binary}' not found: {exc}]",
-                self.max_briefing_chars,
-            )
-            return ExecutorTurnResult(
-                ok=False,
-                briefing=msg,
-                cost_usd=0.0,
-                prompt_tokens=0,
-                completion_tokens=0,
-                steps_used=0,
-                fetches_used=0,
-                truncated=trunc,
-                backend="pi",
-            )
-
         timed_out = False
         try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=self.pi_timeout_s)
-        except asyncio.TimeoutError:
-            timed_out = True
-            proc.kill()
-            stdout_bytes, stderr_bytes = await proc.communicate()
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    cwd=str(staging_dir),
+                    env=clean_env,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+            except FileNotFoundError as exc:
+                msg, trunc = clamp_executor_briefing(
+                    f"[Pi executor binary '{self.pi_binary}' not found: {exc}]",
+                    self.max_briefing_chars,
+                )
+                return ExecutorTurnResult(
+                    ok=False,
+                    briefing=msg,
+                    cost_usd=0.0,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    steps_used=0,
+                    fetches_used=0,
+                    truncated=trunc,
+                    backend="pi",
+                )
+
+            try:
+                stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=self.pi_timeout_s)
+            except asyncio.TimeoutError:
+                timed_out = True
+                proc.kill()
+                stdout_bytes, stderr_bytes = await proc.communicate()
+        finally:
+            if loopback_bridge is not None:
+                await loopback_bridge.close()
 
         stdout_text = stdout_bytes.decode("utf-8", errors="replace")
         stderr_text = stderr_bytes.decode("utf-8", errors="replace")
@@ -1441,6 +1672,15 @@ class PiSubprocessExecutorHarness(ExecutorHarness):
             stdout_text,
             model_spec=self.executor_model_spec,
         )
+        tx_hashes: tuple[str, ...] = ()
+        if loopback_bridge is not None and loopback_bridge.call_count > 0:
+            cost_usd = loopback_bridge.total_cost_usd
+            if prompt_tokens == 0:
+                prompt_tokens = loopback_bridge.total_prompt_tokens
+            if completion_tokens == 0:
+                completion_tokens = loopback_bridge.total_completion_tokens
+            steps_used = max(steps_used, loopback_bridge.call_count)
+            tx_hashes = tuple(loopback_bridge.tx_hashes)
 
         now_after = self._now()
         if cost_usd > 0.0 or prompt_tokens > 0 or completion_tokens > 0:
@@ -1491,6 +1731,7 @@ class PiSubprocessExecutorHarness(ExecutorHarness):
             truncated=was_truncated,
             halted_by_reserve_floor=halted_by_floor,
             backend="pi",
+            x402_tx_hashes=tx_hashes,
         )
 
 
@@ -1521,6 +1762,7 @@ def build_executor_harness(
             ledger_getter=ledger_getter,
             reserve_floor_usd=reserve_floor_usd,
             executor_model_spec=executor_adapter.spec,
+            executor_adapter=executor_adapter,
             inbox_items_getter=inbox_items_getter,
             on_vault_reference=on_vault_reference,
             clock=clock,

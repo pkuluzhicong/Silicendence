@@ -42,10 +42,52 @@ logger = logging.getLogger("silicendence.x402")
 BASE_MAINNET_CAIP2 = "eip155:8453"
 BASE_MAINNET_CHAIN_ID = 8453
 BASE_NATIVE_USDC_ADDRESS = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+
+POLYGON_MAINNET_CAIP2 = "eip155:137"
+POLYGON_MAINNET_CHAIN_ID = 137
+POLYGON_NATIVE_USDC_ADDRESS = "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"
+
+POLYGON_BRIDGED_USDCE_ADDRESS = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
+BASE_BRIDGED_USDBC_ADDRESS = "0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA"
+
 USDC_DECIMALS = 6
 USDC_ATOMIC_PER_UNIT = 1_000_000
 
 DEFAULT_BASE_RPC_URL = "https://mainnet.base.org"
+DEFAULT_POLYGON_RPC_URL = "https://polygon-rpc.com"
+
+DEFAULT_RPC_URL_BY_CHAIN_ID: dict[int, str] = {
+    POLYGON_MAINNET_CHAIN_ID: DEFAULT_POLYGON_RPC_URL,
+    BASE_MAINNET_CHAIN_ID: DEFAULT_BASE_RPC_URL,
+}
+
+OFFICIAL_NATIVE_USDC_BY_CHAIN_ID: dict[int, tuple[str, str, str]] = {
+    POLYGON_MAINNET_CHAIN_ID: (
+        POLYGON_MAINNET_CAIP2,
+        POLYGON_NATIVE_USDC_ADDRESS,
+        DEFAULT_POLYGON_RPC_URL,
+    ),
+    BASE_MAINNET_CHAIN_ID: (
+        BASE_MAINNET_CAIP2,
+        BASE_NATIVE_USDC_ADDRESS,
+        DEFAULT_BASE_RPC_URL,
+    ),
+}
+
+BRIDGED_USDC_BLACKLIST: dict[str, tuple[str, str, int, str]] = {
+    POLYGON_BRIDGED_USDCE_ADDRESS.lower(): (
+        "Polygon bridged USDC.e",
+        POLYGON_BRIDGED_USDCE_ADDRESS,
+        POLYGON_MAINNET_CHAIN_ID,
+        POLYGON_NATIVE_USDC_ADDRESS,
+    ),
+    BASE_BRIDGED_USDBC_ADDRESS.lower(): (
+        "Base bridged USDbC",
+        BASE_BRIDGED_USDBC_ADDRESS,
+        BASE_MAINNET_CHAIN_ID,
+        BASE_NATIVE_USDC_ADDRESS,
+    ),
+}
 DEFAULT_X402_OPENAI_BASE_URL = "https://blockrun.ai/api/v1"
 DEFAULT_X402_ANTHROPIC_BASE_URL = "https://blockrun.ai/api"
 DEFAULT_MAX_PAYMENT_PER_CALL_USD = 0.50
@@ -77,8 +119,11 @@ _V1_NETWORK_ALIASES: dict[str, tuple[str, int]] = {
     "base": ("eip155:8453", 8453),
     "base-mainnet": ("eip155:8453", 8453),
     "base-sepolia": ("eip155:84532", 84532),
+    "8453": ("eip155:8453", 8453),
     "polygon": ("eip155:137", 137),
+    "polygon-pos": ("eip155:137", 137),
     "polygon-mainnet": ("eip155:137", 137),
+    "137": ("eip155:137", 137),
     "ethereum": ("eip155:1", 1),
     "ethereum-mainnet": ("eip155:1", 1),
 }
@@ -171,6 +216,62 @@ def normalize_evm_checksum_address(raw_address: str, *, field_label: str = "addr
     if checksummed.lower() == ZERO_EVM_ADDRESS:
         raise X402SecurityError(f"Zero EVM {field_label} is forbidden: {raw_address!r}")
     return checksummed
+
+
+def resolve_payment_chain_defaults(chain_or_network: str) -> tuple[str, int, str, str]:
+    """Resolve `'polygon'` / `'eip155:137'` or `'base'` / `'eip155:8453'` to `(caip2, chain_id, native_usdc_addr, default_rpc_url)`."""
+    caip2, chain_id = normalize_x402_network(chain_or_network)
+    entry = OFFICIAL_NATIVE_USDC_BY_CHAIN_ID.get(chain_id)
+    if entry is None:
+        raise X402SecurityError(
+            f"Unsupported payment chain {chain_or_network!r} ({caip2}): only Circle official native USDC on "
+            f"Polygon PoS ({POLYGON_MAINNET_CAIP2}, {POLYGON_NATIVE_USDC_ADDRESS}) and "
+            f"Base ({BASE_MAINNET_CAIP2}, {BASE_NATIVE_USDC_ADDRESS}) are permitted."
+        )
+    canonical_caip2, native_usdc, default_rpc = entry
+    return canonical_caip2, chain_id, native_usdc, default_rpc
+
+
+def resolve_default_rpc_url_for_chain(chain_id: int) -> str:
+    """Return the default public JSON-RPC URL for a supported chain ID (`137` Polygon or `8453` Base)."""
+    rpc = DEFAULT_RPC_URL_BY_CHAIN_ID.get(int(chain_id))
+    if not rpc:
+        raise X402SecurityError(
+            f"No default RPC URL registered for chain_id={chain_id}; pass an explicit --rpc-url or use "
+            f"Polygon (137) / Base (8453)."
+        )
+    return rpc
+
+
+def assert_official_native_usdc(chain_id: int, asset_address: str) -> str:
+    """Hard-reject bridged USDC (`USDC.e` / `USDbC`), unsupported chains, or chain-contract mismatches before signing."""
+    checksum_asset = normalize_evm_checksum_address(asset_address, field_label="asset_address")
+    lower_asset = checksum_asset.lower()
+    blacklisted = BRIDGED_USDC_BLACKLIST.get(lower_asset)
+    if blacklisted is not None:
+        bridged_label, bridged_addr, target_chain, native_addr = blacklisted
+        raise X402SecurityError(
+            f"untrusted token contract (blocked bridged token {bridged_label} {bridged_addr}): "
+            'bridged USDC does NOT support standard Circle EIP-3009 (`name="USD Coin", version="2"`). '
+            f"Please swap to Circle official native USDC ({native_addr} on chainId={target_chain})."
+        )
+
+    cid = int(chain_id)
+    official = OFFICIAL_NATIVE_USDC_BY_CHAIN_ID.get(cid)
+    if official is None:
+        raise X402SecurityError(
+            f"untrusted token contract / unsupported EIP-3009 settlement chainId={cid} for asset {checksum_asset}: "
+            f"only Polygon PoS (chainId=137, {POLYGON_NATIVE_USDC_ADDRESS}) and Base "
+            f"(chainId=8453, {BASE_NATIVE_USDC_ADDRESS}) Circle official native USDC are whitelisted."
+        )
+    expected_caip2, expected_native_addr, _default_rpc = official
+    if lower_asset != expected_native_addr.lower():
+        raise X402SecurityError(
+            f"untrusted token contract (chain/contract mismatch on {expected_caip2}, chainId={cid}): "
+            f"got {checksum_asset}, but strictly locked to Circle official native USDC {expected_native_addr} "
+            '(supporting EIP-3009 `name="USD Coin", version="2"`).'
+        )
+    return checksum_asset
 
 
 def encode_x402_header_json(payload: dict[str, Any]) -> str:
@@ -398,7 +499,7 @@ def sign_eip3009_transfer_with_authorization(
     if int(amount_atomic) <= 0:
         raise X402SecurityError(f"Refusing to sign non-positive EIP-3009 amount ({amount_atomic})")
 
-    checksum_contract = normalize_evm_checksum_address(verifying_contract, field_label="verifyingContract")
+    checksum_contract = assert_official_native_usdc(int(chain_id), verifying_contract)
     checksum_pay_to = normalize_evm_checksum_address(pay_to, field_label="payTo")
 
     ks_dir = keystore_dir.expanduser().resolve()
@@ -654,6 +755,255 @@ def verify_eip3009_authorization_signature(
     return recovered
 
 
+def verify_eip3009_transfer_authorization(
+    auth: EIP3009SignedAuthorization | dict[str, Any] | None = None,
+    *,
+    chain_id: int | None = None,
+    asset_address: str | None = None,
+    from_address: str | None = None,
+    to_address: str | None = None,
+    value_atomic: int | None = None,
+    valid_after: int | None = None,
+    valid_before: int | None = None,
+    nonce_hex: str | None = None,
+    signature_hex: str | None = None,
+    expected_from: str | None = None,
+    expected_to: str | None = None,
+    now_unix: int | None = None,
+    require_official_native_usdc: bool = True,
+) -> EIP3009SignedAuthorization:
+    """Pure offline EIP-3009 `TransferWithAuthorization` verifier reusable by `waystation/` and tests.
+
+    Validates official native USDC contract & chainId (`name="USD Coin", version="2"`), `value > 0`,
+    recipient `to_address`, validity window `validAfter <= now < validBefore`, and EIP-712 `recovered == from_address`.
+    """
+    raw_domain: dict[str, Any] = {}
+    if isinstance(auth, EIP3009SignedAuthorization):
+        raw_domain = dict(auth.domain)
+        resolved_chain_id = int(chain_id if chain_id is not None else raw_domain.get("chainId", 0))
+        resolved_asset_raw = str(asset_address or raw_domain.get("verifyingContract") or "")
+        resolved_from_raw = str(from_address or auth.from_address)
+        resolved_to_raw = str(to_address or auth.to_address)
+        resolved_val = int(value_atomic if value_atomic is not None else auth.value_atomic)
+        resolved_va = int(valid_after if valid_after is not None else auth.valid_after)
+        resolved_vb = int(valid_before if valid_before is not None else auth.valid_before)
+        resolved_nonce = str(nonce_hex or auth.nonce_hex)
+        resolved_sig = str(signature_hex or auth.signature_hex)
+    elif isinstance(auth, dict):
+        inner = auth.get("authorization") if isinstance(auth.get("authorization"), dict) else auth
+        raw_domain = dict(auth.get("domain") or {}) if isinstance(auth.get("domain"), dict) else {}
+        net_val = auth.get("network")
+        net_cid = normalize_x402_network(str(net_val))[1] if net_val else None
+        resolved_chain_id = int(
+            chain_id
+            if chain_id is not None
+            else (
+                auth.get("chain_id")
+                or auth.get("chainId")
+                or raw_domain.get("chainId")
+                or net_cid
+                or 0
+            )
+        )
+        resolved_asset_raw = str(
+            asset_address
+            or auth.get("asset_address")
+            or auth.get("asset")
+            or raw_domain.get("verifyingContract")
+            or ""
+        )
+        resolved_from_raw = str(
+            from_address or inner.get("from") or inner.get("from_address") or auth.get("from_address") or ""
+        )
+        resolved_to_raw = str(
+            to_address or inner.get("to") or inner.get("to_address") or auth.get("to_address") or ""
+        )
+        raw_v = (
+            value_atomic
+            if value_atomic is not None
+            else (
+                inner.get("value")
+                if inner.get("value") is not None
+                else (inner.get("value_atomic") if inner.get("value_atomic") is not None else auth.get("value_atomic"))
+            )
+        )
+        resolved_val = _parse_positive_atomic_amount(raw_v)
+        raw_va = (
+            valid_after
+            if valid_after is not None
+            else (
+                inner.get("validAfter")
+                if inner.get("validAfter") is not None
+                else inner.get("valid_after", auth.get("valid_after"))
+            )
+        )
+        raw_vb = (
+            valid_before
+            if valid_before is not None
+            else (
+                inner.get("validBefore")
+                if inner.get("validBefore") is not None
+                else inner.get("valid_before", auth.get("valid_before"))
+            )
+        )
+        try:
+            resolved_va = int(raw_va)  # type: ignore[arg-type]
+            resolved_vb = int(raw_vb)  # type: ignore[arg-type]
+        except (TypeError, ValueError) as exc:
+            raise X402SecurityError(f"Invalid EIP-3009 validAfter/validBefore integers: {exc}") from exc
+        resolved_nonce = str(
+            nonce_hex or inner.get("nonce") or inner.get("nonce_hex") or auth.get("nonce_hex") or ""
+        )
+        resolved_sig = str(
+            signature_hex or auth.get("signature") or auth.get("signature_hex") or inner.get("signature_hex") or ""
+        )
+    elif auth is None:
+        if (
+            chain_id is None
+            or not asset_address
+            or not from_address
+            or not to_address
+            or value_atomic is None
+            or valid_after is None
+            or valid_before is None
+            or not nonce_hex
+            or not signature_hex
+        ):
+            raise X402SecurityError("Missing required EIP-3009 authorization fields for offline verification.")
+        resolved_chain_id = int(chain_id)
+        resolved_asset_raw = str(asset_address)
+        resolved_from_raw = str(from_address)
+        resolved_to_raw = str(to_address)
+        resolved_val = int(value_atomic)
+        resolved_va = int(valid_after)
+        resolved_vb = int(valid_before)
+        resolved_nonce = str(nonce_hex)
+        resolved_sig = str(signature_hex)
+    else:
+        raise X402SecurityError(f"Unsupported EIP-3009 authorization payload type: {type(auth)!r}")
+
+    if resolved_chain_id <= 0:
+        raise X402SecurityError(f"Invalid EIP-3009 chainId: {resolved_chain_id}")
+
+    if require_official_native_usdc:
+        checksum_asset = assert_official_native_usdc(resolved_chain_id, resolved_asset_raw)
+    else:
+        checksum_asset = normalize_evm_checksum_address(resolved_asset_raw, field_label="asset_address")
+
+    if raw_domain:
+        dom_name = str(raw_domain.get("name") or "USD Coin")
+        dom_ver = str(raw_domain.get("version") or "2")
+        if dom_name != "USD Coin" or dom_ver != "2":
+            raise X402SecurityError(
+                f'Unsupported EIP-712 domain (name={dom_name!r}, version={dom_ver!r}); required name="USD Coin", version="2".'
+            )
+        if raw_domain.get("chainId") is not None and int(raw_domain["chainId"]) != resolved_chain_id:
+            raise X402SecurityError(
+                f"EIP-712 domain chainId ({raw_domain['chainId']}) != expected chain_id ({resolved_chain_id})."
+            )
+        if raw_domain.get("verifyingContract"):
+            dom_contract = normalize_evm_checksum_address(
+                str(raw_domain["verifyingContract"]),
+                field_label="verifyingContract",
+            )
+            if dom_contract.lower() != checksum_asset.lower():
+                raise X402SecurityError(
+                    f"EIP-712 domain verifyingContract ({dom_contract}) != expected asset ({checksum_asset})."
+                )
+
+    checksum_from = normalize_evm_checksum_address(resolved_from_raw, field_label="from_address")
+    checksum_to = normalize_evm_checksum_address(resolved_to_raw, field_label="to_address")
+
+    if expected_to is not None:
+        checksum_exp_to = normalize_evm_checksum_address(expected_to, field_label="expected_to")
+        if checksum_to.lower() != checksum_exp_to.lower():
+            raise X402SecurityError(
+                f"EIP-3009 recipient mismatch: authorization to={checksum_to} != expected treasury {checksum_exp_to}."
+            )
+
+    if expected_from is not None:
+        checksum_exp_from = normalize_evm_checksum_address(expected_from, field_label="expected_from")
+        if checksum_from.lower() != checksum_exp_from.lower():
+            raise X402SecurityError(
+                f"EIP-3009 sender mismatch: authorization from={checksum_from} != expected wallet {checksum_exp_from}."
+            )
+
+    if int(resolved_val) <= 0:
+        raise X402SecurityError(f"EIP-3009 value must be strictly positive (got {resolved_val}).")
+
+    clean_nonce = resolved_nonce.strip()
+    if not _HEX_BYTES32_RE.match(clean_nonce):
+        raise X402SecurityError(f"Invalid 32-byte EIP-3009 nonce: {resolved_nonce!r}")
+    norm_nonce = "0x" + clean_nonce[2:].lower()
+
+    clean_sig = resolved_sig.strip()
+    if clean_sig.startswith(("0x", "0X")):
+        clean_sig_body = clean_sig[2:]
+    else:
+        clean_sig_body = clean_sig
+    if len(clean_sig_body) != 130:
+        raise X402SecurityError(f"Invalid 65-byte EIP-3009 signature length ({len(clean_sig_body)} hex chars).")
+    try:
+        _ = bytes.fromhex(clean_sig_body)
+    except ValueError as exc:
+        raise X402SecurityError(f"Malformed hex in EIP-3009 signature: {exc}") from exc
+    norm_sig = "0x" + clean_sig_body.lower()
+
+    now_ts = int(time.time()) if now_unix is None else int(now_unix)
+    if resolved_va < 0 or resolved_vb <= resolved_va:
+        raise X402SecurityError(
+            f"Invalid EIP-3009 validity bounds: validAfter={resolved_va}, validBefore={resolved_vb}."
+        )
+    if not (resolved_va <= now_ts < resolved_vb):
+        raise X402SecurityError(
+            f"EIP-3009 authorization outside validity window: require validAfter ({resolved_va}) "
+            f"<= now ({now_ts}) < validBefore ({resolved_vb})."
+        )
+
+    canonical_domain = {
+        "name": "USD Coin",
+        "version": "2",
+        "chainId": int(resolved_chain_id),
+        "verifyingContract": checksum_asset,
+    }
+    message_data = {
+        "from": checksum_from,
+        "to": checksum_to,
+        "value": int(resolved_val),
+        "validAfter": int(resolved_va),
+        "validBefore": int(resolved_vb),
+        "nonce": bytes.fromhex(norm_nonce[2:]),
+    }
+    signable = encode_typed_data(
+        domain_data=canonical_domain,
+        message_types=EIP3009_TRANSFER_TYPES,
+        message_data=message_data,
+    )
+    try:
+        recovered = normalize_evm_checksum_address(
+            str(Account.recover_message(signable, signature=norm_sig)),
+            field_label="recovered_signer",
+        )
+    except Exception as exc:
+        raise X402SecurityError(f"EIP-3009 signature recovery failed: {exc}") from exc
+
+    if recovered.lower() != checksum_from.lower():
+        raise X402SecurityError(
+            f"EIP-3009 signer mismatch: recovered {recovered} != authorization from_address {checksum_from}."
+        )
+
+    return EIP3009SignedAuthorization(
+        from_address=checksum_from,
+        to_address=checksum_to,
+        value_atomic=int(resolved_val),
+        valid_after=int(resolved_va),
+        valid_before=int(resolved_vb),
+        nonce_hex=norm_nonce,
+        signature_hex=norm_sig,
+        domain=canonical_domain,
+    )
+
+
 def build_usdc_refund_voucher_bundle(
     keystore_dir: Path,
     *,
@@ -679,7 +1029,7 @@ def build_usdc_refund_voucher_bundle(
     checksum_parent = normalize_evm_checksum_address(parent_refund_address, field_label="parent_refund_address")
     canonical_net, net_chain_id = normalize_x402_network(network)
     resolved_chain_id = int(chain_id) if chain_id is not None else net_chain_id
-    checksum_asset = normalize_evm_checksum_address(asset_address, field_label="asset_address")
+    checksum_asset = assert_official_native_usdc(resolved_chain_id, asset_address)
 
     now_ts = int(time.time()) if now_unix is None else int(now_unix)
     created_iso = (
@@ -1367,14 +1717,14 @@ class X402PaymentClient:
                 continue
 
             try:
-                checksum_asset = normalize_evm_checksum_address(str(item.get("asset") or ""), field_label="asset")
+                checksum_asset = assert_official_native_usdc(chain_id, str(item.get("asset") or ""))
             except X402SecurityError as exc:
                 rejection_reasons.append(f"accepts[{idx}]: {exc}")
                 continue
             if checksum_asset.lower() != allowed_asset_lower:
                 rejection_reasons.append(
                     f"accepts[{idx}]: untrusted token contract {checksum_asset!r} "
-                    f"(strictly locked to Base native USDC {allowed_asset_checksum!r})"
+                    f"(strictly locked to configured native USDC {allowed_asset_checksum!r})"
                 )
                 continue
 
@@ -1855,13 +2205,20 @@ def summarize_x402_receipts(
     }
 
 
+query_onchain_usdc_balance = query_base_usdc_balance
+
+
 __all__ = [
+    "BASE_BRIDGED_USDBC_ADDRESS",
     "BASE_MAINNET_CAIP2",
     "BASE_MAINNET_CHAIN_ID",
     "BASE_NATIVE_USDC_ADDRESS",
+    "BRIDGED_USDC_BLACKLIST",
     "DEADMAN_VOUCHER_TTL_S",
     "DEFAULT_BASE_RPC_URL",
     "DEFAULT_MAX_PAYMENT_PER_CALL_USD",
+    "DEFAULT_POLYGON_RPC_URL",
+    "DEFAULT_RPC_URL_BY_CHAIN_ID",
     "DEFAULT_X402_ANTHROPIC_BASE_URL",
     "DEFAULT_X402_OPENAI_BASE_URL",
     "EIP3009RefundBroadcastResult",
@@ -1872,7 +2229,12 @@ __all__ = [
     "EIP3009_TRANSFER_WITH_AUTHORIZATION_SIGNATURE",
     "ERC20_BALANCE_OF_SELECTOR",
     "IMMEDIATE_HOMECOMING_VOUCHER_TTL_S",
+    "OFFICIAL_NATIVE_USDC_BY_CHAIN_ID",
     "OnchainUSDCBalance",
+    "POLYGON_BRIDGED_USDCE_ADDRESS",
+    "POLYGON_MAINNET_CAIP2",
+    "POLYGON_MAINNET_CHAIN_ID",
+    "POLYGON_NATIVE_USDC_ADDRESS",
     "USDCRefundVoucherBundle",
     "USDC_ATOMIC_PER_UNIT",
     "USDC_DECIMALS",
@@ -1893,6 +2255,7 @@ __all__ = [
     "X402SecurityError",
     "X402SettlementReceipt",
     "assert_no_silent_model_substitution",
+    "assert_official_native_usdc",
     "broadcast_eip3009_refund_vouchers",
     "build_usdc_refund_voucher_bundle",
     "decode_x402_header_json",
@@ -1902,9 +2265,13 @@ __all__ = [
     "normalize_evm_checksum_address",
     "normalize_x402_network",
     "query_base_usdc_balance",
+    "query_onchain_usdc_balance",
+    "resolve_default_rpc_url_for_chain",
+    "resolve_payment_chain_defaults",
     "select_refund_vouchers_for_balance",
     "sign_eip3009_transfer_with_authorization",
     "summarize_x402_receipts",
     "verify_eip3009_authorization_signature",
+    "verify_eip3009_transfer_authorization",
     "x402_source_info",
 ]

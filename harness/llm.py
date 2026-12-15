@@ -1422,25 +1422,98 @@ def build_llm_adapter(
     force_mock: bool = False,
     default_role: str = "primary",
     transport: httpx.AsyncBaseTransport | None = None,
+    waystation_transport: httpx.AsyncBaseTransport | None = None,
+    x402_transport: httpx.AsyncBaseTransport | None = None,
+    rpc_transport: httpx.AsyncBaseTransport | None = None,
     keystore_dir: Path | None = None,
     x402_config: X402Config | None = None,
     receipts_log_path: Path | None = None,
+    waystation_receipts_log_path: Path | None = None,
+    payment_rail: str = "x402",
+    waystation_url: str | None = None,
+    waystation_client: Any | None = None,
+    waystation_topup_tranche_usd: float = 0.25,
+    waystation_low_watermark_usd: float = 0.05,
+    x402_fallback_base_url: str | None = None,
     available_balance_getter: Callable[[], float | None] | None = None,
     reserve_floor_getter: Callable[[], float] | None = None,
+    mode_getter: Callable[[], str] | None = None,
     cycle_id_getter: Callable[[], int] | None = None,
     clock: Callable[[], datetime] | None = None,
 ) -> LLMAdapter:
-    """Instantiate the configured LLM HTTP adapter (or MockLLMAdapter)."""
+    """Instantiate the configured LLM HTTP adapter (Waystation, DualRail, x402, OpenAI/Anthropic, or Mock)."""
     provider = spec.provider.strip().lower()
+    clean_rail = str(payment_rail or "x402").strip().lower()
     if force_mock or provider == "mock":
         return MockLLMAdapter(spec=spec, default_role=default_role)
+
+    if provider in ("waystation", "waystation_openai") or (
+        clean_rail in ("waystation", "dual") and provider in ("x402", "x402_openai") and (waystation_url or waystation_client)
+    ):
+        from dataclasses import replace as dc_replace
+        from harness.x402 import DEFAULT_POLYGON_RPC_URL, POLYGON_MAINNET_CAIP2, POLYGON_NATIVE_USDC_ADDRESS
+        from waystation.client import DualRailLLMAdapter, WaystationOpenAIAdapter, WaystationPaymentClient
+
+        ws_cli = waystation_client
+        if ws_cli is None:
+            resolved_ws_url = waystation_url or spec.base_url or ""
+            eff_net = (
+                x402_config.allowed_networks[0]
+                if (x402_config is not None and x402_config.allowed_networks)
+                else POLYGON_MAINNET_CAIP2
+            )
+            eff_asset = x402_config.allowed_asset if x402_config is not None else POLYGON_NATIVE_USDC_ADDRESS
+            eff_rpc = x402_config.rpc_url if x402_config is not None else DEFAULT_POLYGON_RPC_URL
+            ws_cli = WaystationPaymentClient(
+                waystation_url=resolved_ws_url,
+                keystore_dir=keystore_dir,
+                network=eff_net,
+                asset_address=eff_asset,
+                rpc_url=eff_rpc,
+                topup_tranche_usd=waystation_topup_tranche_usd,
+                low_watermark_usd=waystation_low_watermark_usd,
+                receipts_log_path=waystation_receipts_log_path,
+                transport=waystation_transport if waystation_transport is not None else transport,
+                rpc_transport=rpc_transport,
+                available_balance_getter=available_balance_getter,
+                reserve_floor_getter=reserve_floor_getter,
+                mode_getter=mode_getter,
+                cycle_id_getter=cycle_id_getter,
+                clock=clock,
+                vault_dir=x402_config.vault_dir if x402_config is not None else None,
+                holdout_dir=x402_config.holdout_dir if x402_config is not None else None,
+                observer_dir=x402_config.observer_dir if x402_config is not None else None,
+            )
+
+        ws_adapter = WaystationOpenAIAdapter(spec, waystation_client=ws_cli)
+        if clean_rail == "dual":
+            fb_url = (
+                x402_fallback_base_url
+                or (spec.base_url if provider in ("x402", "x402_openai") else None)
+                or DEFAULT_X402_OPENAI_BASE_URL
+            )
+            x402_spec = dc_replace(spec, provider="x402_openai", base_url=fb_url, api_key_env=None)
+            x402_ad = X402OpenAIAdapter(
+                x402_spec,
+                keystore_dir=keystore_dir,
+                x402_config=x402_config,
+                receipts_log_path=receipts_log_path,
+                transport=x402_transport if x402_transport is not None else transport,
+                available_balance_getter=available_balance_getter,
+                reserve_floor_getter=reserve_floor_getter,
+                cycle_id_getter=cycle_id_getter,
+                clock=clock,
+            )
+            return DualRailLLMAdapter(spec, waystation_adapter=ws_adapter, x402_adapter=x402_ad)
+        return ws_adapter
+
     if provider == "x402_anthropic":
         return X402AnthropicAdapter(
             spec,
             keystore_dir=keystore_dir,
             x402_config=x402_config,
             receipts_log_path=receipts_log_path,
-            transport=transport,
+            transport=x402_transport if x402_transport is not None else transport,
             available_balance_getter=available_balance_getter,
             reserve_floor_getter=reserve_floor_getter,
             cycle_id_getter=cycle_id_getter,
@@ -1452,7 +1525,7 @@ def build_llm_adapter(
             keystore_dir=keystore_dir,
             x402_config=x402_config,
             receipts_log_path=receipts_log_path,
-            transport=transport,
+            transport=x402_transport if x402_transport is not None else transport,
             available_balance_getter=available_balance_getter,
             reserve_floor_getter=reserve_floor_getter,
             cycle_id_getter=cycle_id_getter,
@@ -1478,3 +1551,11 @@ def build_llm_adapter(
             return OpenAICompatibleAdapter(gemini_spec, transport=transport)
         return OpenAICompatibleAdapter(spec, transport=transport)
     raise LLMAdapterError(f"Unsupported LLM provider '{spec.provider}' for model '{spec.model}'")
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("WaystationOpenAIAdapter", "DualRailLLMAdapter", "WaystationPaymentClient"):
+        import waystation.client as _ws_client
+
+        return getattr(_ws_client, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

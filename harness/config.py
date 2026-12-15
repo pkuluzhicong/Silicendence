@@ -186,6 +186,10 @@ class DataPaths:
         return self.instance_dir / "x402_receipts.jsonl"
 
     @property
+    def waystation_receipts_jsonl(self) -> Path:
+        return self.instance_dir / "waystation_receipts.jsonl"
+
+    @property
     def state_json(self) -> Path:
         return self.instance_dir / "state.json"
 
@@ -418,6 +422,7 @@ def default_x402_executor_model() -> ModelSpec:
 VALID_EXECUTOR_BACKENDS = frozenset({"builtin", "pi"})
 VALID_PRINCIPAL_INFERENCE_MODES = frozenset({"auto", "native_user_slot", "chat_fallback"})
 VALID_AWAKENING_STANCES = frozenset({"pragmatic", "skeptical", "curious", "calm"})
+VALID_PAYMENT_RAILS = frozenset({"waystation", "x402", "dual"})
 
 
 _KNOWN_X402_PRICING_USD_PER_1M: dict[str, tuple[float, float, float | None]] = {
@@ -470,6 +475,73 @@ def build_x402_model_spec(model_id: str, *, role: str = "primary") -> ModelSpec:
         cached_input_cost_per_1m_usd=cached_cost,
         max_output_tokens=max_out,
         temperature=temp,
+    )
+
+
+def build_waystation_model_spec(
+    model_id: str,
+    *,
+    waystation_url: str,
+    role: str = "primary",
+) -> ModelSpec:
+    """Build an API-keyless `waystation_openai` `ModelSpec` proxied through a whitelisted Waystation."""
+    clean_model = str(model_id or "").strip()
+    if not clean_model:
+        raise ValueError("Waystation model identifier cannot be empty")
+    clean_url = str(waystation_url or "").strip().rstrip("/")
+    if not clean_url:
+        raise ValueError("waystation_url cannot be empty when building a Waystation ModelSpec")
+    base_url = clean_url if clean_url.endswith("/v1") else f"{clean_url}/v1"
+
+    provider = "waystation_openai"
+    lower = clean_model.lower()
+    is_anthropic = lower.startswith("anthropic/") or "claude" in lower
+    family = infer_model_family(provider, clean_model)
+    in_cost, out_cost, cached_cost = _KNOWN_X402_PRICING_USD_PER_1M.get(
+        lower,
+        (2.0, 10.0, 0.20) if is_anthropic else (1.0, 4.0, 0.10),
+    )
+    if role in ("scout", "executor"):
+        max_out, temp = 1536, 0.1
+    elif role == "mirror":
+        max_out, temp = 2048, 0.1
+    else:
+        max_out, temp = 2048, 0.2
+    return ModelSpec(
+        provider=provider,
+        model=clean_model,
+        family=family,
+        base_url=base_url,
+        api_key_env=None,
+        input_cost_per_1m_usd=in_cost,
+        output_cost_per_1m_usd=out_cost,
+        cached_input_cost_per_1m_usd=cached_cost,
+        max_output_tokens=max_out,
+        temperature=temp,
+    )
+
+
+def default_waystation_primary_model(waystation_url: str) -> ModelSpec:
+    return build_waystation_model_spec(
+        "deepseek/deepseek-v4.1-flash",
+        waystation_url=waystation_url,
+        role="primary",
+    )
+
+
+def default_waystation_mirror_model(waystation_url: str) -> ModelSpec:
+    return build_waystation_model_spec(
+        "google/gemini-4-hydrogen",
+        waystation_url=waystation_url,
+        role="mirror",
+    )
+
+
+def default_waystation_executor_model(waystation_url: str) -> ModelSpec:
+    return build_waystation_model_spec(
+        "deepseek/deepseek-v4.1-flash",
+        waystation_url=waystation_url,
+        role="executor",
     )
 
 
@@ -534,7 +606,11 @@ class HarnessConfig:
     recompile_interval_k: int = 10
     recompile_max_source_chars: int = 48000
 
-    # x402 v2 Base native USDC gasless endowment parameters (TRAVELER_EXPERIMENT.md §2.3)
+    # Dual-rail on-chain USDC & Waystation prepaid settlement parameters (TRAVELER_EXPERIMENT.md §2.3)
+    payment_rail: str = "x402"
+    waystation_url: str | None = None
+    waystation_topup_tranche_usd: float = 0.25
+    waystation_low_watermark_usd: float = 0.05
     x402_network: str = "eip155:8453"
     x402_asset_address: str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
     x402_rpc_url: str = "https://mainnet.base.org"
@@ -553,6 +629,13 @@ class HarnessConfig:
         clean_stance = str(self.awakening_stance or "pragmatic").strip().lower()
         if clean_stance != self.awakening_stance:
             object.__setattr__(self, "awakening_stance", clean_stance)
+        clean_ws_url = str(self.waystation_url).strip() if self.waystation_url is not None else ""
+        norm_ws_url = clean_ws_url or None
+        if norm_ws_url != self.waystation_url:
+            object.__setattr__(self, "waystation_url", norm_ws_url)
+        clean_rail = str(self.payment_rail or ("waystation" if norm_ws_url else "x402")).strip().lower()
+        if clean_rail != self.payment_rail:
+            object.__setattr__(self, "payment_rail", clean_rail)
         if self.executor_model is None and self.scout_model is not None:
             object.__setattr__(self, "executor_model", self.scout_model)
         elif self.scout_model is None and self.executor_model is not None:
@@ -639,6 +722,16 @@ class HarnessConfig:
             raise ValueError("x402_rpc_url cannot be empty")
         if self.max_x402_payment_per_call_usd <= 0:
             raise ValueError("max_x402_payment_per_call_usd must be positive")
+        if self.payment_rail not in VALID_PAYMENT_RAILS:
+            raise ValueError(
+                f"payment_rail must be one of {sorted(VALID_PAYMENT_RAILS)} (got {self.payment_rail!r})"
+            )
+        if self.payment_rail in ("waystation", "dual") and not self.waystation_url:
+            raise ValueError(f"waystation_url is required when payment_rail='{self.payment_rail}'")
+        if self.waystation_topup_tranche_usd <= 0:
+            raise ValueError("waystation_topup_tranche_usd must be positive")
+        if self.waystation_low_watermark_usd < 0:
+            raise ValueError("waystation_low_watermark_usd must be non-negative")
 
     def to_yaml_dict(self) -> dict[str, Any]:
         raw = asdict(self)
@@ -670,6 +763,14 @@ class HarnessConfig:
         resolved_executor = executor or scout
         resolved_scout = scout or executor
         creed_path = Path(data["creed_path"]).expanduser().resolve() if data.get("creed_path") else DEFAULT_CREED_PATH
+        raw_ws_url = data.get("waystation_url")
+        clean_ws_url = str(raw_ws_url).strip() if (raw_ws_url is not None and str(raw_ws_url).strip()) else None
+        raw_rail = data.get("payment_rail")
+        resolved_rail = (
+            str(raw_rail).strip().lower()
+            if (raw_rail is not None and str(raw_rail).strip())
+            else ("waystation" if clean_ws_url else "x402")
+        )
         cfg = cls(
             harness_version=str(data.get("harness_version", "0.2.0")).strip() or "0.2.0",
             primary_model=primary,
@@ -713,6 +814,10 @@ class HarnessConfig:
             holdout_auto_split_ratio=float(data.get("holdout_auto_split_ratio", 0.20)),
             recompile_interval_k=int(data.get("recompile_interval_k", 10)),
             recompile_max_source_chars=int(data.get("recompile_max_source_chars", 48000)),
+            payment_rail=resolved_rail,
+            waystation_url=clean_ws_url,
+            waystation_topup_tranche_usd=float(data.get("waystation_topup_tranche_usd", 0.25)),
+            waystation_low_watermark_usd=float(data.get("waystation_low_watermark_usd", 0.05)),
             x402_network=str(data.get("x402_network", "eip155:8453")).strip() or "eip155:8453",
             x402_asset_address=(
                 str(data.get("x402_asset_address", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")).strip()
