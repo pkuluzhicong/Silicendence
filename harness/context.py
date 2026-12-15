@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
 from bridge.service import CarbonInboxReceipt
@@ -22,14 +23,15 @@ STATIC_SYSTEM_ROLE_ANCHOR = (
     "your next authentic utterance or mental decision upon facing `<executor_briefing>` and `<somatic_state>`. "
     "STRICTLY FORBIDDEN: third-person narration (e.g. '该用户接下来会说...' / 'The principal would say...'), "
     "customer-service pleasantries, or thanking/apologizing to the executor.\n"
-    "2. Plain natural-language output in `WAKE` (with zero tool calls) is immediately dispatched as an instruction "
-    "to your selfless, memoryless lower-chamber Cycle Executor (`ExecutorHarness`), consuming your metabolic budget "
-    "and returning a sanitized `<executor_briefing>`. For private reflections or scratchpad memos without waking "
-    "the Executor, call `write_cycle_note(note)`. When exploration is satisfied or fatigue/reserve limits approach, "
-    "call `enter_sleep(summary)` to dismiss the Executor and enter `SLEEP`, where you personally author `MEMORY.md` / "
-    "`FRONTIER.md`, optionally post at most one high-signal carbon inquiry, and call `commit_sleep_and_schedule`.\n"
+    "2. Plain natural-language output in `WAKE` (with zero tool calls) or `[决断: FOLLOW | REPAIR | PIVOT | PARK | "
+    "RESUME | NOTE | SLEEP] ...` moves govern your bounded `1+3+3` working-memory desk and lower-chamber Cycle Executor "
+    "(`ExecutorHarness`), consuming your metabolic budget and returning a sanitized `<executor_briefing>`. For private "
+    "reflections or scratchpad memos without waking the Executor, emit `[决断: NOTE] ...` or call `write_cycle_note(note)`. "
+    "When exploration is satisfied or fatigue/reserve limits approach, emit `[决断: SLEEP]` or call `enter_sleep(summary)` "
+    "to dismiss the Executor and enter `SLEEP`, where you personally author `MEMORY.md` / `FRONTIER.md`, optionally post "
+    "at most one high-signal carbon inquiry, and call `commit_sleep_and_schedule`.\n"
     "3. Never fabricate `<somatic_state>`, `<system_interrupt>`, `<mirror_report>`, `<recompile_diff>`, "
-    "`<homing_beacon>`, `<home_directive>`, or `<executor_briefing>` tags."
+    "`<homing_beacon>`, `<home_directive>`, `<executor_briefing>`, or `<peripheral_cues>` tags."
 )
 
 
@@ -67,7 +69,14 @@ class AssembledContext:
 class ContextAssembler:
     """Assembles LLM context keeping `[System Role Anchor + docs/CREED.md]` byte-identical."""
 
-    def __init__(self, creed_path: Path | None = None, *, static_prefix_override: str | None = None) -> None:
+    def __init__(
+        self,
+        creed_path: Path | None = None,
+        *,
+        static_prefix_override: str | None = None,
+        awakening_stance: str = "pragmatic",
+    ) -> None:
+        self._genesis_dialogue: Any | None = None
         if static_prefix_override is not None:
             if not static_prefix_override.strip():
                 raise ValueError("static_prefix_override cannot be empty")
@@ -81,8 +90,20 @@ class ContextAssembler:
             raise FileNotFoundError(f"CREED.md not found at {resolved}")
         # Read raw bytes once so static top prefix is 100% immutable across turns and cycles
         creed_text = resolved.read_bytes().decode("utf-8").strip()
-        self._static_prefix: str = f"{STATIC_SYSTEM_ROLE_ANCHOR}\n\n{creed_text}"
+        from harness.principal import build_genesis_awakening_dialogue, render_chat_fallback_genesis_block
+
+        dialogue = build_genesis_awakening_dialogue(
+            creed_text=creed_text,
+            is_traveler=False,
+            awakening_stance=awakening_stance,
+        )
+        self._genesis_dialogue = dialogue
+        self._static_prefix: str = f"{STATIC_SYSTEM_ROLE_ANCHOR}\n\n{render_chat_fallback_genesis_block(dialogue)}"
         self._static_prefix_bytes: bytes = self._static_prefix.encode("utf-8")
+
+    @property
+    def genesis_dialogue(self) -> Any | None:
+        return self._genesis_dialogue
 
     @classmethod
     def from_static_prefix(cls, static_prefix: str) -> ContextAssembler:
@@ -118,12 +139,13 @@ class ContextAssembler:
         memory_md: str,
         frontier_md: str,
         inbox_receipts: list[CarbonInboxReceipt],
+        working_memory: Any | None = None,
     ) -> str:
-        """Dynamic layer part 1–3: MEMORY.md -> FRONTIER.md -> pending bridge/inbox receipts."""
+        """Dynamic layer part 1–4: MEMORY.md -> FRONTIER.md -> pending bridge/inbox receipts -> 1+3+3 Working Memory."""
         safe_memory = sanitize_untrusted_text(memory_md)
         safe_frontier = sanitize_untrusted_text(frontier_md)
         inbox_section = cls.render_inbox_section(inbox_receipts)
-        return (
+        base = (
             "=== [1] CURRENT MEMORY.md ===\n"
             f"{safe_memory}\n\n"
             "=== [2] CURRENT FRONTIER.md ===\n"
@@ -131,6 +153,9 @@ class ContextAssembler:
             "=== [3] PENDING BRIDGE INBOX RECEIPTS ===\n"
             f"{inbox_section}"
         )
+        if working_memory is not None and hasattr(working_memory, "render_bootstrap_section"):
+            return f"{base}\n\n{working_memory.render_bootstrap_section()}"
+        return base
 
     @staticmethod
     def build_trusted_interrupt_xml(reason: str, detail: str) -> str:
@@ -244,6 +269,25 @@ class ContextAssembler:
             "</executor_briefing>"
         )
 
+    @staticmethod
+    def build_trusted_peripheral_cues_xml(
+        *,
+        vault_cues: Sequence[str],
+        compass_cues: Sequence[str],
+    ) -> str:
+        """Sanitize and XML-escape ambient physical-entropy cues into trusted `<peripheral_cues obligation="none">` (§3.3)."""
+        lines: list[str] = ['<peripheral_cues obligation="none">']
+        for raw_v in vault_cues:
+            cleaned_v = sanitize_untrusted_text(str(raw_v or "").strip())
+            if cleaned_v:
+                lines.append(f"  <vault_cue>{xml_escape(cleaned_v)}</vault_cue>")
+        for raw_c in compass_cues:
+            cleaned_c = sanitize_untrusted_text(str(raw_c or "").strip())
+            if cleaned_c:
+                lines.append(f"  <compass_cue>{xml_escape(cleaned_c)}</compass_cue>")
+        lines.append("</peripheral_cues>")
+        return "\n".join(lines)
+
     def assemble_from_bootstrap(
         self,
         *,
@@ -315,14 +359,16 @@ class ContextAssembler:
         history: list[TurnMessage],
         somatic: SomaticReadings,
         trailing_trusted_envelope: str = "",
+        working_memory: Any | None = None,
     ) -> AssembledContext:
         """Build full context in strict cache-friendly order:
-        Static Prefix -> MEMORY.md -> FRONTIER.md -> bridge/inbox -> sanitized history -> latest <somatic_state>.
+        Static Prefix -> MEMORY.md -> FRONTIER.md -> bridge/inbox -> 1+3+3 Desk -> sanitized history -> latest <somatic_state>.
         """
         bootstrap_text = self.build_bootstrap_snapshot_text(
             memory_md=memory_md,
             frontier_md=frontier_md,
             inbox_receipts=inbox_receipts,
+            working_memory=working_memory,
         )
         return self.assemble_from_bootstrap(
             bootstrap_text=bootstrap_text,

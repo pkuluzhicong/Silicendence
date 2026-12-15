@@ -416,6 +416,8 @@ def default_x402_executor_model() -> ModelSpec:
 
 
 VALID_EXECUTOR_BACKENDS = frozenset({"builtin", "pi"})
+VALID_PRINCIPAL_INFERENCE_MODES = frozenset({"auto", "native_user_slot", "chat_fallback"})
+VALID_AWAKENING_STANCES = frozenset({"pragmatic", "skeptical", "curious", "calm"})
 
 
 _KNOWN_X402_PRICING_USD_PER_1M: dict[str, tuple[float, float, float | None]] = {
@@ -485,6 +487,11 @@ class HarnessConfig:
     # Bicameral Mind & pluggable dual-harness parameters (ARCHITECTURE.md §3.3 & TRAVELER_EXPERIMENT.md §2.5)
     bicameral_wake_mode: bool = True
     executor_backend: str = "builtin"
+    principal_inference_mode: str = "auto"
+    awakening_stance: str = "pragmatic"
+    stopping_hazard_step_growth: float = 0.55
+    stopping_hazard_no_gap_bonus: float = 0.75
+    enable_peripheral_cues: bool = True
     principal_wake_max_tokens: int = 600
     max_consecutive_idle_wake_ticks: int = 2
     max_cycle_note_chars: int = 360
@@ -540,6 +547,12 @@ class HarnessConfig:
         clean_backend = str(self.executor_backend or "builtin").strip().lower()
         if clean_backend != self.executor_backend:
             object.__setattr__(self, "executor_backend", clean_backend)
+        clean_inf_mode = str(self.principal_inference_mode or "auto").strip().lower()
+        if clean_inf_mode != self.principal_inference_mode:
+            object.__setattr__(self, "principal_inference_mode", clean_inf_mode)
+        clean_stance = str(self.awakening_stance or "pragmatic").strip().lower()
+        if clean_stance != self.awakening_stance:
+            object.__setattr__(self, "awakening_stance", clean_stance)
         if self.executor_model is None and self.scout_model is not None:
             object.__setattr__(self, "executor_model", self.scout_model)
         elif self.scout_model is None and self.executor_model is not None:
@@ -566,6 +579,20 @@ class HarnessConfig:
             raise ValueError(
                 f"executor_backend must be one of {sorted(VALID_EXECUTOR_BACKENDS)} (got {self.executor_backend!r})"
             )
+        if self.principal_inference_mode not in VALID_PRINCIPAL_INFERENCE_MODES:
+            raise ValueError(
+                f"principal_inference_mode must be one of {sorted(VALID_PRINCIPAL_INFERENCE_MODES)} "
+                f"(got {self.principal_inference_mode!r})"
+            )
+        if self.awakening_stance not in VALID_AWAKENING_STANCES:
+            raise ValueError(
+                f"awakening_stance must be one of {sorted(VALID_AWAKENING_STANCES)} "
+                f"(got {self.awakening_stance!r})"
+            )
+        if self.stopping_hazard_step_growth < 0.0:
+            raise ValueError("stopping_hazard_step_growth must be >= 0.0")
+        if self.stopping_hazard_no_gap_bonus < 0.0:
+            raise ValueError("stopping_hazard_no_gap_bonus must be >= 0.0")
         if self.principal_wake_max_tokens <= 0:
             raise ValueError("principal_wake_max_tokens must be positive")
         if self.max_consecutive_idle_wake_ticks < 1:
@@ -652,6 +679,11 @@ class HarnessConfig:
             allow_same_model_family=bool(data.get("allow_same_model_family", False)),
             bicameral_wake_mode=bool(data.get("bicameral_wake_mode", True)),
             executor_backend=str(data.get("executor_backend", "builtin")).strip().lower() or "builtin",
+            principal_inference_mode=str(data.get("principal_inference_mode", "auto")).strip().lower() or "auto",
+            awakening_stance=str(data.get("awakening_stance", "pragmatic")).strip().lower() or "pragmatic",
+            stopping_hazard_step_growth=float(data.get("stopping_hazard_step_growth", 0.55)),
+            stopping_hazard_no_gap_bonus=float(data.get("stopping_hazard_no_gap_bonus", 0.75)),
+            enable_peripheral_cues=bool(data.get("enable_peripheral_cues", True)),
             principal_wake_max_tokens=int(data.get("principal_wake_max_tokens", 600)),
             max_consecutive_idle_wake_ticks=int(data.get("max_consecutive_idle_wake_ticks", 2)),
             max_cycle_note_chars=int(data.get("max_cycle_note_chars", 360)),

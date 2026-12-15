@@ -497,6 +497,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Lower-chamber Executor backend ('builtin' in-process ReAct or 'pi' sandboxed agent; default: builtin).",
     )
     t_init_p.add_argument(
+        "--principal-mode",
+        dest="principal_mode",
+        default=None,
+        choices=["auto", "native_user_slot", "chat_fallback"],
+        help=(
+            "Upper-chamber Principal WAKE inference mode ('auto' | 'native_user_slot' | 'chat_fallback'; "
+            "default: auto)."
+        ),
+    )
+    t_init_p.add_argument(
+        "--awakening-stance",
+        dest="awakening_stance",
+        default=None,
+        choices=["pragmatic", "skeptical", "curious", "calm"],
+        help="Fallback Genesis cyber-awakening reaction stance when no P01..P08 prototype is bound (default: pragmatic).",
+    )
+    t_init_p.add_argument(
         "--executor-model",
         dest="executor_model",
         default=None,
@@ -1264,6 +1281,8 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             scout_model_override=args.scout_model,
             executor_model_override=args.executor_model,
             executor_backend=args.executor_backend,
+            principal_inference_mode=args.principal_mode,
+            awakening_stance=args.awakening_stance,
             initial_wakeup_utc=args.wake_at,
             seed_genesis_pack=not bool(args.no_seed_pack),
             temperament_override=args.temperament,

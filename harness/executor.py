@@ -340,6 +340,10 @@ class ExecutorHarness(ABC):
         """Execute a single Principal natural-language instruction within the current WAKE session."""
 
     @abstractmethod
+    async def reset_tab(self) -> None:
+        """Clear or rotate intra-cycle topic tab context upon `PIVOT` / `RESUME` without tearing down staging vault."""
+
+    @abstractmethod
     async def close_cycle(self) -> None:
         """Unconditionally destroy all intra-cycle Executor memory and temporary resources on SLEEP/exit."""
 
@@ -383,14 +387,25 @@ class BuiltinExecutorHarness(ExecutorHarness):
         self.max_homecoming_chars = max(256, int(max_homecoming_chars))
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._messages: list[TurnMessage] = []
+        self._tab_index: int = 0
+
+    @property
+    def tab_index(self) -> int:
+        """Current intra-cycle topic tab counter (incremented on each `reset_tab()`)."""
+        return self._tab_index
 
     @property
     def session_messages(self) -> tuple[TurnMessage, ...]:
-        """Read-only view of intra-cycle Executor session history (empty after `close_cycle()`)."""
+        """Read-only view of intra-cycle Executor session history (empty after `reset_tab()` or `close_cycle()`)."""
         return tuple(self._messages)
+
+    async def reset_tab(self) -> None:
+        self._messages.clear()
+        self._tab_index += 1
 
     async def close_cycle(self) -> None:
         self._messages.clear()
+        self._tab_index = 0
 
     def _now(self) -> datetime:
         dt = self._clock()
@@ -1119,6 +1134,12 @@ class PiSubprocessExecutorHarness(ExecutorHarness):
         self.pi_timeout_s = float(config.pi_timeout_s)
         self.max_briefing_chars = max(64, int(config.executor_max_briefing_chars))
         self._staging_dir: Path | None = None
+        self._tab_index: int = 0
+
+    @property
+    def tab_index(self) -> int:
+        """Current intra-cycle topic tab counter (incremented on each `reset_tab()`)."""
+        return self._tab_index
 
     @property
     def staging_dir(self) -> Path | None:
@@ -1129,7 +1150,10 @@ class PiSubprocessExecutorHarness(ExecutorHarness):
     def session_file(self) -> Path | None:
         if self._staging_dir is None:
             return None
-        return self._staging_dir / ".pi-cycle-session.jsonl"
+        return self._staging_dir / f".pi-cycle-session-tab-{self._tab_index}.jsonl"
+
+    async def reset_tab(self) -> None:
+        self._tab_index += 1
 
     def _now(self) -> datetime:
         dt = self._clock()
@@ -1291,6 +1315,7 @@ class PiSubprocessExecutorHarness(ExecutorHarness):
     async def close_cycle(self) -> None:
         stage = self._staging_dir
         self._staging_dir = None
+        self._tab_index = 0
         if stage is None or not stage.exists():
             return
 
@@ -1358,7 +1383,7 @@ class PiSubprocessExecutorHarness(ExecutorHarness):
             )
 
         staging_dir = await self._ensure_staging_dir()
-        session_path = staging_dir / ".pi-cycle-session.jsonl"
+        session_path = staging_dir / f".pi-cycle-session-tab-{self._tab_index}.jsonl"
         clean_env = self._build_sanitized_env(staging_dir)
 
         cmd = [
