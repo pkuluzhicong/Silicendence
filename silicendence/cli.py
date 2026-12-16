@@ -549,6 +549,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Lower-chamber Executor backend ('builtin' in-process ReAct or 'pi' sandboxed agent; default: builtin).",
     )
     t_init_p.add_argument(
+        "--executor-reasoning",
+        dest="executor_reasoning",
+        default=None,
+        choices=["disabled", "low", "auto"],
+        help=(
+            "Lower-chamber Executor System-1 reasoning budget mode "
+            "('disabled' | 'low' | 'auto'; default: disabled)."
+        ),
+    )
+    t_init_p.add_argument(
         "--principal-mode",
         dest="principal_mode",
         default=None,
@@ -1504,6 +1514,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             scout_model_override=args.scout_model,
             executor_model_override=args.executor_model,
             executor_backend=args.executor_backend,
+            executor_reasoning_mode=args.executor_reasoning,
             principal_inference_mode=args.principal_mode,
             awakening_stance=args.awakening_stance,
             initial_wakeup_utc=args.wake_at,

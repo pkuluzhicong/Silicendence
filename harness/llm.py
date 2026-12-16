@@ -28,6 +28,7 @@ from harness.x402 import (
 logger = logging.getLogger("silicendence.llm")
 
 VALID_TOOL_CHOICES = frozenset({"auto", "required", "none"})
+VALID_REASONING_EFFORTS = frozenset({"disabled", "none", "low", "medium", "high", "auto"})
 
 
 def _mentions_parallel_tool_param(error_text: str) -> bool:
@@ -53,6 +54,11 @@ def _mentions_logprobs_param(error_text: str) -> bool:
 def _mentions_presence_penalty_param(error_text: str) -> bool:
     lower = (error_text or "").lower()
     return "presence_penalty" in lower or "presence penalty" in lower
+
+
+def _mentions_reasoning_param(error_text: str) -> bool:
+    lower = (error_text or "").lower()
+    return "reasoning" in lower or "reasoning_effort" in lower
 
 
 def _mentions_raw_endpoint_unsupported(error_text: str) -> bool:
@@ -162,12 +168,25 @@ class LLMRequest:
     temperature: float = 0.2
     tool_choice: str = "auto"
     allow_parallel_tool_calls: bool = True
+    reasoning_effort: str | None = None
 
     def __post_init__(self) -> None:
         if self.tool_choice not in VALID_TOOL_CHOICES:
             raise ValueError(
                 f"Unsupported tool_choice {self.tool_choice!r}; expected one of {sorted(VALID_TOOL_CHOICES)}"
             )
+        if self.reasoning_effort is not None:
+            clean_re = str(self.reasoning_effort).strip().lower()
+            if not clean_re:
+                object.__setattr__(self, "reasoning_effort", None)
+            else:
+                if clean_re not in VALID_REASONING_EFFORTS:
+                    raise ValueError(
+                        f"Unsupported reasoning_effort {self.reasoning_effort!r}; "
+                        f"expected one of {sorted(VALID_REASONING_EFFORTS)} or None"
+                    )
+                if clean_re != self.reasoning_effort:
+                    object.__setattr__(self, "reasoning_effort", clean_re)
 
     @property
     def system_prompt_bytes(self) -> bytes:
@@ -282,6 +301,7 @@ class OpenAICompatibleAdapter(LLMAdapter):
         self._transport = transport
         self._unsupported_parallel_tool_calls: bool = False
         self._unsupported_tool_choice: bool = False
+        self._reasoning_unsupported: bool = False
         self._raw_completion_unsupported: bool = False
         self._unsupported_raw_logprobs: bool = False
         self._unsupported_raw_presence_penalty: bool = False
@@ -360,6 +380,12 @@ class OpenAICompatibleAdapter(LLMAdapter):
                 payload["tool_choice"] = request.tool_choice
             if not request.allow_parallel_tool_calls and not self._unsupported_parallel_tool_calls:
                 payload["parallel_tool_calls"] = False
+        if request.reasoning_effort and not self._reasoning_unsupported:
+            eff = request.reasoning_effort
+            if eff in ("disabled", "none"):
+                payload["reasoning"] = {"enabled": False}
+            elif eff in ("low", "medium", "high"):
+                payload["reasoning"] = {"effort": eff}
         return payload
 
     def _degrade_from_http_400(self, error_text: str, sent_payload: dict[str, Any]) -> bool:
@@ -378,13 +404,22 @@ class OpenAICompatibleAdapter(LLMAdapter):
         ):
             self._unsupported_tool_choice = True
             degraded = True
+        if (
+            "reasoning" in sent_payload
+            and not self._reasoning_unsupported
+            and _mentions_reasoning_param(error_text)
+        ):
+            self._reasoning_unsupported = True
+            degraded = True
         if degraded:
             logger.warning(
-                "OpenAI-compatible endpoint (%s) returned HTTP 400 on tool control field(s); "
-                "caching capability fallback (unsupported_parallel_tool_calls=%s, unsupported_tool_choice=%s).",
+                "OpenAI-compatible endpoint (%s) returned HTTP 400/422 on optional control field(s); "
+                "caching capability fallback (unsupported_parallel_tool_calls=%s, unsupported_tool_choice=%s, "
+                "reasoning_unsupported=%s).",
                 self.spec.model,
                 self._unsupported_parallel_tool_calls,
                 self._unsupported_tool_choice,
+                self._reasoning_unsupported,
             )
         return degraded
 
@@ -445,7 +480,7 @@ class OpenAICompatibleAdapter(LLMAdapter):
 
         async with httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport) as client:
             resp = await client.post(url, headers=headers, json=payload)
-            while resp.status_code == 400 and self._degrade_from_http_400(resp.text, payload):
+            while resp.status_code in (400, 422) and self._degrade_from_http_400(resp.text, payload):
                 payload = self.build_payload(request)
                 resp = await client.post(url, headers=headers, json=payload)
         if resp.status_code >= 400:
@@ -767,7 +802,7 @@ class AnthropicMessagesAdapter(LLMAdapter):
 
         async with httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport) as client:
             resp = await client.post(url, headers=headers, json=payload)
-            while resp.status_code == 400 and self._degrade_from_http_400(resp.text, payload):
+            while resp.status_code in (400, 422) and self._degrade_from_http_400(resp.text, payload):
                 payload = self.build_payload(request)
                 resp = await client.post(url, headers=headers, json=payload)
         if resp.status_code >= 400:
@@ -820,7 +855,7 @@ class X402OpenAIAdapter(OpenAICompatibleAdapter):
                 break
             except X402Error as exc:
                 if (
-                    exc.status_code == 400
+                    exc.status_code in (400, 422)
                     and not exc.paid_attempted
                     and self._degrade_from_http_400(exc.response_text or str(exc), payload)
                 ):
@@ -906,7 +941,7 @@ class X402AnthropicAdapter(AnthropicMessagesAdapter):
                 break
             except X402Error as exc:
                 if (
-                    exc.status_code == 400
+                    exc.status_code in (400, 422)
                     and not exc.paid_attempted
                     and self._degrade_from_http_400(exc.response_text or str(exc), payload)
                 ):

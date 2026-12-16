@@ -511,6 +511,11 @@ class BuiltinExecutorHarness(ExecutorHarness):
             )
             offered_tools: tuple[ToolSpec, ...] = () if is_final_synthesis else EXECUTOR_TOOLS
 
+            eff_reasoning = (
+                None
+                if self.config.executor_reasoning_mode == "auto"
+                else self.config.executor_reasoning_mode
+            )
             req = LLMRequest(
                 system_prompt=EXECUTOR_SYSTEM_PROMPT,
                 messages=tuple(self._messages),
@@ -519,6 +524,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 temperature=self.executor_adapter.spec.temperature,
                 tool_choice="auto",
                 allow_parallel_tool_calls=True,
+                reasoning_effort=eff_reasoning,
             )
 
             prev_seq = int(getattr(x402_cli, "settlement_seq", 0)) if x402_cli is not None else 0
@@ -960,6 +966,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     "redirects_followed": int(res.get("redirects_followed", 0)),
                     "status_code": status_code,
                     "content_type": sanitize_untrusted_text(str(res.get("content_type") or "text/plain")),
+                    "format_detected": sanitize_untrusted_text(str(res.get("format_detected") or "text")),
                     "truncated": char_truncated,
                     "text": clipped_text,
                 },
