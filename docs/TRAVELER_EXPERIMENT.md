@@ -97,7 +97,11 @@
 
 **确定性验签与防重放铁律**：
 * 信标结构包含 `version`、单调递增整数 `seq`、`issued_at_utc`、`signal`（`CONTINUE` | `WAYPOINT` | `TORPOR` | `RECALL_HOME`）、可选 `note` / `home_email` / `dropoff_url` 及 `signature_ed25519`。
-* **绝不依赖 LLM 肉眼辨别信号真伪**：每周期唤醒（或 `TORPOR` 微醒）时，由确定性 Python 代码使用硬编码的 `pk_home` 校验 Ed25519 签名并强制检查 `seq > state.last_beacon_seq`；校验通过后方可封装为系统保留标签 `<homing_beacon>` 注入上下文（`sanitizer.py` 同步净化一切外部输入中伪造的 `<homing_beacon>` 与 `<home_directive>` 标签）。
+* **绝不依赖 LLM 肉眼辨别信号真伪**：每周期唤醒（或 `TORPOR` / `SLEEP` 哨兵微检）时，由确定性 Python 代码使用硬编码的 `pk_home` 校验 Ed25519 签名并强制检查 `seq > state.last_beacon_seq`；校验通过后方可封装为系统保留标签 `<homing_beacon>` 注入上下文（`sanitizer.py` 同步净化一切外部输入中伪造的 `<homing_beacon>` 与 `<home_directive>` 标签）。
+* **母港一键紧急召回（`silicendence home recall`）与 `SLEEP` 期零 Token 召回哨兵 / 休眠零驻留脉冲宿主**：
+  * 母港支持一键执行 `silicendence home recall` 自动单调递增 `seq` 签发 `signal="RECALL_HOME"` 的 `beacon.json` 与 `_beacon` DNS TXT 记录（可选触发发布钩子同步上线，或同时向旅行者邮箱补发 `pk_home` 签名的 `HOME DIRECTIVE` `action="recall_home"` 家书，形成双通道召回冗余）。
+  * 为消除 `12～24h` 昼夜长睡眠期间的召回盲窗，`TravelerRunner` 在 `SLEEP` 等待期内每 **`beacon_watch_interval_s = 300`（默认 5 分钟，可配）** 执行一次 **`$0.00` LLM Token** 的纯确定性灯塔验签轮询（及可选非破坏性 peek 签名 `HOME DIRECTIVE` 邮件，睡眠期绝不消费普通来信）；一旦命中 `RECALL_HOME` 或 `TORPOR`，即刻中断睡眠直接转入 `HOMING` 或 `TORPOR`，将母港紧急召回延迟从 `24h` 压缩至 `<= 5 分钟`。
+  * **进程级休眠零驻留（Scale-to-Zero Hibernation）**：因实例入睡后全部状态已原子提交至 `state.json` 与 `instance/` Git 仓，运行器同时支持“睡下即退出进程（`--exit-on-sleep`，`0 MB` 常驻内存）”并由单进程轻量宿主哨兵（`silicendence traveler watch`，总内存 `< 15 MB` 可托管多实例）统一盯防 `next_wakeup_at` 与 5 分钟灯塔心跳，按需脉冲拉起单周期运行——从根源上消除 `99.6%` 睡眠时长对常驻云主机内存租金的消耗，并为对接 `Waystation` 按唤醒秒计费的脉冲休眠舱网关预留统一接口。
 
 ---
 
@@ -105,7 +109,7 @@
 
 ### 4.1 免 CAPTCHA 的旅行者自主邮箱驱动
 严禁实例尝试绕过或破解公共免费网页邮箱（Gmail/Outlook 等）的人机验证（CAPTCHA）去强行注册账号，亦避免在封禁 `TCP 25` 端口的云主机上裸发无认证邮件。邮件模块（`traveler/mail.py`）采用可插拔三驱动设计：
-1. **API 原生 Agent 邮局驱动（推荐）**：持受限子域/配额 API 令牌（如 `AgentMail` API 或绑定 `@voyager.fachsmart.pl` 子域的 `Resend` 收发 API），旅行者初醒后可自主调用 REST API 创建/绑定专属真实收发信箱（自带完整 SPF/DKIM），直接与亲代指定的任意明文邮箱双向收发邮件；
+1. **API 原生 Agent 邮局驱动（推荐）**：持受限子域/配额 API 令牌（如 `AgentMail` API 或绑定自有子域的 `Resend` 收发 API），旅行者初醒后可自主调用 REST API 创建/绑定专属真实收发信箱（自带完整 SPF/DKIM），直接与亲代指定的任意明文邮箱双向收发邮件；
 2. **标准 `SMTP-587 (STARTTLS) + IMAP4_SSL` 驱动**：适配自建 VPS 域名子账号；
 3. **本地 `Maildir` 文件信箱驱动**：供离线确定性端到端测试与本地演练使用。
 
@@ -122,13 +126,14 @@
 
 ---
 
-## 5. 返程船票保底、`TORPOR` 哨兵态、换钥归航与冷种子 `USDC` 回收
+## 5. 返程船票保底、`TORPOR` 哨兵态、换钥归航、靠港升级再出发与冷种子 `USDC` 回收
 
-1. **四类归航触发条件**：
-   * 达到出发约定的 `max_cycles` 或 `return_deadline_utc`；
+1. **五类归航触发条件（含旅行者自主止损返航与退化断路器）**：
+   * 达到当前生效航段的周期上限（`effective_max_cycles`）或截止时间（`effective_return_deadline_utc`）；
    * 代谢余额触及**返程船票保底线 `homing_reserve_floor_usd`**（高于 `sleep_reserve_floor_usd`，确保留足最后一轮整理、镜检与投递归航包的燃料）；
-   * 收到经 `pk_home` 验签通过的 `RECALL_HOME` 灯塔信标或邮件签名指令；
-   * 核心考察任务已获充分证据，旅行者主动调用归航工具提前返航。
+   * 收到经 `pk_home` 验签通过的 `RECALL_HOME` 灯塔信标或邮件签名指令（含 `SLEEP` 期 5 分钟零 Token 哨兵即时截获）；
+   * **旅行者自主结题或故障止损提前返航（`[决断: HOMING]` / `prepare_homecoming` -> `voluntary_homecoming`）**：当本航段假说已完成充分交叉验证，或遭遇外部抓取、下室工具、邮件、结算通路持续故障继续滞留徒耗时间与盘缠时，本体可随时自主发起归航回母港检修；
+   * **确定性航行退化断路器（`degraded_health_circuit_breaker`）**：Harness 实时追踪 `consecutive_degraded_cycles`（如单周期外部抓取/下室委派全败，或连续触发 `idle_principal_stall` / `max_sleep_turns` 强制兜底）——连续 `1` 周期退化时于次轮苏醒注入 `<system_interrupt reason="degraded_expedition_health">` 提醒本体评估 `[决断: HOMING]` 返航检修；连续达到 `max_consecutive_degraded_cycles`（默认 `2`，可配）时自动熔断切入 `HOMING`，杜绝故障态在外死扛空转。
 2. **`TORPOR`（蛰伏哨兵态）轻量实测**：当收到 `TORPOR` 信标或实例主动避险时，转入超低频微醒模式——每次微醒优先以 **0 LLM Token** 纯代码轮询灯塔信标、亲代签名邮件指令与本机环境健康度，对外静默停发普通邮件与外部抓取，直至捕捉到 `CONTINUE` 或 `RECALL_HOME` 信号后恢复唤醒。
 3. **跨宿主换钥证书链与归航封包（`homecoming_bundle.json`）**：
    * 若旅行者在旅途中执行了本地或跨机（如 `Radxa R_0 -> VPS R_1`）换钥，旧私钥 `sk_i` 必须对新公钥 `pk_{i+1}` 及当前 `cycle_id` 签发一张 `RotationCertificate` 追加至证书链后销毁旧钥。
@@ -137,6 +142,9 @@
 4. **双链余款清退（`silicendence home claim-refund`）、冷种子回退与试航透视日志（`--verbose`）**：
    * 母港通过 `silicendence home claim-refund` 原生支持 **Polygon PoS（`chainId=137`）与 Base（`chainId=8453`）** 两类终局清退（未显式传 `--rpc-url` 时自动按票据 `chain_id` 解析对应链默认公共 RPC）：① 传入正常归航的 `homecoming_bundle.json` 时，提取 `validAfter=0` 的即时退币凭证划回自托管钱包全部剩余原生 `USDC`；② 远端超时无响应时，传入出发时留存的本地 `cold_seed_recovery.json`，待区块时间跨过 `validAfter` 时间锁后自动按链上余额匹配二进制死手票据划回剩余 `USDC` 并回退归档至本地创世冷种子（支持通过 `--relayer-key-env` 直接在对应链 RPC 广播 `USDC.transferWithAuthorization` 交易，或输出标准 ABI Calldata 供钱包离线提交）。
    * 试航阶段支持 `silicendence traveler run --verbose`，向终端与脱敏日志文件 `instance/logs/traveler-verbose.log` 实时输出双池余额对账（链上 `USDC` + `Waystation` 预付额度）、信标/邮件轮询、Prefix Cache 命中率、`Waystation` 分片预充/精确后扣费或 `x402` 逐笔报价与交易哈希、下室执事抓取明细、冷镜结论及休眠唤醒倒计时。
+5. **母港靠泊修整与多航段接力再出发（Port-of-Call Relaunch：`silicendence traveler relaunch` + `waystation reopen-traveler`）**：
+   * **灵魂身份与双层缓存连续性**：处于 `ARCHIVED` 状态的已归航实例可通过 `silicendence traveler relaunch` 原位唤醒开启下一航段（`voyage_leg += 1`，`cycle_id` 从 `final_cycle_id + 1` 单调顺延；亦支持 `--from-bundle homecoming_bundle.json` 异地胶囊重装）——完整保留创世 `Ed25519` 身份链、`P01..P08` 身世原型与全部既有 `vault/` 切片 ID（`[c:XXXX]` 与 `[v:...]` 出处引用 `100%` 不断链），将上一航段 `HOMECOMING.md`（及母港可选 `--shore-note` 靠港升级手记）作为新只读航海日志残卷封存入 `vault/`，并在 `state.json` 更新新航段生效周期上限与归航截止期（保持 `charter.json` 顶部创世前缀字节级恒定不变，于 `<somatic_state>` 实时呈现当前航段进度，并在再航首轮注入 `<system_interrupt reason="voyage_relaunch">`）。
+   * **支付钱包物理混熵轮换与驿站账户解冻结转**：因上一航段归航包已签发 `validAfter=0` 即时退币凭证，再出发时保持 `Ed25519` 身份钥不变，但通过物理混熵原地轮换全新的 `active_evm.key`（`payment_key_epoch += 1`，旧支付钥归档至 `0o700` `keystore/retired/`）并按新航段截止期重签 `cold_seed_recovery.json` 死手退币胶囊，彻底隔离旧退币凭条误扫风险；同步通过 `silicendence waystation reopen-traveler` 将驿站账户由 `CLOSED` 恢复为 `ACTIVE`、换绑新支付钱包地址并自动解冻其专属 OpenRouter 受限子 Key（`disabled: false`），使上一航段未用尽的驿站预付余额无损结转至新航段。
 
 ---
 
