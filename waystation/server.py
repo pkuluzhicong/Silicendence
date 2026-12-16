@@ -27,6 +27,7 @@ import httpx
 
 from harness.config import _KNOWN_X402_PRICING_USD_PER_1M
 from harness.git_repo import format_utc_iso
+from harness.llm import _mentions_reasoning_param
 from harness.signer import secure_zero_buffer
 from harness.x402 import (
     DEFAULT_BASE_RPC_URL,
@@ -498,6 +499,7 @@ class WaystationApp:
         self._upstream_timeout_s = float(upstream_timeout_s)
         self.max_body_bytes = max(1024, int(max_body_bytes))
         self._traveler_key_locks: dict[str, asyncio.Lock] = {}
+        self._completions_reasoning_unsupported_models: set[str] = set()
 
     def _now(self) -> datetime:
         dt = self._clock()
@@ -1081,6 +1083,7 @@ class WaystationApp:
         else:
             upstream_payload["usage"] = {"include": True}
 
+        server_injected_reasoning = False
         if endpoint == "/v1/completions" and "openrouter.ai" in self.openrouter_base_url.lower():
             raw_lp = upstream_payload.get("logprobs")
             if isinstance(raw_lp, int) and not isinstance(raw_lp, bool):
@@ -1095,7 +1098,12 @@ class WaystationApp:
                     upstream_payload["provider"] = {**prov_obj, "require_parameters": True}
                 elif prov_obj is None:
                     upstream_payload["provider"] = {"require_parameters": True}
-            upstream_payload.setdefault("reasoning", {"enabled": False})
+            if (
+                "reasoning" not in upstream_payload
+                and requested_model.lower() not in self._completions_reasoning_unsupported_models
+            ):
+                upstream_payload["reasoning"] = {"enabled": False}
+                server_injected_reasoning = True
 
         upstream_suffix = "/completions" if endpoint == "/v1/completions" else "/chat/completions"
         upstream_url = f"{self.openrouter_base_url}{upstream_suffix}"
@@ -1114,6 +1122,18 @@ class WaystationApp:
                     headers=upstream_headers,
                     json=upstream_payload,
                 )
+                if (
+                    server_injected_reasoning
+                    and up_resp.status_code in (400, 422)
+                    and _mentions_reasoning_param(up_resp.text)
+                ):
+                    self._completions_reasoning_unsupported_models.add(requested_model.lower())
+                    upstream_payload.pop("reasoning", None)
+                    up_resp = await client.post(
+                        upstream_url,
+                        headers=upstream_headers,
+                        json=upstream_payload,
+                    )
         except httpx.HTTPError as exc:
             return WaystationHTTPResponse.json_response(
                 502,

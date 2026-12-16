@@ -1169,13 +1169,35 @@ class HarnessRunner:
         state.working_memory = live_working_memory.copy()
         state.save(self.paths.state_json, vault_dir=self.paths.vault_dir)
 
-        sleep_intro = (
-            "Entered SLEEP mode. External network tools are disabled. Review cycle logs and vault, "
-            "update `MEMORY.md` (with mandatory provenance tags) / `FRONTIER.md` within character limits, "
-            "optionally post at most one carbon inquiry, and call "
-            "`commit_sleep_and_schedule(commit_msg, duration_s, intention)`."
+        mem_eff_chars = self._effective_memory_chars(cycle_id)
+        frontier_chars = (
+            len(self.paths.frontier_md.read_text(encoding="utf-8"))
+            if self.paths.frontier_md.exists()
+            else 0
         )
-        if history and history[-1].role == "assistant":
+        notes_block = ""
+        if workspace.cycle_notes:
+            rendered_notes = "\n".join(
+                f"  [{idx}] {sanitize_untrusted_text(str(note))}"
+                for idx, note in enumerate(workspace.cycle_notes, start=1)
+            )
+            notes_block = (
+                f"\nCycle notes recorded during WAKE ({len(workspace.cycle_notes)} item(s)):\n"
+                f"{rendered_notes}"
+            )
+        sleep_intro = (
+            "Entered SLEEP mode. External network tools are disabled. "
+            "The opening snapshot (`=== [1] CURRENT MEMORY.md ===` and `=== [2] CURRENT FRONTIER.md ===`) "
+            "is already the exact, unmodified on-disk content (`WAKE` mode is strictly read-only) — "
+            f"current watermarks: MEMORY.md: {mem_eff_chars} / {self.config.max_memory_chars} effective chars, "
+            f"FRONTIER.md: {frontier_chars} / {self.config.max_frontier_chars} chars. "
+            "You do NOT need to call `read_workspace_state` first; you may issue `update_memory` "
+            "(with mandatory provenance tags), `update_frontier` (if needed), optional `post_carbon_inquiry` "
+            "(at most one), and `commit_sleep_and_schedule(commit_msg, duration_s, intention)` together in a "
+            "SINGLE parallel tool-call turn."
+            f"{notes_block}"
+        )
+        if not history or history[-1].role in ("assistant", "tool"):
             uncompacted_tokens += _estimate_text_tokens(sleep_intro)
             history.append(
                 TurnMessage(
@@ -1185,8 +1207,9 @@ class HarnessRunner:
                 )
             )
             pending_trusted_envelope = ""
-        elif history and history[-1].role == "user" and not history[-1].content:
+        elif history[-1].role == "user":
             last_u = history[-1]
+            merged_content = f"{last_u.content}\n\n{sleep_intro}" if last_u.content else sleep_intro
             merged_env = (
                 f"{last_u.trusted_system_envelope}\n\n{pending_trusted_envelope}"
                 if (last_u.trusted_system_envelope and pending_trusted_envelope)
@@ -1195,7 +1218,7 @@ class HarnessRunner:
             uncompacted_tokens += _estimate_text_tokens(sleep_intro)
             history[-1] = TurnMessage(
                 role="user",
-                content=sleep_intro,
+                content=merged_content,
                 trusted_system_envelope=merged_env,
             )
             pending_trusted_envelope = ""
@@ -1383,6 +1406,9 @@ class HarnessRunner:
                         "tool_result",
                         {"mode": "SLEEP", "tool": tc.name, "ok": result.ok, "payload": result.payload},
                     )
+                if commit_seen_in_batch and not invalidate_batch_proposal:
+                    if gateway.validate_sleep_files_on_disk(now=self._now()) is not None:
+                        invalidate_batch_proposal = True
                 if invalidate_batch_proposal:
                     workspace.pending_sleep_proposal = None
             else:

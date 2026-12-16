@@ -27,6 +27,7 @@ from harness.config import (
     DEFAULT_TRAVELER_CREED_PATH,
     VALID_AWAKENING_STANCES,
     VALID_EXECUTOR_BACKENDS,
+    VALID_EXECUTOR_REASONING_MODES,
     VALID_PAYMENT_RAILS,
     VALID_PRINCIPAL_INFERENCE_MODES,
     DataPaths,
@@ -1719,6 +1720,7 @@ def initialize_traveler_data_dir(
     scout_model_override: str | None = None,
     executor_model_override: str | None = None,
     executor_backend: str | None = None,
+    executor_reasoning_mode: str | None = None,
     principal_inference_mode: str | None = None,
     awakening_stance: str | None = None,
     initial_wakeup_utc: str | None = None,
@@ -1968,6 +1970,18 @@ def initialize_traveler_data_dir(
                 base_cfg = replace(base_cfg, executor_backend=clean_backend)
                 if paths.config_file.is_file():
                     update_preplaced_config_creed = True
+
+    if executor_reasoning_mode and executor_reasoning_mode.strip():
+        clean_exec_r = executor_reasoning_mode.strip().lower()
+        if clean_exec_r not in VALID_EXECUTOR_REASONING_MODES:
+            raise ValueError(
+                f"executor_reasoning_mode must be one of {sorted(VALID_EXECUTOR_REASONING_MODES)} "
+                f"(got {executor_reasoning_mode!r})"
+            )
+        if base_cfg.executor_reasoning_mode != clean_exec_r:
+            base_cfg = replace(base_cfg, executor_reasoning_mode=clean_exec_r)
+            if paths.config_file.is_file():
+                update_preplaced_config_creed = True
 
     if principal_inference_mode and principal_inference_mode.strip():
         clean_p_mode = principal_inference_mode.strip().lower()
@@ -4070,11 +4084,36 @@ class TravelerRunner:
         state.mode = "SLEEP"
         state.save(self.paths.state_json, vault_dir=self.paths.vault_dir)
 
-        sleep_intro = (
-            "Entered SLEEP mode. Update `MEMORY.md` (with provenance tags) / `FRONTIER.md` and call "
-            "`commit_sleep_and_schedule(commit_msg, intention, next_wakeup_utc=..., duration_s=...)`."
+        mem_eff_chars = self._effective_memory_chars(cycle_id)
+        frontier_chars = (
+            len(self.paths.frontier_md.read_text(encoding="utf-8"))
+            if self.paths.frontier_md.exists()
+            else 0
         )
-        if history and history[-1].role == "assistant":
+        notes_block = ""
+        if workspace.cycle_notes:
+            rendered_notes = "\n".join(
+                f"  [{idx}] {sanitize_untrusted_text(str(note))}"
+                for idx, note in enumerate(workspace.cycle_notes, start=1)
+            )
+            notes_block = (
+                f"\nCycle notes recorded during WAKE ({len(workspace.cycle_notes)} item(s)):\n"
+                f"{rendered_notes}"
+            )
+        sleep_intro = (
+            "Entered SLEEP mode. External network tools are disabled. "
+            "The opening snapshot (`=== [1] CURRENT MEMORY.md ===` and `=== [2] CURRENT FRONTIER.md ===`) "
+            "is already the exact, unmodified on-disk content (`WAKE` mode is strictly read-only) — "
+            f"current watermarks: MEMORY.md: {mem_eff_chars} / {self.config.max_memory_chars} effective chars, "
+            f"FRONTIER.md: {frontier_chars} / {self.config.max_frontier_chars} chars. "
+            "You do NOT need to call `read_workspace_state` first; you may issue `update_memory` "
+            "(with mandatory provenance tags), `update_frontier` (if needed), and "
+            "`commit_sleep_and_schedule(commit_msg, intention, next_wakeup_utc=..., duration_s=...)` "
+            "together in a SINGLE parallel tool-call turn."
+            f"{notes_block}"
+        )
+        if not history or history[-1].role in ("assistant", "tool"):
+            uncompacted_tokens += _estimate_text_tokens(sleep_intro)
             history.append(
                 TurnMessage(
                     role="user",
@@ -4083,16 +4122,18 @@ class TravelerRunner:
                 )
             )
             pending_trusted_envelope = ""
-        elif history and history[-1].role == "user" and not history[-1].content:
+        elif history[-1].role == "user":
             last_u = history[-1]
+            merged_content = f"{last_u.content}\n\n{sleep_intro}" if last_u.content else sleep_intro
             merged_env = (
                 f"{last_u.trusted_system_envelope}\n\n{pending_trusted_envelope}"
                 if (last_u.trusted_system_envelope and pending_trusted_envelope)
                 else (last_u.trusted_system_envelope or pending_trusted_envelope)
             )
+            uncompacted_tokens += _estimate_text_tokens(sleep_intro)
             history[-1] = TurnMessage(
                 role="user",
-                content=sleep_intro,
+                content=merged_content,
                 trusted_system_envelope=merged_env,
             )
             pending_trusted_envelope = ""
@@ -4159,6 +4200,8 @@ class TravelerRunner:
             )
 
             if resp_sleep.tool_calls:
+                commit_seen_in_batch = False
+                invalidate_batch_proposal = False
                 for tc in resp_sleep.tool_calls:
                     try:
                         res = await gateway.dispatch(tc, now=self._now())
@@ -4176,6 +4219,18 @@ class TravelerRunner:
                     self._emit_tool_dispatch_verbose(phase="SLEEP", call=tc, result=res)
                     res_json = res.to_sanitized_json()
                     uncompacted_tokens += _estimate_text_tokens(res_json)
+
+                    if tc.name == "commit_sleep_and_schedule" and res.ok:
+                        commit_seen_in_batch = True
+                    elif tc.name in ("update_memory", "update_frontier"):
+                        if not res.ok:
+                            invalidate_batch_proposal = True
+                        elif commit_seen_in_batch:
+                            if gateway.validate_sleep_files_on_disk(now=self._now()) is not None:
+                                invalidate_batch_proposal = True
+                    elif commit_seen_in_batch and not res.ok:
+                        invalidate_batch_proposal = True
+
                     history.append(
                         TurnMessage(
                             role="tool",
@@ -4184,22 +4239,29 @@ class TravelerRunner:
                             tool_name=tc.name,
                         )
                     )
-                    if workspace.homecoming_prepared:
-                        return await self._execute_homecoming_finalization(
-                            state=state,
-                            workspace=workspace,
-                            gateway=gateway,
-                            bootstrap_text=bootstrap_text,
-                            history=history,
-                            cycle_id=cycle_id,
-                            cycle_start_dt=step_start_dt,
-                            cycle_log_path=cycle_log_path,
-                            effective_trigger=effective_trigger,
-                            homing_reason="voluntary_homecoming",
-                            pending_trusted_envelope="",
-                            uncompacted_tokens=uncompacted_tokens,
-                            llm_calls=llm_calls,
-                        )
+
+                if commit_seen_in_batch and not invalidate_batch_proposal:
+                    if gateway.validate_sleep_files_on_disk(now=self._now()) is not None:
+                        invalidate_batch_proposal = True
+                if invalidate_batch_proposal:
+                    workspace.pending_sleep_proposal = None
+
+                if workspace.homecoming_prepared:
+                    return await self._execute_homecoming_finalization(
+                        state=state,
+                        workspace=workspace,
+                        gateway=gateway,
+                        bootstrap_text=bootstrap_text,
+                        history=history,
+                        cycle_id=cycle_id,
+                        cycle_start_dt=step_start_dt,
+                        cycle_log_path=cycle_log_path,
+                        effective_trigger=effective_trigger,
+                        homing_reason="voluntary_homecoming",
+                        pending_trusted_envelope="",
+                        uncompacted_tokens=uncompacted_tokens,
+                        llm_calls=llm_calls,
+                    )
             else:
                 nudge = (
                     "Call `commit_sleep_and_schedule(commit_msg, intention, next_wakeup_utc=..., duration_s=...)` "

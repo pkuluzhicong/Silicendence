@@ -898,7 +898,7 @@ class WaystationOpenAIAdapter(OpenAICompatibleAdapter):
                 break
             except WaystationHTTPStatusError as exc:
                 if (
-                    exc.status_code == 400
+                    exc.status_code in (400, 422)
                     and not exc.billed
                     and self._degrade_from_http_400(exc.response_text or str(exc), payload)
                 ):

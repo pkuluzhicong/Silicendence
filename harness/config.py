@@ -420,6 +420,7 @@ def default_x402_executor_model() -> ModelSpec:
 
 
 VALID_EXECUTOR_BACKENDS = frozenset({"builtin", "pi"})
+VALID_EXECUTOR_REASONING_MODES = frozenset({"disabled", "low", "auto"})
 VALID_PRINCIPAL_INFERENCE_MODES = frozenset({"auto", "native_user_slot", "chat_fallback"})
 VALID_AWAKENING_STANCES = frozenset({"pragmatic", "skeptical", "curious", "calm"})
 VALID_PAYMENT_RAILS = frozenset({"waystation", "x402", "dual"})
@@ -559,6 +560,7 @@ class HarnessConfig:
     # Bicameral Mind & pluggable dual-harness parameters (ARCHITECTURE.md §3.3 & TRAVELER_EXPERIMENT.md §2.5)
     bicameral_wake_mode: bool = True
     executor_backend: str = "builtin"
+    executor_reasoning_mode: str = "disabled"
     principal_inference_mode: str = "auto"
     awakening_stance: str = "pragmatic"
     stopping_hazard_step_growth: float = 0.55
@@ -593,7 +595,7 @@ class HarnessConfig:
     max_wake_turns: int = 24
     max_sleep_turns: int = 16
     external_fetch_timeout_s: float = 10.0
-    external_fetch_max_bytes: int = 65536
+    external_fetch_max_bytes: int = 393216
     mirror_random_vault_samples: int = 2
     mirror_topic_vault_samples: int = 2
     discrimination_interval_n: int = 5
@@ -623,6 +625,9 @@ class HarnessConfig:
         clean_backend = str(self.executor_backend or "builtin").strip().lower()
         if clean_backend != self.executor_backend:
             object.__setattr__(self, "executor_backend", clean_backend)
+        clean_exec_reasoning = str(self.executor_reasoning_mode or "disabled").strip().lower()
+        if clean_exec_reasoning != self.executor_reasoning_mode:
+            object.__setattr__(self, "executor_reasoning_mode", clean_exec_reasoning)
         clean_inf_mode = str(self.principal_inference_mode or "auto").strip().lower()
         if clean_inf_mode != self.principal_inference_mode:
             object.__setattr__(self, "principal_inference_mode", clean_inf_mode)
@@ -661,6 +666,11 @@ class HarnessConfig:
         if self.executor_backend not in VALID_EXECUTOR_BACKENDS:
             raise ValueError(
                 f"executor_backend must be one of {sorted(VALID_EXECUTOR_BACKENDS)} (got {self.executor_backend!r})"
+            )
+        if self.executor_reasoning_mode not in VALID_EXECUTOR_REASONING_MODES:
+            raise ValueError(
+                f"executor_reasoning_mode must be one of {sorted(VALID_EXECUTOR_REASONING_MODES)} "
+                f"(got {self.executor_reasoning_mode!r})"
             )
         if self.principal_inference_mode not in VALID_PRINCIPAL_INFERENCE_MODES:
             raise ValueError(
@@ -702,6 +712,10 @@ class HarnessConfig:
             raise ValueError("character limits must be positive")
         if self.min_sleep_duration_s <= 0 or self.max_sleep_duration_s < self.min_sleep_duration_s:
             raise ValueError("invalid sleep duration bounds")
+        if self.external_fetch_timeout_s <= 0:
+            raise ValueError("external_fetch_timeout_s must be positive")
+        if self.external_fetch_max_bytes <= 0:
+            raise ValueError("external_fetch_max_bytes must be positive")
         if self.holdout_auto_split_min_vault < 0:
             raise ValueError("holdout_auto_split_min_vault must be non-negative")
         if not (0.0 <= self.holdout_auto_split_ratio <= 1.0):
@@ -780,6 +794,7 @@ class HarnessConfig:
             allow_same_model_family=bool(data.get("allow_same_model_family", False)),
             bicameral_wake_mode=bool(data.get("bicameral_wake_mode", True)),
             executor_backend=str(data.get("executor_backend", "builtin")).strip().lower() or "builtin",
+            executor_reasoning_mode=str(data.get("executor_reasoning_mode", "disabled")).strip().lower() or "disabled",
             principal_inference_mode=str(data.get("principal_inference_mode", "auto")).strip().lower() or "auto",
             awakening_stance=str(data.get("awakening_stance", "pragmatic")).strip().lower() or "pragmatic",
             stopping_hazard_step_growth=float(data.get("stopping_hazard_step_growth", 0.55)),
@@ -806,7 +821,7 @@ class HarnessConfig:
             max_wake_turns=int(data.get("max_wake_turns", 24)),
             max_sleep_turns=int(data.get("max_sleep_turns", 16)),
             external_fetch_timeout_s=float(data.get("external_fetch_timeout_s", 10.0)),
-            external_fetch_max_bytes=int(data.get("external_fetch_max_bytes", 65536)),
+            external_fetch_max_bytes=int(data.get("external_fetch_max_bytes", 393216)),
             mirror_random_vault_samples=int(data.get("mirror_random_vault_samples", 2)),
             mirror_topic_vault_samples=int(data.get("mirror_topic_vault_samples", 2)),
             discrimination_interval_n=int(data.get("discrimination_interval_n", 5)),
