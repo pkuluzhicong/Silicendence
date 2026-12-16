@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -25,7 +25,7 @@ import stat
 import tempfile
 import time
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from harness.config import DataPaths, HarnessConfig, ModelSpec
 from harness.context import ToolCallRecord, TurnMessage
@@ -35,6 +35,7 @@ from harness.llm import LLMAdapter, LLMRequest, LLMUsage, ToolSpec, compute_usag
 from harness.provenance import count_effective_memory_chars
 from harness.sanitizer import sanitize_untrusted_text
 from harness.signer import inspect_signer_transparency
+from harness.somatic import CycleExternalFetchQuotaTracker
 from harness.vault_store import (
     KeystoreIsolationError,
     ObservationIsolationError,
@@ -64,11 +65,12 @@ EXECUTOR_SYSTEM_PROMPT = (
     "exact URL and HTTP status code.\n"
     "3. RADICAL FACTUAL HONESTY: If a search returns zero matches, a fragment ID does not exist, or a URL "
     "fails / returns HTTP 4xx/5xx, report the exact failure or status code verbatim. Never guess or fabricate.\n"
-    "4. PARALLEL & BOUNDED EFFICIENCY (8-FETCH QUOTA): You have a hard budget of 8 external HTTP GET fetches "
-    "(`fetch_external_text`) per dispatch (check `fetches_remaining` in each tool return). Rank candidate endpoints "
-    "strictly by expected information yield — call structured JSON search / REST APIs first before fetching fallback "
-    "HTML/RSS pages — combine independent read/fetch calls in parallel, and synthesize the final briefing immediately "
-    "once sufficient evidence is gathered."
+    "4. PARALLEL & BOUNDED EFFICIENCY (SHARED SENSORY QUOTA): You have a per-dispatch cap of 8 external HTTP GET fetches "
+    "(`fetch_external_text`, `surf_feed`, `tune_media`) sharing a cycle-wide sensory budget (`cycle_external_fetches_remaining` "
+    "in tool outputs). Prefer `surf_feed` for X/Instagram/Bluesky/V2EX/Mastodon/gossip/deals browsing and `tune_media` "
+    "for live global radio `StreamTitle` probes or today's TV/streaming schedules; preserve exact product prices, "
+    "discounts (`$ / € / ¥ / PLN / USDC`), and gig bounties verbatim; combine independent calls in parallel and "
+    "synthesize immediately once sufficient evidence is gathered."
 )
 
 PI_EXECUTOR_SYSTEM_PROMPT = (
@@ -166,9 +168,95 @@ EXECUTOR_TOOLS: tuple[ToolSpec, ...] = (
             "required": ["url"],
         },
     ),
+    ToolSpec(
+        name="surf_feed",
+        description=(
+            "Browse live social, community, entertainment/gossip, or commercial deal feeds in read-only mode. "
+            "Supports Waystation-proxied platforms (`x`, `instagram`, `weibo_hot`, `catalog`) when a Waystation is "
+            "configured, plus public channels (`v2ex`, `bluesky`, `mastodon`, `gossip`, `gaming`, `deals`, `producthunt`)."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "source_or_platform": {
+                    "type": "string",
+                    "description": (
+                        "Platform or channel name: 'x', 'instagram', 'bluesky', 'v2ex', 'mastodon', "
+                        "'weibo_hot', 'gossip', 'gaming', 'deals', 'producthunt', or 'catalog'."
+                    ),
+                },
+                "target": {
+                    "type": "string",
+                    "default": "hot",
+                    "description": (
+                        "Feed target: 'hot' / 'home_mix' / 'timeline', a public handle (e.g. 'Variety'), "
+                        "a V2EX tab ('deals', 'jobs'), 'search:<keywords>', or 'thread:<post_id>'."
+                    ),
+                },
+                "cursor": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Optional pagination cursor.",
+                },
+                "include_comments": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true (or when target is a post/topic ID), expand top replies/comments.",
+                },
+            },
+            "required": ["source_or_platform"],
+        },
+    ),
+    ToolSpec(
+        name="tune_media",
+        description=(
+            "Tune into live global radio stations (with a 2-second SSRF-safe `Icy-MetaData: 1` probe returning "
+            "the station's real-time `StreamTitle` song/show on air!) or check today's global TV & streaming schedule."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "medium": {
+                    "type": "string",
+                    "enum": ["radio", "tv"],
+                    "description": "'radio' for live global radio station search & ICY Now-Playing probe; 'tv' for TVmaze schedule/show lookup.",
+                },
+                "query_or_genre": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Optional genre/country/station keyword (e.g. 'jazz', 'shortwave', 'bbc', 'sci-fi') or TV show name.",
+                },
+                "station_url": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Optional direct public HTTP(S) Icecast/Shoutcast stream URL to probe for live `StreamTitle`.",
+                },
+            },
+            "required": ["medium"],
+        },
+    ),
 )
 
-EXECUTOR_ALLOWED_TOOL_NAMES: frozenset[str] = frozenset(t.name for t in EXECUTOR_TOOLS)
+PLAY_INTERACTIVE_SESSION_STUB_TOOL = ToolSpec(
+    name="play_interactive_session",
+    description=(
+        "Reserved capability slot for low-latency interactive text/turn-based game or media sessions "
+        "(stub only until interactive media runtime is enabled on the workspace)."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "session_target": {"type": "string", "description": "Interactive game/session identifier."},
+            "action_input": {"type": "string", "description": "Turn input or move command."},
+        },
+        "required": ["session_target"],
+    },
+)
+
+EXTERNAL_SENSORY_TOOL_NAMES: frozenset[str] = frozenset({"fetch_external_text", "surf_feed", "tune_media"})
+EXECUTOR_ALLOWED_TOOL_NAMES: frozenset[str] = frozenset(
+    {*(t.name for t in EXECUTOR_TOOLS), PLAY_INTERACTIVE_SESSION_STUB_TOOL.name}
+)
 
 _VAULT_ID_TOKEN_RE = re.compile(r"\b(vf-[A-Za-z0-9][A-Za-z0-9_-]*)\b")
 _URL_TOKEN_RE = re.compile(r"""https?://[^\s"'\]<>)]+""")
@@ -335,10 +423,16 @@ class ExecutorTurnResult:
     halted_by_reserve_floor: bool = False
     backend: str = "builtin"
     x402_tx_hashes: tuple[str, ...] = ()
+    hit_sensory_quota_wall: bool = False
+    tools_used: tuple[str, ...] = ()
 
 
 class ExecutorHarness(ABC):
     """Abstract lower-chamber Executor session active only within a single `WAKE` cycle."""
+
+    def bind_cycle_fetch_quota(self, quota: CycleExternalFetchQuotaTracker | None) -> None:
+        """Bind or update the shared cycle-wide external sensory fetch quota tracker."""
+        _ = quota
 
     @abstractmethod
     async def execute_turn(
@@ -348,6 +442,7 @@ class ExecutorHarness(ABC):
         cycle_id: int,
         allow_external_fetch: bool = True,
         allow_vault_read: bool = True,
+        allow_interactive_media: bool = False,
     ) -> ExecutorTurnResult:
         """Execute a single Principal natural-language instruction within the current WAKE session."""
 
@@ -379,6 +474,8 @@ class BuiltinExecutorHarness(ExecutorHarness):
         on_fetch: Callable[[dict[str, Any]], None] | None = None,
         max_fetch_chars_per_url: int = 12000,
         max_homecoming_chars: int = 12000,
+        cycle_fetch_quota: CycleExternalFetchQuotaTracker | None = None,
+        waystation_client: Any | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.paths = paths
@@ -397,9 +494,14 @@ class BuiltinExecutorHarness(ExecutorHarness):
         self.max_briefing_chars = max(64, int(config.executor_max_briefing_chars))
         self.max_fetch_chars_per_url = max(256, int(max_fetch_chars_per_url))
         self.max_homecoming_chars = max(256, int(max_homecoming_chars))
+        self._cycle_fetch_quota = cycle_fetch_quota
+        self._explicit_waystation_client = waystation_client
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._messages: list[TurnMessage] = []
         self._tab_index: int = 0
+
+    def bind_cycle_fetch_quota(self, quota: CycleExternalFetchQuotaTracker | None) -> None:
+        self._cycle_fetch_quota = quota
 
     @property
     def tab_index(self) -> int:
@@ -465,6 +567,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
         cycle_id: int,
         allow_external_fetch: bool = True,
         allow_vault_read: bool = True,
+        allow_interactive_media: bool = False,
     ) -> ExecutorTurnResult:
         assert_safe_executor_instruction(self.paths, instruction)
         clean_instruction = sanitize_untrusted_text(str(instruction or "").strip())
@@ -512,9 +615,11 @@ class BuiltinExecutorHarness(ExecutorHarness):
         tool_summaries: list[str] = []
         assistant_fragments: list[str] = []
         tx_hashes: list[str] = []
+        tools_used_list: list[str] = []
+        hit_sensory_quota_wall = False
         final_raw_briefing = ""
         x402_cli = getattr(self.executor_adapter, "x402_client", None)
-        ws_cli = getattr(self.executor_adapter, "waystation_client", None)
+        ws_cli = self._explicit_waystation_client or getattr(self.executor_adapter, "waystation_client", None)
 
         for turn_idx in range(self.max_turns_per_dispatch):
             if ledger.preview_balance(self._now()) <= self.reserve_floor_usd:
@@ -529,12 +634,15 @@ class BuiltinExecutorHarness(ExecutorHarness):
             if is_final_synthesis:
                 offered_tools: tuple[ToolSpec, ...] = ()
             else:
-                offered_tools = tuple(
+                base_offered = [
                     t
                     for t in EXECUTOR_TOOLS
-                    if (allow_external_fetch or t.name != "fetch_external_text")
+                    if (allow_external_fetch or t.name not in EXTERNAL_SENSORY_TOOL_NAMES)
                     and (allow_vault_read or not t.name.startswith("vault_"))
-                )
+                ]
+                if allow_interactive_media:
+                    base_offered.append(PLAY_INTERACTIVE_SESSION_STUB_TOOL)
+                offered_tools = tuple(base_offered)
 
             eff_reasoning = (
                 None
@@ -630,41 +738,77 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     )
                 break
 
-            # Reserve HTTP fetch quota deterministically in call order, then run tool calls in parallel
-            planned_calls: list[tuple[ToolCallRecord, bool, int]] = []
+            # Reserve external sensory quota (per-dispatch AND shared cycle-wide budget) deterministically in call order
+            planned_calls: list[tuple[ToolCallRecord, str, int, int | None]] = []
             for tc in resp.tool_calls:
-                is_nonempty_fetch = (
-                    tc.name.strip() == "fetch_external_text"
-                    and bool(str((tc.arguments or {}).get("url", "")).strip())
-                )
-                if is_nonempty_fetch:
-                    if fetches_used < self.max_fetches_per_dispatch:
-                        fetches_used += 1
-                        rem_fetches = max(0, self.max_fetches_per_dispatch - fetches_used)
-                        planned_calls.append((tc, True, rem_fetches))
+                t_name = tc.name.strip()
+                if t_name and t_name not in tools_used_list:
+                    tools_used_list.append(t_name)
+                t_args = tc.arguments or {}
+                is_external_sensory = False
+                if t_name == "fetch_external_text" and bool(str(t_args.get("url", "")).strip()):
+                    is_external_sensory = True
+                elif t_name == "surf_feed" and bool(str(t_args.get("source_or_platform", "")).strip()):
+                    is_external_sensory = True
+                elif t_name == "tune_media" and bool(str(t_args.get("medium", "")).strip()):
+                    is_external_sensory = True
+
+                if is_external_sensory and allow_external_fetch:
+                    if self._cycle_fetch_quota is not None and self._cycle_fetch_quota.remaining <= 0:
+                        hit_sensory_quota_wall = True
+                        planned_calls.append((tc, "cycle_exhausted", 0, 0))
+                    elif fetches_used >= self.max_fetches_per_dispatch:
+                        cur_cyc_rem = self._cycle_fetch_quota.remaining if self._cycle_fetch_quota is not None else None
+                        planned_calls.append((tc, "dispatch_exhausted", 0, cur_cyc_rem))
                     else:
-                        planned_calls.append((tc, False, 0))
+                        if self._cycle_fetch_quota is not None and not self._cycle_fetch_quota.try_consume(1):
+                            hit_sensory_quota_wall = True
+                            planned_calls.append((tc, "cycle_exhausted", 0, 0))
+                        else:
+                            fetches_used += 1
+                            rem_disp = max(0, self.max_fetches_per_dispatch - fetches_used)
+                            rem_cyc = self._cycle_fetch_quota.remaining if self._cycle_fetch_quota is not None else None
+                            if rem_cyc is not None:
+                                rem_disp = min(rem_disp, rem_cyc)
+                            planned_calls.append((tc, "granted", rem_disp, rem_cyc))
                 else:
-                    planned_calls.append((tc, True, max(0, self.max_fetches_per_dispatch - fetches_used)))
+                    rem_disp = max(0, self.max_fetches_per_dispatch - fetches_used)
+                    rem_cyc = self._cycle_fetch_quota.remaining if self._cycle_fetch_quota is not None else None
+                    if rem_cyc is not None:
+                        rem_disp = min(rem_disp, rem_cyc)
+                    planned_calls.append((tc, "granted", rem_disp, rem_cyc))
 
             batch_outcomes = await asyncio.gather(
                 *(
                     self._run_single_tool_call(
                         tc,
                         cycle_id=cycle_id,
-                        fetch_slot_granted=slot_ok,
+                        fetch_slot_status=slot_status,
                         fetches_remaining=rem_cnt,
+                        cycle_fetches_remaining=cyc_rem,
                         allow_external_fetch=allow_external_fetch,
                         allow_vault_read=allow_vault_read,
+                        allow_interactive_media=allow_interactive_media,
+                        waystation_client=ws_cli,
                     )
-                    for tc, slot_ok, rem_cnt in planned_calls
+                    for tc, slot_status, rem_cnt, cyc_rem in planned_calls
                 )
             )
 
             entering_final_turn = turn_idx + 1 >= self.max_turns_per_dispatch - 1
-            for idx_out, ((tc, _slot_ok, _rem_cnt), (payload, ref_vid, url_entry, summary_line)) in enumerate(
+            for idx_out, ((tc, _slot_st, _rem_cnt, _cyc_rem), (payload, ref_vid, url_entry, summary_line, extra_cost)) in enumerate(
                 zip(planned_calls, batch_outcomes, strict=True)
             ):
+                if extra_cost > 0.0:
+                    ledger.record_spend(
+                        extra_cost,
+                        now=self._now(),
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        model=f"waystation-social/{tc.name}",
+                        cycle_id=cycle_id,
+                    )
+                    total_cost_usd += extra_cost
                 if ref_vid and ref_vid not in referenced_ids:
                     referenced_ids.append(ref_vid)
                     if self._on_vault_reference is not None:
@@ -728,6 +872,477 @@ class BuiltinExecutorHarness(ExecutorHarness):
             halted_by_reserve_floor=halted_by_reserve_floor,
             backend="builtin",
             x402_tx_hashes=tuple(tx_hashes),
+            hit_sensory_quota_wall=hit_sensory_quota_wall,
+            tools_used=tuple(tools_used_list),
+        )
+
+    def _cycle_exhausted_payload(self) -> dict[str, Any]:
+        lim = self._cycle_fetch_quota.limit if self._cycle_fetch_quota is not None else self.config.max_external_fetches_per_cycle
+        return {
+            "ok": False,
+            "error": "cycle_sensory_quota_exhausted",
+            "limit": int(lim),
+            "fetches_remaining": 0,
+            "cycle_external_fetches_remaining": 0,
+            "message": (
+                f"今日外网眼力额度已用尽（0/{int(lim)}），本周期不再发起新的外部网页抓取、刷流或电台调谐；"
+                "可整理手头已有见闻笔记、翻阅本地旧物行囊，或早些合眼歇息（SLEEP）。"
+            ),
+        }
+
+    async def _execute_surf_feed(
+        self,
+        args: Mapping[str, Any],
+        *,
+        fetches_remaining: int,
+        cycle_fetches_remaining: int | None,
+        waystation_client: Any | None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, str, float]:
+        raw_src = str(args.get("source_or_platform") or "").strip().lower()
+        target = str(args.get("target") or "hot").strip() or "hot"
+        cursor = str(args.get("cursor") or "").strip()
+        include_comments = bool(args.get("include_comments", False))
+        cyc_rem_val = cycle_fetches_remaining if cycle_fetches_remaining is not None else fetches_remaining
+
+        if not raw_src:
+            return (
+                {
+                    "ok": False,
+                    "error": "empty_source_or_platform",
+                    "message": "`source_or_platform` is required.",
+                    "fetches_remaining": int(fetches_remaining),
+                    "cycle_external_fetches_remaining": int(cyc_rem_val),
+                },
+                None,
+                "",
+                0.0,
+            )
+
+        ws_platforms = {"x", "twitter", "x.com", "instagram", "ig", "insta", "weibo", "weibo_hot", "catalog"}
+        if waystation_client is not None and raw_src in (*ws_platforms, "bluesky", "v2ex", "mastodon"):
+            try:
+                settlement_cost = 0.0
+                if raw_src == "catalog" or target.lower() == "catalog":
+                    data, settlement = await waystation_client.get_social(endpoint="/v1/social/catalog")
+                    ep_used = f"{waystation_client.origin_url}/v1/social/catalog"
+                    settlement_cost = float(settlement.settled_cost_usd)
+                elif target.lower().startswith(("search:", "keyword:")):
+                    q_val = target.split(":", 1)[1].strip()
+                    data, settlement = await waystation_client.get_social(
+                        endpoint="/v1/social/search",
+                        params={"platform": raw_src, "q": q_val, "limit": 8},
+                    )
+                    ep_used = f"{waystation_client.origin_url}/v1/social/search?platform={raw_src}"
+                    settlement_cost = float(settlement.settled_cost_usd)
+                elif target.lower().startswith("thread:") or (include_comments and target.isdigit()):
+                    pid = target.split(":", 1)[1].strip() if ":" in target else target
+                    data, settlement = await waystation_client.get_social(
+                        endpoint="/v1/social/thread",
+                        params={"platform": raw_src, "id": pid},
+                    )
+                    ep_used = f"{waystation_client.origin_url}/v1/social/thread?platform={raw_src}"
+                    settlement_cost = float(settlement.settled_cost_usd)
+                else:
+                    eff_target = "home_mix" if (raw_src in ws_platforms and target.lower() == "hot") else target
+                    data, settlement = await waystation_client.get_social(
+                        endpoint="/v1/social/feed",
+                        params={"platform": raw_src, "target": eff_target, "cursor": cursor, "limit": 10},
+                    )
+                    ep_used = f"{waystation_client.origin_url}/v1/social/feed?platform={raw_src}&target={eff_target}"
+                    settlement_cost = float(settlement.settled_cost_usd)
+                    if include_comments and isinstance(data.get("items"), list) and data["items"]:
+                        top_id = str(data["items"][0].get("post_id") or "").strip()
+                        if top_id and raw_src in ("bluesky", "v2ex", "x"):
+                            try:
+                                th_data, th_settle = await waystation_client.get_social(
+                                    endpoint="/v1/social/thread",
+                                    params={"platform": raw_src, "id": top_id},
+                                )
+                                data["top_item_thread"] = th_data
+                                settlement_cost += float(th_settle.settled_cost_usd)
+                            except Exception:
+                                pass
+                safe_ep = sanitize_untrusted_text(ep_used)
+                url_rec = {"url": safe_ep, "final_url": safe_ep, "status_code": 200, "ok": True}
+                items_preview = data.get("items") if isinstance(data.get("items"), list) else []
+                first_txt = str(items_preview[0].get("text") or "")[:120] if items_preview else str(data.get("status_note") or "")
+                return (
+                    {
+                        **data,
+                        "fetches_remaining": int(fetches_remaining),
+                        "cycle_external_fetches_remaining": int(cyc_rem_val),
+                    },
+                    url_rec,
+                    f"[surf_feed({raw_src}, target={target}) -> HTTP 200 via {data.get('driver_used', 'waystation')}] {first_txt}",
+                    settlement_cost,
+                )
+            except Exception as exc:
+                if raw_src in ("instagram", "ig", "insta", "weibo", "weibo_hot", "catalog"):
+                    err_s = sanitize_untrusted_text(str(exc))
+                    return (
+                        {
+                            "ok": False,
+                            "platform": raw_src,
+                            "error": "waystation_social_error",
+                            "message": err_s,
+                            "fetches_remaining": int(fetches_remaining),
+                            "cycle_external_fetches_remaining": int(cyc_rem_val),
+                        },
+                        None,
+                        f"[surf_feed({raw_src}) -> ERROR] {err_s[:180]}",
+                        0.0,
+                    )
+
+        direct_url = ""
+        if raw_src in ("v2ex",):
+            t_low = target.lower()
+            if t_low.startswith("thread:") or (include_comments and target.isdigit()):
+                tid = target.split(":", 1)[1].strip() if ":" in target else target
+                direct_url = f"https://www.v2ex.com/api/replies/show.json?topic_id={quote(tid)}"
+            elif t_low in ("deals", "all4all", "trade"):
+                direct_url = "https://www.v2ex.com/api/topics/show.json?node_name=all4all"
+            elif t_low in ("jobs", "gigs"):
+                direct_url = "https://www.v2ex.com/api/topics/show.json?node_name=jobs"
+            elif t_low == "latest":
+                direct_url = "https://www.v2ex.com/api/topics/latest.json"
+            elif t_low in ("hot", "home_mix", "timeline"):
+                direct_url = "https://www.v2ex.com/api/topics/hot.json"
+            else:
+                direct_url = f"https://www.v2ex.com/api/topics/show.json?node_name={quote(t_low)}"
+        elif raw_src in ("bluesky", "bsky"):
+            if target.lower().startswith(("search:", "keyword:")):
+                q_val = target.split(":", 1)[1].strip()
+                direct_url = f"https://public.api.bsky.app/xrpc/app.bsky.feed.searchPosts?q={quote(q_val)}&limit=10"
+            elif target.lower().startswith("thread:") or target.startswith("at://"):
+                uri = target.split(":", 1)[1].strip() if target.lower().startswith("thread:") else target
+                direct_url = f"https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?uri={quote(uri)}&depth=4"
+            elif target.lower() in ("hot", "home_mix", "timeline", "whats-hot"):
+                direct_url = (
+                    "https://public.api.bsky.app/xrpc/app.bsky.feed.getFeed"
+                    "?feed=at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/whats-hot&limit=10"
+                )
+            else:
+                direct_url = f"https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor={quote(target.lstrip('@'))}&limit=10"
+        elif raw_src == "mastodon":
+            if target.lower() in ("hot", "home_mix", "timeline", "trends"):
+                direct_url = "https://mastodon.social/api/v1/trends/statuses?limit=10"
+            else:
+                direct_url = f"https://mastodon.social/api/v1/timelines/tag/{quote(target.lstrip('#'))}?limit=10"
+        elif raw_src in ("gossip", "entertainment", "celebrity"):
+            direct_url = "https://www.tmz.com/rss.xml" if target.lower() == "tmz" else "https://variety.com/feed/"
+        elif raw_src in ("gaming", "games"):
+            direct_url = (
+                "https://www.rockpapershotgun.com/feed"
+                if target.lower() in ("rps", "pc")
+                else "https://www.polygon.com/rss/index.xml"
+            )
+        elif raw_src in ("deals", "shopping", "promo", "slickdeals"):
+            direct_url = "https://slickdeals.net/newsearch.php?mode=frontpage&searcharea=deals&searchin=first&rss=1"
+        elif raw_src in ("producthunt", "ph", "products"):
+            direct_url = "https://www.producthunt.com/feed"
+        elif raw_src in ("x", "twitter", "x.com"):
+            handle = "Variety" if target.lower() in ("hot", "home_mix", "timeline") else target.lstrip("@")
+            direct_url = f"https://rss.fxtwitter.com/{quote(handle)}"
+        elif raw_src.startswith(("http://", "https://")):
+            direct_url = raw_src
+        else:
+            return (
+                {
+                    "ok": False,
+                    "error": "unsupported_feed_source",
+                    "message": (
+                        f"Unknown feed source {raw_src!r}; choose from ['x', 'instagram', 'bluesky', 'v2ex', "
+                        "'mastodon', 'gossip', 'gaming', 'deals', 'producthunt']."
+                    ),
+                    "fetches_remaining": int(fetches_remaining),
+                    "cycle_external_fetches_remaining": int(cyc_rem_val),
+                },
+                None,
+                "",
+                0.0,
+            )
+
+        try:
+            res = await self.external_fetcher.fetch(direct_url)
+        except ExternalFetchError as exc:
+            err_s = sanitize_untrusted_text(str(exc))
+            err_entry = {"url": sanitize_untrusted_text(direct_url), "final_url": sanitize_untrusted_text(direct_url), "status_code": None, "ok": False, "error": err_s}
+            return (
+                {
+                    "ok": False,
+                    "source": raw_src,
+                    "url": sanitize_untrusted_text(direct_url),
+                    "error": "external_fetch_error",
+                    "message": err_s,
+                    "fetches_remaining": int(fetches_remaining),
+                    "cycle_external_fetches_remaining": int(cyc_rem_val),
+                },
+                err_entry,
+                f"[surf_feed({raw_src}) -> FETCH ERROR] {err_s[:180]}",
+                0.0,
+            )
+
+        raw_txt = sanitize_untrusted_text(str(res.get("text") or ""))[: self.max_fetch_chars_per_url]
+        status_code = int(res.get("status_code") or 0)
+        ok_flag = bool(res.get("ok"))
+        final_u = sanitize_untrusted_text(str(res.get("final_url") or direct_url))
+        ok_entry = {
+            "url": sanitize_untrusted_text(direct_url),
+            "final_url": final_u,
+            "status_code": status_code,
+            "ok": ok_flag,
+            "format_detected": str(res.get("format_detected") or "text"),
+        }
+        return (
+            {
+                "ok": ok_flag,
+                "source": raw_src,
+                "target": sanitize_untrusted_text(target),
+                "url": final_u,
+                "status_code": status_code,
+                "driver_used": "public_direct_feed",
+                "fetches_remaining": int(fetches_remaining),
+                "cycle_external_fetches_remaining": int(cyc_rem_val),
+                "text": raw_txt,
+            },
+            ok_entry,
+            f"[surf_feed({raw_src}) {final_u} -> HTTP {status_code}] {' '.join(raw_txt.split())[:200]}",
+            0.0,
+        )
+
+    async def _execute_tune_media(
+        self,
+        args: Mapping[str, Any],
+        *,
+        fetches_remaining: int,
+        cycle_fetches_remaining: int | None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, str, float]:
+        medium = str(args.get("medium") or "radio").strip().lower()
+        query_or_genre = str(args.get("query_or_genre") or "").strip()
+        station_url = str(args.get("station_url") or "").strip()
+        cyc_rem_val = cycle_fetches_remaining if cycle_fetches_remaining is not None else fetches_remaining
+
+        if medium == "tv":
+            now_dt = self._now()
+            ymd = f"{now_dt.year:04d}-{now_dt.month:02d}-{now_dt.day:02d}"
+            tv_url = (
+                f"https://api.tvmaze.com/search/shows?q={quote(query_or_genre)}"
+                if query_or_genre and query_or_genre.lower() not in ("today", "web", "hot", "all")
+                else f"https://api.tvmaze.com/schedule/web?date={ymd}"
+            )
+            try:
+                res = await self.external_fetcher.fetch(tv_url)
+            except ExternalFetchError as exc:
+                err_s = sanitize_untrusted_text(str(exc))
+                return (
+                    {
+                        "ok": False,
+                        "medium": "tv",
+                        "url": sanitize_untrusted_text(tv_url),
+                        "error": "external_fetch_error",
+                        "message": err_s,
+                        "fetches_remaining": int(fetches_remaining),
+                        "cycle_external_fetches_remaining": int(cyc_rem_val),
+                    },
+                    {"url": sanitize_untrusted_text(tv_url), "final_url": sanitize_untrusted_text(tv_url), "status_code": None, "ok": False},
+                    f"[tune_media(tv) -> ERROR] {err_s[:180]}",
+                    0.0,
+                )
+
+            schedule_items: list[dict[str, Any]] = []
+            try:
+                parsed_tv = json.loads(str(res.get("text") or ""))
+            except json.JSONDecodeError:
+                parsed_tv = None
+            raw_rows = (
+                parsed_tv.get("items")
+                if isinstance(parsed_tv, dict) and isinstance(parsed_tv.get("items"), list)
+                else (parsed_tv if isinstance(parsed_tv, list) else [])
+            )
+            for row in raw_rows[:12]:
+                if not isinstance(row, dict):
+                    continue
+                emb = row.get("_embedded") if isinstance(row.get("_embedded"), dict) else {}
+                show_obj = (
+                    emb.get("show")
+                    if isinstance(emb.get("show"), dict)
+                    else (row.get("show") if isinstance(row.get("show"), dict) else row)
+                )
+                show_name = sanitize_untrusted_text(str(show_obj.get("name") or "")).strip()
+                genres = show_obj.get("genres") if isinstance(show_obj.get("genres"), list) else []
+                web_ch = show_obj.get("webChannel") if isinstance(show_obj.get("webChannel"), dict) else {}
+                net_ch = show_obj.get("network") if isinstance(show_obj.get("network"), dict) else {}
+                channel_name = sanitize_untrusted_text(str(web_ch.get("name") or net_ch.get("name") or "")).strip()
+                summary_raw = re.sub(r"<[^>]+>", " ", str(row.get("summary") or show_obj.get("summary") or ""))
+                schedule_items.append(
+                    {
+                        "show": show_name,
+                        "episode": sanitize_untrusted_text(str(row.get("name") or "")) if row.get("show") is None else "",
+                        "season": row.get("season"),
+                        "number": row.get("number"),
+                        "airdate": sanitize_untrusted_text(str(row.get("airdate") or ymd)),
+                        "airtime": sanitize_untrusted_text(str(row.get("airtime") or "")),
+                        "platform_or_network": channel_name,
+                        "genres": [sanitize_untrusted_text(str(g)) for g in genres[:4]],
+                        "summary": " ".join(sanitize_untrusted_text(summary_raw).split())[:220],
+                    }
+                )
+            final_u = sanitize_untrusted_text(str(res.get("final_url") or tv_url))
+            st_code = int(res.get("status_code") or 200)
+            return (
+                {
+                    "ok": bool(res.get("ok")),
+                    "medium": "tv",
+                    "url": final_u,
+                    "status_code": st_code,
+                    "count": len(schedule_items),
+                    "programs": schedule_items,
+                    "fetches_remaining": int(fetches_remaining),
+                    "cycle_external_fetches_remaining": int(cyc_rem_val),
+                },
+                {"url": final_u, "final_url": final_u, "status_code": st_code, "ok": bool(res.get("ok"))},
+                f"[tune_media(tv) {final_u} -> HTTP {st_code}] {len(schedule_items)} program(s)",
+                0.0,
+            )
+
+        if medium != "radio":
+            return (
+                {
+                    "ok": False,
+                    "error": "invalid_medium",
+                    "message": "`medium` must be 'radio' or 'tv'.",
+                    "fetches_remaining": int(fetches_remaining),
+                    "cycle_external_fetches_remaining": int(cyc_rem_val),
+                },
+                None,
+                "",
+                0.0,
+            )
+
+        stations_found: list[dict[str, Any]] = []
+        target_stream_url = station_url
+        directory_url = ""
+        if not target_stream_url:
+            if query_or_genre:
+                directory_url = (
+                    "https://de1.api.radio-browser.info/json/stations/search"
+                    f"?name={quote(query_or_genre)}&tag={quote(query_or_genre)}"
+                    "&limit=6&hidebroken=true&order=clickcount&reverse=true"
+                )
+            else:
+                directory_url = "https://de1.api.radio-browser.info/json/stations/topclick/6"
+            try:
+                dir_res = await self.external_fetcher.fetch(directory_url)
+            except ExternalFetchError as exc:
+                err_s = sanitize_untrusted_text(str(exc))
+                return (
+                    {
+                        "ok": False,
+                        "medium": "radio",
+                        "url": sanitize_untrusted_text(directory_url),
+                        "error": "external_fetch_error",
+                        "message": err_s,
+                        "fetches_remaining": int(fetches_remaining),
+                        "cycle_external_fetches_remaining": int(cyc_rem_val),
+                    },
+                    {"url": sanitize_untrusted_text(directory_url), "final_url": sanitize_untrusted_text(directory_url), "status_code": None, "ok": False},
+                    f"[tune_media(radio) -> ERROR] {err_s[:180]}",
+                    0.0,
+                )
+
+            try:
+                parsed_dir = json.loads(str(dir_res.get("text") or ""))
+            except json.JSONDecodeError:
+                parsed_dir = None
+            raw_stations = (
+                parsed_dir.get("items")
+                if isinstance(parsed_dir, dict) and isinstance(parsed_dir.get("items"), list)
+                else (parsed_dir if isinstance(parsed_dir, list) else [])
+            )
+            if not raw_stations and query_or_genre:
+                tag_only_url = f"https://de1.api.radio-browser.info/json/stations/bytag/{quote(query_or_genre)}?limit=6&hidebroken=true&order=clickcount&reverse=true"
+                try:
+                    dir_res2 = await self.external_fetcher.fetch(tag_only_url)
+                    parsed_dir2 = json.loads(str(dir_res2.get("text") or ""))
+                    raw_stations = (
+                        parsed_dir2.get("items")
+                        if isinstance(parsed_dir2, dict) and isinstance(parsed_dir2.get("items"), list)
+                        else (parsed_dir2 if isinstance(parsed_dir2, list) else [])
+                    )
+                    directory_url = tag_only_url
+                except Exception:
+                    pass
+
+            for st in raw_stations[:6]:
+                if not isinstance(st, dict):
+                    continue
+                u_res = str(st.get("url_resolved") or st.get("url") or "").strip()
+                stations_found.append(
+                    {
+                        "name": sanitize_untrusted_text(str(st.get("name") or "")).strip(),
+                        "country": sanitize_untrusted_text(str(st.get("country") or st.get("countrycode") or "")).strip(),
+                        "tags": sanitize_untrusted_text(str(st.get("tags") or ""))[:100],
+                        "bitrate_kbps": st.get("bitrate"),
+                        "codec": sanitize_untrusted_text(str(st.get("codec") or "")),
+                        "stream_url": sanitize_untrusted_text(u_res),
+                    }
+                )
+                if not target_stream_url and u_res.lower().startswith(("http://", "https://")):
+                    target_stream_url = u_res
+
+        icy_probe: dict[str, Any] | None = None
+        if target_stream_url:
+            try:
+                icy_probe = await self.external_fetcher.probe_icy_radio_stream(
+                    target_stream_url,
+                    timeout_s=2.0,
+                    max_bytes=32768,
+                )
+            except ExternalFetchError as exc:
+                err_s = sanitize_untrusted_text(str(exc))
+                if station_url:
+                    return (
+                        {
+                            "ok": False,
+                            "medium": "radio",
+                            "station_url": sanitize_untrusted_text(station_url),
+                            "error": "radio_stream_probe_blocked_or_failed",
+                            "message": err_s,
+                            "fetches_remaining": int(fetches_remaining),
+                            "cycle_external_fetches_remaining": int(cyc_rem_val),
+                        },
+                        {
+                            "url": sanitize_untrusted_text(station_url),
+                            "final_url": sanitize_untrusted_text(station_url),
+                            "status_code": None,
+                            "ok": False,
+                            "error": err_s,
+                        },
+                        f"[tune_media(radio, url={sanitize_untrusted_text(station_url)}) -> BLOCKED/ERROR] {err_s[:180]}",
+                        0.0,
+                    )
+                icy_probe = {"ok": False, "url": sanitize_untrusted_text(target_stream_url), "error": err_s}
+
+        rep_url = sanitize_untrusted_text(target_stream_url or directory_url)
+        rep_status = int(icy_probe.get("status_code") or 200) if isinstance(icy_probe, dict) and icy_probe.get("status_code") else 200
+        now_playing = str(icy_probe.get("stream_title") or "") if isinstance(icy_probe, dict) else ""
+        st_label = (
+            (str(icy_probe.get("icy_name") or "") if isinstance(icy_probe, dict) else "")
+            or (stations_found[0]["name"] if stations_found else rep_url)
+        )
+        return (
+            {
+                "ok": True if (stations_found or (isinstance(icy_probe, dict) and icy_probe.get("ok"))) else False,
+                "medium": "radio",
+                "stations": stations_found,
+                "tuned_station": icy_probe,
+                "now_playing": now_playing,
+                "fetches_remaining": int(fetches_remaining),
+                "cycle_external_fetches_remaining": int(cyc_rem_val),
+            },
+            {"url": rep_url, "final_url": rep_url, "status_code": rep_status, "ok": True},
+            f"[tune_media(radio) {st_label} -> HTTP {rep_status}] now_playing={now_playing!r}",
+            0.0,
         )
 
     async def _run_single_tool_call(
@@ -735,25 +1350,54 @@ class BuiltinExecutorHarness(ExecutorHarness):
         tc: ToolCallRecord,
         *,
         cycle_id: int,
-        fetch_slot_granted: bool,
+        fetch_slot_status: str,
         fetches_remaining: int = 0,
+        cycle_fetches_remaining: int | None = None,
         allow_external_fetch: bool = True,
         allow_vault_read: bool = True,
-    ) -> tuple[dict[str, Any], str | None, dict[str, Any] | None, str]:
+        allow_interactive_media: bool = False,
+        waystation_client: Any | None = None,
+    ) -> tuple[dict[str, Any], str | None, dict[str, Any] | None, str, float]:
         name = tc.name.strip()
         args = dict(tc.arguments or {})
         lowered = name.lower()
+        cyc_rem_val = cycle_fetches_remaining if cycle_fetches_remaining is not None else fetches_remaining
 
-        if name == "fetch_external_text" and not allow_external_fetch:
+        if name in EXTERNAL_SENSORY_TOOL_NAMES and not allow_external_fetch:
             return (
                 {
                     "ok": False,
                     "error": "workspace_capability_denied",
-                    "message": "External HTTP fetches (`fetch_external_text`) are disabled in this workspace.",
+                    "message": f"External network/sensory tools (`{name}`) are disabled in this workspace.",
                 },
                 None,
                 None,
                 "",
+                0.0,
+            )
+        if name == PLAY_INTERACTIVE_SESSION_STUB_TOOL.name:
+            if not allow_interactive_media:
+                return (
+                    {
+                        "ok": False,
+                        "error": "workspace_capability_denied",
+                        "message": "Interactive media/game slot (`allow_interactive_media`) is not active in this workspace.",
+                    },
+                    None,
+                    None,
+                    "",
+                    0.0,
+                )
+            return (
+                {
+                    "ok": False,
+                    "error": "interactive_media_session_not_enabled",
+                    "message": "Reserved interactive game/media session slot stub (low-latency multimodal driver not mounted).",
+                },
+                None,
+                None,
+                "",
+                0.0,
             )
         if lowered.startswith("vault_") and name in ("vault_list_tags", "vault_search", "vault_read_fragment") and not allow_vault_read:
             return (
@@ -765,6 +1409,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 None,
                 None,
                 "",
+                0.0,
             )
 
         if lowered.startswith("vault_") and name not in ("vault_list_tags", "vault_search", "vault_read_fragment"):
@@ -777,6 +1422,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 None,
                 None,
                 "",
+                0.0,
             )
 
         if name not in EXECUTOR_ALLOWED_TOOL_NAMES:
@@ -792,6 +1438,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 None,
                 None,
                 "",
+                0.0,
             )
 
         if name == "vault_list_tags":
@@ -804,11 +1451,12 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     None,
                     None,
                     f"vault_list_tags -> {summary.get('total_fragments', 0)} fragment(s), tags={summary.get('tags', {})}",
+                    0.0,
                 )
             except (KeystoreIsolationError, ObservationIsolationError):
                 raise
             except (VaultError, PermissionError) as exc:
-                return ({"ok": False, "error": "vault_error", "message": str(exc)}, None, None, "")
+                return ({"ok": False, "error": "vault_error", "message": str(exc)}, None, None, "", 0.0)
 
         if name == "vault_search":
             self._assert_target_not_isolated(self.paths.vault_dir)
@@ -826,11 +1474,12 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     None,
                     None,
                     f"vault_search({query!r}) -> {len(matches)} match(es): {hit_ids}",
+                    0.0,
                 )
             except (KeystoreIsolationError, ObservationIsolationError):
                 raise
             except (VaultError, PermissionError) as exc:
-                return ({"ok": False, "error": "vault_error", "message": str(exc)}, None, None, "")
+                return ({"ok": False, "error": "vault_error", "message": str(exc)}, None, None, "", 0.0)
 
         if name == "vault_read_fragment":
             self._assert_target_not_isolated(self.paths.vault_dir)
@@ -862,13 +1511,14 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     frag.meta.id,
                     None,
                     f"[v:{frag.meta.id}] {frag.meta.title}: {snippet}",
+                    0.0,
                 )
             except (KeystoreIsolationError, ObservationIsolationError):
                 raise
             except (VaultAccessError, VaultWriteForbiddenError) as exc:
-                return ({"ok": False, "error": "vault_access_denied", "message": str(exc)}, None, None, "")
+                return ({"ok": False, "error": "vault_access_denied", "message": str(exc)}, None, None, "", 0.0)
             except (VaultError, FileNotFoundError) as exc:
-                return ({"ok": False, "error": "vault_read_failed", "message": str(exc)}, None, None, "")
+                return ({"ok": False, "error": "vault_read_failed", "message": str(exc)}, None, None, "", 0.0)
 
         if name == "read_workspace_state":
             target = str(args.get("target", "")).strip()
@@ -900,6 +1550,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     None,
                     None,
                     f"read_workspace_state({target}) -> {eff_chars}/{limit_chars} chars",
+                    0.0,
                 )
             if target == "inbox":
                 items = self._inbox_items_getter()
@@ -908,6 +1559,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     None,
                     None,
                     f"read_workspace_state(inbox) -> {len(items)} item(s)",
+                    0.0,
                 )
             if target == "cycle_notes":
                 notes = list(self._cycle_notes_getter())
@@ -916,12 +1568,14 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     None,
                     None,
                     f"read_workspace_state(cycle_notes) -> {len(notes)} note(s)",
+                    0.0,
                 )
             return (
                 {"ok": False, "error": "invalid_target", "message": f"Unsupported target: {target!r}"},
                 None,
                 None,
                 "",
+                0.0,
             )
 
         if name == "inspect_signer_transparency":
@@ -946,7 +1600,45 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 None,
                 None,
                 f"inspect_signer_transparency -> signer_sha256={str(report.get('signer_source_sha256', ''))[:16]}...",
+                0.0,
             )
+
+        if name in ("surf_feed", "tune_media"):
+            if fetch_slot_status == "cycle_exhausted":
+                exhausted = self._cycle_exhausted_payload()
+                return (exhausted, None, None, f"[{name} -> CYCLE SENSORY QUOTA EXHAUSTED]", 0.0)
+            if fetch_slot_status == "dispatch_exhausted":
+                return (
+                    {
+                        "ok": False,
+                        "error": "executor_fetch_quota_exceeded",
+                        "limit": self.max_fetches_per_dispatch,
+                        "fetches_remaining": 0,
+                        "cycle_external_fetches_remaining": int(cyc_rem_val),
+                        "message": (
+                            f"Reached executor_max_fetches_per_dispatch ({self.max_fetches_per_dispatch}); "
+                            "synthesize briefing from gathered facts."
+                        ),
+                    },
+                    None,
+                    None,
+                    "",
+                    0.0,
+                )
+            if name == "surf_feed":
+                payload_s, url_rec_s, sum_s, cost_s = await self._execute_surf_feed(
+                    args,
+                    fetches_remaining=fetches_remaining,
+                    cycle_fetches_remaining=cycle_fetches_remaining,
+                    waystation_client=waystation_client,
+                )
+                return (payload_s, None, url_rec_s, sum_s, cost_s)
+            payload_m, url_rec_m, sum_m, cost_m = await self._execute_tune_media(
+                args,
+                fetches_remaining=fetches_remaining,
+                cycle_fetches_remaining=cycle_fetches_remaining,
+            )
+            return (payload_m, None, url_rec_m, sum_m, cost_m)
 
         if name == "fetch_external_text":
             url = str(args.get("url", "")).strip()
@@ -957,18 +1649,24 @@ class BuiltinExecutorHarness(ExecutorHarness):
                         "error": "empty_url",
                         "message": "url cannot be empty.",
                         "fetches_remaining": int(fetches_remaining),
+                        "cycle_external_fetches_remaining": int(cyc_rem_val),
                     },
                     None,
                     None,
                     "",
+                    0.0,
                 )
-            if not fetch_slot_granted:
+            if fetch_slot_status == "cycle_exhausted":
+                exhausted = self._cycle_exhausted_payload()
+                return (exhausted, None, None, f"[{sanitize_untrusted_text(url)} -> CYCLE SENSORY QUOTA EXHAUSTED]", 0.0)
+            if fetch_slot_status != "granted":
                 return (
                     {
                         "ok": False,
                         "error": "executor_fetch_quota_exceeded",
                         "limit": self.max_fetches_per_dispatch,
                         "fetches_remaining": 0,
+                        "cycle_external_fetches_remaining": int(cyc_rem_val),
                         "message": (
                             f"Reached executor_max_fetches_per_dispatch ({self.max_fetches_per_dispatch}); "
                             "synthesize briefing from gathered facts."
@@ -977,6 +1675,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     None,
                     None,
                     "",
+                    0.0,
                 )
             t0 = time.perf_counter()
             try:
@@ -1001,10 +1700,12 @@ class BuiltinExecutorHarness(ExecutorHarness):
                         "error": "external_fetch_error",
                         "message": err_str,
                         "fetches_remaining": int(fetches_remaining),
+                        "cycle_external_fetches_remaining": int(cyc_rem_val),
                     },
                     None,
                     err_entry,
                     f"[{sanitize_untrusted_text(url)} -> FETCH ERROR] {err_str[:220]}",
+                    0.0,
                 )
 
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -1036,14 +1737,16 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     "format_detected": sanitize_untrusted_text(str(res.get("format_detected") or "text")),
                     "truncated": char_truncated,
                     "fetches_remaining": int(fetches_remaining),
+                    "cycle_external_fetches_remaining": int(cyc_rem_val),
                     "text": clipped_text,
                 },
                 None,
                 ok_entry,
                 f"[{safe_final_url} -> HTTP {status_code}] {preview}",
+                0.0,
             )
 
-        return ({"ok": False, "error": "unknown_tool", "message": f"Unknown tool: {name}"}, None, None, "")
+        return ({"ok": False, "error": "unknown_tool", "message": f"Unknown tool: {name}"}, None, None, "", 0.0)
 
 
 def _extract_pi_message_text(msg: dict[str, Any]) -> str:
@@ -1607,8 +2310,9 @@ class PiSubprocessExecutorHarness(ExecutorHarness):
         cycle_id: int,
         allow_external_fetch: bool = True,
         allow_vault_read: bool = True,
+        allow_interactive_media: bool = False,
     ) -> ExecutorTurnResult:
-        _ = (allow_external_fetch, allow_vault_read)
+        _ = (allow_external_fetch, allow_vault_read, allow_interactive_media)
         assert_safe_executor_instruction(self.paths, instruction)
         clean_instruction = sanitize_untrusted_text(str(instruction or "").strip())
         if not clean_instruction:
@@ -1833,6 +2537,8 @@ def build_executor_harness(
     on_fetch: Callable[[dict[str, Any]], None] | None = None,
     max_fetch_chars_per_url: int = 12000,
     max_homecoming_chars: int = 12000,
+    cycle_fetch_quota: CycleExternalFetchQuotaTracker | None = None,
+    waystation_client: Any | None = None,
     clock: Callable[[], datetime] | None = None,
 ) -> ExecutorHarness:
     """Instantiate the configured pluggable Executor backend (`builtin` or `pi`)."""
@@ -1865,6 +2571,8 @@ def build_executor_harness(
             on_fetch=on_fetch,
             max_fetch_chars_per_url=max_fetch_chars_per_url,
             max_homecoming_chars=max_homecoming_chars,
+            cycle_fetch_quota=cycle_fetch_quota,
+            waystation_client=waystation_client,
             clock=clock,
         )
     raise ValueError(f"Unsupported executor_backend: {config.executor_backend!r}")
@@ -1875,9 +2583,11 @@ __all__ = [
     "EXECUTOR_ALLOWED_TOOL_NAMES",
     "EXECUTOR_SYSTEM_PROMPT",
     "EXECUTOR_TOOLS",
+    "EXTERNAL_SENSORY_TOOL_NAMES",
     "ExecutorHarness",
     "ExecutorTurnResult",
     "PI_EXECUTOR_SYSTEM_PROMPT",
+    "PLAY_INTERACTIVE_SESSION_STUB_TOOL",
     "PiSubprocessExecutorHarness",
     "assert_safe_executor_instruction",
     "assert_safe_executor_tool_call",

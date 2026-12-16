@@ -67,7 +67,9 @@ from harness.principal import (
     DEEPSEEK_STOP_SEQUENCES,
     DEEPSEEK_USER_TOKEN,
     GENESIS_EXECUTOR_ACK_A1,
+    PROTOTYPE_COLLOQUIAL_AWAKENING_REACTIONS_V3,
     PROTOTYPE_CYBER_AWAKENING_REACTIONS,
+    STANCE_COLLOQUIAL_AWAKENING_REACTIONS_V3,
     STANCE_CYBER_AWAKENING_REACTIONS,
     TRAVELER_WAKE_MOVES,
     PrincipalWorkingMemory,
@@ -96,6 +98,7 @@ from traveler.genesis import CARBON_PROTOTYPE_POOL, OPEN_WORLD_COMPASS_TAGS, OPE
 from traveler.home import HomePortManager
 from traveler.mail import InboundEmail, MaildirDriver, process_inbound_emails
 from traveler.runner import (
+    LEGACY_TRAVELER_CHARTER_V2,
     TravelerCharter,
     TravelerRunner,
     TravelerRuntimeState,
@@ -237,7 +240,10 @@ async def test_genesis_cyber_awakening_dialogue_byte_constancy_and_persona_bindi
     saved_cfg = HarnessConfig.load(trav_paths.config_file)
     assert saved_cfg.principal_inference_mode == "native_user_slot"
     assert saved_cfg.awakening_stance == "curious"
-    assert PROTOTYPE_CYBER_AWAKENING_REACTIONS["P03"] in build_traveler_static_prefix(saved_charter)
+    assert PROTOTYPE_COLLOQUIAL_AWAKENING_REACTIONS_V3["P03"] in build_traveler_static_prefix(saved_charter)
+    assert PROTOTYPE_CYBER_AWAKENING_REACTIONS["P03"] in build_traveler_static_prefix(
+        replace(saved_charter, version=LEGACY_TRAVELER_CHARTER_V2)
+    )
 
     # Backward compatibility: strip `persona_prototype_id` from JSON to simulate pre-A2 charter file
     legacy_raw = json.loads(trav_paths.traveler_charter_json.read_text(encoding="utf-8"))
@@ -246,8 +252,12 @@ async def test_genesis_cyber_awakening_dialogue_byte_constancy_and_persona_bindi
     legacy_charter_path.write_text(json.dumps(legacy_raw, ensure_ascii=False), encoding="utf-8")
     loaded_legacy = TravelerCharter.load(legacy_charter_path)
     assert loaded_legacy.persona_prototype_id == ""
-    assert STANCE_CYBER_AWAKENING_REACTIONS["curious"] in build_traveler_static_prefix(
+    assert STANCE_COLLOQUIAL_AWAKENING_REACTIONS_V3["curious"] in build_traveler_static_prefix(
         loaded_legacy,
+        awakening_stance="curious",
+    )
+    assert STANCE_CYBER_AWAKENING_REACTIONS["curious"] in build_traveler_static_prefix(
+        replace(loaded_legacy, version=LEGACY_TRAVELER_CHARTER_V2),
         awakening_stance="curious",
     )
 
@@ -1234,6 +1244,7 @@ async def test_traveler_end_to_end_native_user_slot_cycle_closed_loop(
         homing_reserve_floor_usd=0.80,
         harness_config=trav_cfg,
         temperament_override="P03",
+        charter_version=LEGACY_TRAVELER_CHARTER_V2,
         allow_os_entropy_only=True,
         now=clock(),
         subprocess_runner=_offline_sdr_fail,

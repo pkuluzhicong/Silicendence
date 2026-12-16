@@ -587,6 +587,8 @@ class HarnessConfig:
     max_active_workspaces: int = 6
     max_turns_per_workspace_context: int = 6
     neuromod_semantic_beta: float = 1.0
+    neuromod_drive_alpha: float = 0.45
+    max_external_fetches_per_cycle: int = 10
     passive_stream_feeds_per_cycle: int = 4
     passive_stream_epsilon_floor: float = 0.40
     passive_stream_max_chars: int = 2000
@@ -657,6 +659,9 @@ class HarnessConfig:
         clean_ws_arch = str(self.workspace_architecture_mode or "workspace_tree").strip().lower()
         if clean_ws_arch != self.workspace_architecture_mode:
             object.__setattr__(self, "workspace_architecture_mode", clean_ws_arch)
+        clamped_alpha = max(0.35, min(0.55, float(self.neuromod_drive_alpha)))
+        if clamped_alpha != self.neuromod_drive_alpha:
+            object.__setattr__(self, "neuromod_drive_alpha", clamped_alpha)
         clamped_eps = max(MIN_PASSIVE_STREAM_EPSILON_FLOOR, min(1.0, float(self.passive_stream_epsilon_floor)))
         if clamped_eps != self.passive_stream_epsilon_floor:
             object.__setattr__(self, "passive_stream_epsilon_floor", clamped_eps)
@@ -749,6 +754,10 @@ class HarnessConfig:
             raise ValueError("max_turns_per_workspace_context must be >= 2")
         if float(self.neuromod_semantic_beta) < 0.0:
             raise ValueError("neuromod_semantic_beta must be >= 0.0")
+        if not (0.35 <= float(self.neuromod_drive_alpha) <= 0.55):
+            raise ValueError("neuromod_drive_alpha must lie within [0.35, 0.55]")
+        if int(self.max_external_fetches_per_cycle) < 1:
+            raise ValueError("max_external_fetches_per_cycle must be >= 1")
         if int(self.passive_stream_feeds_per_cycle) < 0:
             raise ValueError("passive_stream_feeds_per_cycle must be >= 0")
         if not (MIN_PASSIVE_STREAM_EPSILON_FLOOR <= float(self.passive_stream_epsilon_floor) <= 1.0):
@@ -879,6 +888,8 @@ class HarnessConfig:
             max_active_workspaces=int(data.get("max_active_workspaces", 6)),
             max_turns_per_workspace_context=int(data.get("max_turns_per_workspace_context", 6)),
             neuromod_semantic_beta=float(data.get("neuromod_semantic_beta", 1.0)),
+            neuromod_drive_alpha=max(0.35, min(0.55, float(data.get("neuromod_drive_alpha", 0.45)))),
+            max_external_fetches_per_cycle=int(data.get("max_external_fetches_per_cycle", 10)),
             passive_stream_feeds_per_cycle=int(data.get("passive_stream_feeds_per_cycle", 4)),
             passive_stream_epsilon_floor=max(
                 MIN_PASSIVE_STREAM_EPSILON_FLOOR,

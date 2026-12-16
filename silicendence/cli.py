@@ -803,6 +803,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional circadian daily wakeup preference anchor in 24-hour 'HH:MM' UTC (e.g. '07:00').",
     )
     t_init_p.add_argument(
+        "--max-external-fetches-per-cycle",
+        dest="max_external_fetches_per_cycle",
+        type=int,
+        default=10,
+        help="Shared cycle-wide external sensory fetch quota across all workspaces (default: 10).",
+    )
+    t_init_p.add_argument(
         "--temperament",
         dest="temperament",
         default=None,
@@ -2132,6 +2139,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             preferred_daily_wake_utc=args.daily_wake_utc,
             beacon_watch_interval_s=args.beacon_watch_interval_s,
             max_consecutive_degraded_cycles=args.max_consecutive_degraded_cycles,
+            max_external_fetches_per_cycle=int(args.max_external_fetches_per_cycle),
         )
         charter, receipt, info = initialize_traveler_data_dir(
             paths,

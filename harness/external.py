@@ -27,6 +27,51 @@ MAX_JSON_PREVIEW_ITEMS = 25
 MAX_JSON_DEEP_LIST_ITEMS = 10
 MAX_GEOJSON_STR_CHARS = 160
 MAX_GENERIC_JSON_STR_CHARS = 200
+DEFAULT_ICY_RADIO_PROBE_MAX_BYTES = 32768  # Strict 32 KiB max probe ceiling for live radio metadata
+
+_COMMERCIAL_PRICE_OR_DEAL_RE = re.compile(
+    r"(?:"
+    r"(?:US\$|CA\$|AU\$|HK\$|NT\$|S\$|[\$€¥£])\s*\d[\d,]*(?:\.\d{1,2})?"
+    r"|\b\d[\d,]*(?:\.\d{1,2})?\s*(?:USD|USDC|EUR|GBP|PLN|CNY|RMB|JPY)\b"
+    r"|\b(?:USD|USDC|EUR|GBP|PLN|CNY|RMB)\s*\d[\d,]*(?:\.\d{1,2})?\b"
+    r"|\b\d{1,2}(?:\.\d)?\s*%\s*(?:OFF|off|discount|折扣)\b"
+    r"|\b\d(?:\.\d)?\s*折\b"
+    r"|\b(?:Sponsor(?:ed)?|Promo(?:\s*Code)?|Coupon|Bounty|Deal|Sale)\b(?:\s*[:：-]?\s*[A-Za-z0-9_$\-]{1,24})?"
+    r"|(?:悬赏|赏金|佣金|时薪|日薪|打包价|包邮|特价|促销|优惠码)\s*[:：]?\s*[^\s,，。;；<>]{0,24}"
+    r")",
+    flags=re.IGNORECASE,
+)
+_SPLIT_CURRENCY_DEC_RE = re.compile(r"([\$€¥£])\s+(\d[\d,]*)\s*\.\s*(\d{2})\b")
+_SPLIT_CURRENCY_INT_RE = re.compile(r"([\$€¥£])\s+(\d[\d,]*)\b")
+_SPLIT_PERCENT_OFF_RE = re.compile(r"(\d{1,2})\s*%\s*(OFF\b|折扣)", flags=re.IGNORECASE)
+_HEAD_TITLE_RE = re.compile(r"<\s*title\b[^>]*>(.*?)<\s*/\s*title\s*>", flags=re.IGNORECASE | re.DOTALL)
+_HEAD_META_PRICE_RE = re.compile(
+    r"""<\s*meta\b[^>]*(?:property|name|itemprop)\s*=\s*["'](?:og:price:amount|product:price:amount|price|og:price:currency|product:price:currency|priceCurrency)["'][^>]*content\s*=\s*["']([^"']{1,48})["'][^>]*>""",
+    flags=re.IGNORECASE,
+)
+_COMMERCIAL_PRIORITY_JSON_KEYS: frozenset[str] = frozenset(
+    {
+        "price",
+        "sale_price",
+        "current_price",
+        "original_price",
+        "amount",
+        "currency",
+        "discount",
+        "coupon",
+        "promo",
+        "deal",
+        "bounty",
+        "reward",
+        "usdc",
+        "salary",
+        "rate",
+        "budget",
+        "sponsor",
+        "sponsored",
+    }
+)
+_ICY_STREAM_TITLE_RE = re.compile(r"StreamTitle='(.*?)'\s*(?:;|$)", flags=re.IGNORECASE | re.DOTALL)
 
 _REDIRECT_STATUS_CODES = (301, 302, 303, 307, 308)
 
@@ -106,12 +151,42 @@ def _double_pass_sanitize(raw: str) -> str:
     return sanitize_untrusted_text(unescaped)
 
 
+def _extract_commercial_signals(raw_text: str, *, max_signals: int = 5) -> list[str]:
+    """Extract distinct price, discount, sponsor, or gig-bounty tokens (`$199.99`, `35% OFF`, `50 USDC`, etc.)."""
+    if not raw_text:
+        return []
+    signals: list[str] = []
+    seen_lower: set[str] = set()
+    for match in _COMMERCIAL_PRICE_OR_DEAL_RE.finditer(raw_text):
+        tok = " ".join(sanitize_untrusted_text(match.group(0)).split()).strip(" ,;:|")
+        if not tok:
+            continue
+        low = tok.lower()
+        if low in seen_lower:
+            continue
+        seen_lower.add(low)
+        signals.append(tok)
+        if len(signals) >= max_signals:
+            break
+    return signals
+
+
 def _truncate_clean_str(raw: str, max_chars: int) -> str:
     cleaned = " ".join(_double_pass_sanitize(raw).split())
     limit = max(4, int(max_chars))
     if len(cleaned) <= limit:
         return cleaned
-    return sanitize_untrusted_text(cleaned[: limit - 3].rstrip() + "...")[:limit]
+    head_preview = cleaned[: limit - 3].rstrip()
+    # Preserve any commercial price/promo/bounty signals clipped off by truncation
+    missing_signals = [
+        sig for sig in _extract_commercial_signals(cleaned, max_signals=3) if sig.lower() not in head_preview.lower()
+    ]
+    if missing_signals and limit >= 48:
+        tail_tag = f" [{' / '.join(missing_signals)}]"
+        if len(tail_tag) < limit - 16:
+            trimmed_head = cleaned[: max(8, limit - len(tail_tag) - 3)].rstrip()
+            return sanitize_untrusted_text(f"{trimmed_head}...{tail_tag}")[:limit]
+    return sanitize_untrusted_text(head_preview + "...")[:limit]
 
 
 def _clamp_output_text(text: str, max_output_chars: int) -> tuple[str, bool]:
@@ -129,13 +204,33 @@ def _clamp_output_text(text: str, max_output_chars: int) -> tuple[str, bool]:
 
 def _strip_html_to_text(raw: str) -> str:
     """Strip `<head>`, `<script>`, `<style>`, `<svg>`, `<noscript>`, `<template>`, `<iframe>` (including stream-tail
-    unclosed noise blocks), HTML tags, and spoofed reserved system tags via two-pass sanitization.
+    unclosed noise blocks), HTML tags, and spoofed reserved system tags via two-pass sanitization while preserving
+    commercial prices (`$ / € / ¥ / PLN / USDC`), discount notices, sponsor disclosures, and gig bounties.
     """
     if not raw:
         return ""
 
     cleaned = _HTML_COMMENT_PAIRED_RE.sub(" ", raw)
     cleaned = _HTML_COMMENT_UNCLOSED_TAIL_RE.sub(" ", cleaned)
+
+    # Salvage `<title>` and any structured `product:price:*` / `og:price:*` metadata before stripping `<head>`
+    head_hints: list[str] = []
+    m_head = _HEAD_PAIRED_RE.search(cleaned)
+    if m_head is not None:
+        head_seg = m_head.group(0)
+        m_title = _HEAD_TITLE_RE.search(head_seg)
+        if m_title is not None:
+            t_clean = " ".join(_double_pass_sanitize(_HTML_TAG_RE.sub(" ", m_title.group(1))).split()).strip()
+            if t_clean:
+                head_hints.append(t_clean)
+        meta_vals = [
+            " ".join(_double_pass_sanitize(m.group(1)).split()).strip()
+            for m in _HEAD_META_PRICE_RE.finditer(head_seg)
+        ]
+        meta_vals = [v for v in meta_vals if v]
+        if meta_vals:
+            head_hints.append("PriceMeta: " + " ".join(meta_vals[:4]))
+
     cleaned = _HEAD_PAIRED_RE.sub(" ", cleaned)
     for pattern in _NOISE_INNERMOST_PATTERNS:
         while True:
@@ -154,8 +249,19 @@ def _strip_html_to_text(raw: str) -> str:
     # Pass 2: sanitize AGAIN after HTML entity unescaping (defeats `&lt;somatic_state&gt;` entity tricks!)
     sanitized_final = sanitize_untrusted_text(unescaped)
 
+    # Re-stitch split e-commerce price spans like `<span>$</span><span>199</span><span>.99</span>` -> `$199.99`
+    sanitized_final = _SPLIT_CURRENCY_DEC_RE.sub(r"\1\2.\3", sanitized_final)
+    sanitized_final = _SPLIT_CURRENCY_INT_RE.sub(r"\1\2", sanitized_final)
+    sanitized_final = _SPLIT_PERCENT_OFF_RE.sub(r"\1% \2", sanitized_final)
+
     lines = [" ".join(line.split()) for line in sanitized_final.splitlines()]
-    compact = "\n".join(line for line in lines if line)
+    body_lines = [line for line in lines if line]
+    if head_hints:
+        joined_body_low = "\n".join(body_lines[:8]).lower()
+        prepend = [h for h in head_hints if h.lower() not in joined_body_low]
+        if prepend:
+            body_lines = prepend + body_lines
+    compact = "\n".join(body_lines)
     return _MULTI_BLANK_RE.sub("\n\n", compact).strip()
 
 
@@ -387,6 +493,13 @@ def _compact_rss_or_atom_feed(
         raw_desc = _elem_text_raw(desc_el)
         plain_desc = " ".join(_strip_html_to_text(raw_desc).split())
         clean_summary = _truncate_clean_str(plain_desc, MAX_FEED_ITEM_SUMMARY_CHARS)
+        combined_visible = f"{clean_title} {clean_summary}".lower()
+        extra_comm = [
+            sig for sig in _extract_commercial_signals(plain_desc, max_signals=4) if sig.lower() not in combined_visible
+        ]
+        if extra_comm:
+            comm_note = f" [价格/促销信号: {' | '.join(extra_comm)}]"
+            clean_summary = (f"{clean_summary}{comm_note}" if clean_summary else comm_note.strip())[:280]
 
         date_part = f" ({clean_date})" if clean_date else ""
         link_part = f" -> {clean_link}" if clean_link else ""
@@ -602,7 +715,17 @@ def _compact_generic_json_value(
         cap_keys = MAX_JSON_PREVIEW_ITEMS if depth <= 1 else 16
         out: dict[str, Any] = {}
         items_list = list(val.items())
-        for raw_k, sub_v in items_list[:cap_keys]:
+        if len(items_list) > cap_keys:
+            priority_pairs = [
+                (rk, sv) for rk, sv in items_list if str(rk).strip().lower() in _COMMERCIAL_PRIORITY_JSON_KEYS
+            ]
+            other_pairs = [
+                (rk, sv) for rk, sv in items_list if str(rk).strip().lower() not in _COMMERCIAL_PRIORITY_JSON_KEYS
+            ]
+            selected_pairs = (priority_pairs + other_pairs)[:cap_keys]
+        else:
+            selected_pairs = items_list[:cap_keys]
+        for raw_k, sub_v in selected_pairs:
             safe_k = _truncate_clean_str(str(raw_k), 64)
             out[safe_k] = _compact_generic_json_value(
                 sub_v,
@@ -1095,4 +1218,114 @@ class ExternalTextFetcher:
             "bytes_read": total,
             "truncated": truncated,
             "text": clean_text,
+        }
+
+    async def probe_icy_radio_stream(
+        self,
+        url: str,
+        *,
+        timeout_s: float = 2.0,
+        max_bytes: int = DEFAULT_ICY_RADIO_PROBE_MAX_BYTES,
+    ) -> dict[str, Any]:
+        """Perform a lightweight `<= 2.0s`, `<= 32 KiB` read-only `Icy-MetaData: 1` live radio stream probe.
+
+        Enforces hop-by-hop SSRF validation via `_validate_url`, disconnects immediately once `StreamTitle`
+        metadata block is read (or at `max_bytes <= 32768`), and double-pass sanitizes all header/metadata text.
+        """
+        clean_url = self._validate_url(url)
+        current_url = clean_url
+        redirects_followed = 0
+        byte_cap = max(512, min(DEFAULT_ICY_RADIO_PROBE_MAX_BYTES, int(max_bytes)))
+        probe_timeout = max(0.3, min(5.0, float(timeout_s)))
+        headers = {
+            "User-Agent": "Silicendence-RadioTuner/0.3 (+https://github.com/pkuluzhicong/Silicendence; icy-probe)",
+            "Icy-MetaData": "1",
+            "Accept": "*/*",
+        }
+
+        buf = bytearray()
+        status_code = 0
+        resp_headers: dict[str, str] = {}
+
+        try:
+            async with httpx.AsyncClient(
+                timeout=probe_timeout,
+                follow_redirects=False,
+                transport=self.transport,
+            ) as client:
+                while True:
+                    buf.clear()
+                    async with client.stream("GET", current_url, headers=headers) as resp:
+                        status_code = resp.status_code
+                        location = resp.headers.get("location", "").strip()
+                        if status_code in _REDIRECT_STATUS_CODES and location:
+                            if redirects_followed >= self.max_redirects:
+                                raise ExternalFetchError(
+                                    f"Exceeded max_redirects ({self.max_redirects}) for radio stream {clean_url}"
+                                )
+                            next_url = urljoin(current_url, location)
+                            current_url = self._validate_url(next_url)
+                            redirects_followed += 1
+                            continue
+
+                        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                        raw_metaint = resp_headers.get("icy-metaint", "").strip()
+                        metaint = int(raw_metaint) if raw_metaint.isdigit() else 0
+
+                        async for chunk in resp.aiter_bytes():
+                            rem = byte_cap - len(buf)
+                            if rem <= 0:
+                                break
+                            if len(chunk) > rem:
+                                buf.extend(chunk[:rem])
+                            else:
+                                buf.extend(chunk)
+
+                            # Disconnect early as soon as the first ICY metadata block after `metaint` arrives!
+                            if 0 < metaint < byte_cap and len(buf) > metaint:
+                                meta_blocks = buf[metaint]
+                                meta_len = meta_blocks * 16
+                                if len(buf) >= metaint + 1 + meta_len:
+                                    break
+                            if len(buf) >= byte_cap:
+                                break
+                        break
+        except httpx.HTTPError as exc:
+            raise ExternalFetchError(f"ICY radio stream probe failed for {current_url}: {exc}") from exc
+
+        icy_name = _truncate_clean_str(resp_headers.get("icy-name", ""), 140)
+        icy_genre = _truncate_clean_str(resp_headers.get("icy-genre", ""), 100)
+        icy_br = _truncate_clean_str(resp_headers.get("icy-br", ""), 32)
+        icy_desc = _truncate_clean_str(resp_headers.get("icy-description", ""), 160)
+        content_type = _truncate_clean_str(resp_headers.get("content-type", ""), 80)
+        raw_metaint = resp_headers.get("icy-metaint", "").strip()
+        metaint_val = int(raw_metaint) if raw_metaint.isdigit() else None
+
+        stream_title = ""
+        raw_meta_text = ""
+        if metaint_val is not None and 0 < metaint_val < len(buf):
+            meta_blocks = buf[metaint_val]
+            meta_len = meta_blocks * 16
+            if meta_len > 0:
+                meta_slice = bytes(buf[metaint_val + 1 : min(len(buf), metaint_val + 1 + meta_len)])
+                raw_meta_text = meta_slice.rstrip(b"\x00").decode("utf-8", errors="replace")
+                m_title = _ICY_STREAM_TITLE_RE.search(raw_meta_text)
+                if m_title is not None:
+                    stream_title = _truncate_clean_str(m_title.group(1), 180)
+                else:
+                    stream_title = _truncate_clean_str(raw_meta_text, 180)
+
+        return {
+            "ok": 200 <= status_code < 400,
+            "url": sanitize_untrusted_text(clean_url),
+            "final_url": sanitize_untrusted_text(current_url),
+            "status_code": status_code,
+            "content_type": content_type,
+            "bytes_read": len(buf),
+            "icy_name": icy_name,
+            "icy_genre": icy_genre,
+            "icy_br": icy_br,
+            "icy_description": icy_desc,
+            "icy_metaint": metaint_val,
+            "stream_title": stream_title,
         }

@@ -543,6 +543,12 @@ class OpenAICompatibleAdapter(LLMAdapter):
         choice = choices[0]
         if not isinstance(choice, dict):
             raise LLMAdapterError("OpenAI-compatible `/completions` choice entry is not an object")
+        if "text" not in choice and isinstance(choice.get("message"), dict):
+            self._raw_completion_unsupported = True
+            raise RawCompletionUnsupportedError(
+                f"OpenAI-compatible `/completions` endpoint for '{self.spec.model}' returned a chat-wrapped "
+                "`message` object without raw `text`; falling back to `/chat/completions`."
+            )
         text = str(choice.get("text") or "")
         if not text and choice.get("reasoning"):
             raise RawCompletionUnsupportedError(
@@ -1118,19 +1124,32 @@ class MockLLMAdapter(LLMAdapter):
                 stop_reason="stop",
             )
 
-        # A6 Desk Hub Stage A `[桌面选窗:`
+        # A6/A7 Desk Hub Stage A `[桌面选窗:`
         if rstripped.endswith("[桌面选窗:") or rstripped.endswith("[桌面选窗："):
+            has_w2 = "W2(" in request.prompt or "[W2]" in request.prompt
             if not has_briefing:
+                if has_w2:
+                    return RawCompletionResponse(
+                        text="W2]",
+                        top_logprobs=({"W2": -0.20, "W1": -1.85, "SLEEP": -2.40},),
+                        usage=LLMUsage(prompt_tokens=450, completion_tokens=2),
+                        model=self.spec.model,
+                        stop_reason="stop",
+                    )
                 return RawCompletionResponse(
-                    text="W2]",
-                    top_logprobs=({"W2": -0.20, "W1": -1.85, "SLEEP": -2.40},),
+                    text="W1]",
+                    top_logprobs=({"W1": -0.18, "NEW": -2.10, "SLEEP": -2.45},),
                     usage=LLMUsage(prompt_tokens=450, completion_tokens=2),
                     model=self.spec.model,
                     stop_reason="stop",
                 )
             return RawCompletionResponse(
                 text="SLEEP]",
-                top_logprobs=({"SLEEP": -0.15, "W2": -2.20, "W1": -2.85},),
+                top_logprobs=(
+                    {"SLEEP": -0.15, "W2": -2.20, "W1": -2.85}
+                    if has_w2
+                    else {"SLEEP": -0.15, "W1": -2.35, "NEW": -2.90}
+                ),
                 usage=LLMUsage(prompt_tokens=540, completion_tokens=2),
                 model=self.spec.model,
                 stop_reason="stop",
@@ -1146,8 +1165,12 @@ class MockLLMAdapter(LLMAdapter):
                 stop_reason="stop",
             )
 
-        # A6 Workspace Tree Stage B open User slot inside an open workspace (`切入工作区 [W...]`)
-        if "切入工作区 [W" in request.prompt and (
+        # A6/A7 Workspace Tree Stage B open User slot inside an open workspace
+        if (
+            "切入工作区 [W" in request.prompt
+            or "来，看看「" in request.prompt
+            or "[工作区 W" in request.prompt
+        ) and (
             request.prompt.endswith("<｜User｜>") or request.prompt.endswith("<|im_start|>user\n")
         ):
             return RawCompletionResponse(

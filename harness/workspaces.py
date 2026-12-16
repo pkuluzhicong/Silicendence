@@ -52,6 +52,8 @@ class WorkspaceCapabilityFlags:
     allow_external_fetch: bool = True
     allow_vault_read: bool = True
     allow_mail_send: bool = False
+    allow_notes: bool = True
+    allow_interactive_media: bool = False
     phase_transition: str | None = None
 
     def __post_init__(self) -> None:
@@ -65,6 +67,10 @@ class WorkspaceCapabilityFlags:
             if clean_pt != self.phase_transition:
                 object.__setattr__(self, "phase_transition", clean_pt)
 
+    @property
+    def is_pure_mail_workspace(self) -> bool:
+        return bool(self.allow_mail_send and not self.allow_external_fetch and not self.allow_vault_read)
+
     def badge(self) -> str:
         if self.phase_transition:
             return f"phase:{self.phase_transition}"
@@ -75,6 +81,8 @@ class WorkspaceCapabilityFlags:
             parts.append("只读母带/行囊")
         if self.allow_mail_send:
             parts.append("母港家书")
+        if self.allow_interactive_media:
+            parts.append("交互媒体")
         if not parts:
             parts.append("纯内省随想札记")
         return "+".join(parts)
@@ -84,6 +92,8 @@ class WorkspaceCapabilityFlags:
             "allow_external_fetch": bool(self.allow_external_fetch),
             "allow_vault_read": bool(self.allow_vault_read),
             "allow_mail_send": bool(self.allow_mail_send),
+            "allow_notes": bool(self.allow_notes),
+            "allow_interactive_media": bool(self.allow_interactive_media),
             "phase_transition": self.phase_transition,
         }
 
@@ -96,6 +106,8 @@ class WorkspaceCapabilityFlags:
             allow_external_fetch=bool(raw.get("allow_external_fetch", True)),
             allow_vault_read=bool(raw.get("allow_vault_read", True)),
             allow_mail_send=bool(raw.get("allow_mail_send", False)),
+            allow_notes=bool(raw.get("allow_notes", True)),
+            allow_interactive_media=bool(raw.get("allow_interactive_media", False)),
             phase_transition=str(raw_pt).strip().upper() if raw_pt else None,
         )
 
@@ -151,12 +163,12 @@ class OpenWorkspace:
         """
         u_enter = TurnMessage(
             role="assistant",
-            content=f"切入工作区 [{self.handle}]《{self.title}》。",
+            content=f"来，看看「{self.title}」这边。",
         )
-        note_line = f"\n上轮留痕：{self.last_note}" if self.last_note else ""
+        note_line = f"\n上次留话：{self.last_note}" if self.last_note else ""
         a_frame = TurnMessage(
             role="user",
-            content=f"[工作区 {self.handle} · {self.title}（{self.capabilities.badge()}）] {self.opening_framing}{note_line}",
+            content=f"[工作区 {self.handle} · {self.title}（{self.capabilities.badge()}）] 好，这边就绪。{self.opening_framing}{note_line}",
         )
         return u_enter, a_frame
 
@@ -247,8 +259,42 @@ class OpenWorkspace:
         )
 
 
-def create_default_seed_workspaces(*, is_traveler: bool = False, cycle_id: int = 0) -> list[OpenWorkspace]:
-    """Create lightweight, fully editable/archivable starter workspace scaffolds (`W1..W3` or `W1..W4`)."""
+def create_default_seed_workspaces(
+    *,
+    is_traveler: bool = False,
+    cycle_id: int = 0,
+    minimal_starter: bool = False,
+) -> list[OpenWorkspace]:
+    """Create lightweight, fully editable/archivable starter workspace scaffolds.
+
+    When `minimal_starter=True` (`silicendence-traveler-charter-v3` default), seed ONLY `1` general-purpose
+    open desk `W1` ("随手主桌面") so subsequent specialized/leisure/reflection windows grow organically.
+    """
+    if minimal_starter:
+        return [
+            OpenWorkspace(
+                workspace_id="ws-001",
+                handle="W1",
+                title="随手主桌面",
+                opening_framing=(
+                    "通用主桌面：随手刷动态、听电台看节目单、翻旧物行囊、记日常随感"
+                    + ("或给母港写家书" if is_traveler else "")
+                    + "都在这儿；想分专题时随时另开新窗。"
+                ),
+                capabilities=WorkspaceCapabilityFlags(
+                    allow_external_fetch=True,
+                    allow_vault_read=True,
+                    allow_mail_send=bool(is_traveler),
+                    allow_notes=True,
+                    allow_interactive_media=False,
+                ),
+                drive_affinity=(0.55, 0.50, 0.35, 0.15),
+                origin="seed",
+                created_cycle=cycle_id,
+                last_active_cycle=cycle_id,
+            )
+        ]
+
     seeds = [
         OpenWorkspace(
             workspace_id="ws-001",
@@ -333,15 +379,22 @@ class WorkspaceRegistry:
         workspaces: Sequence[OpenWorkspace] | None = None,
         *,
         is_traveler: bool = False,
+        minimal_starter: bool = False,
         next_handle_seq: int | None = None,
         current_active_handle: str | None = None,
     ) -> None:
         if workspaces is None:
-            ws_list = create_default_seed_workspaces(is_traveler=is_traveler)
+            ws_list = create_default_seed_workspaces(
+                is_traveler=is_traveler,
+                minimal_starter=minimal_starter,
+            )
         else:
             ws_list = list(workspaces)
             if not ws_list:
-                ws_list = create_default_seed_workspaces(is_traveler=is_traveler)
+                ws_list = create_default_seed_workspaces(
+                    is_traveler=is_traveler,
+                    minimal_starter=minimal_starter,
+                )
 
         self.workspaces: list[OpenWorkspace] = ws_list
         max_seen = 0
@@ -503,8 +556,13 @@ class WorkspaceRegistry:
         *,
         cycle_id: int,
         is_traveler: bool = False,
+        external_fetches_remaining: int | None = None,
+        outbound_mail_status: str = "ready",
     ) -> list[WorkspaceCandidateFeatures]:
         """Build shape-agnostic `WorkspaceCandidateFeatures` for all active workspaces + `NEW` + phase exits."""
+        quota_exhausted = external_fetches_remaining is not None and int(external_fetches_remaining) <= 0
+        mail_cooling = str(outbound_mail_status or "ready").strip().lower() == "sent_cooling_down"
+
         candidates: list[WorkspaceCandidateFeatures] = []
         for w in self.active_workspaces():
             is_cur = 1.0 if (self.current_active_handle == w.handle and w.cycle_dwell_turns > 0) else 0.0
@@ -518,20 +576,37 @@ class WorkspaceRegistry:
             )
             cycles_idle = max(0, int(cycle_id) - int(w.last_active_cycle))
             norm_stale = min(1.0, cycles_idle / 4.0) if w.cycle_dwell_turns == 0 else 0.0
+            eff_aff = w.drive_affinity
+
+            if mail_cooling and w.capabilities.is_pure_mail_workspace:
+                # Outbound mail quota is locked for this cycle (`sent_cooling_down`) -> saturate & depress pure mail window
+                rec_yield = 0.0
+                ws_hab = 1.0
+                norm_stale = 0.0
+                eff_aff = (-0.85, -0.80, -0.65, 0.45)
+            elif quota_exhausted and w.capabilities.allow_external_fetch:
+                if not w.capabilities.allow_vault_read and not w.capabilities.allow_mail_send:
+                    rec_yield = 0.0
+                    ws_hab = max(ws_hab, 0.92)
+                    eff_aff = (-0.55, eff_aff[1] * 0.35, max(0.45, eff_aff[2]), max(0.40, eff_aff[3]))
+                else:
+                    eff_aff = (min(0.10, eff_aff[0] * 0.20), eff_aff[1] * 0.70, max(0.40, eff_aff[2]), max(0.30, eff_aff[3]))
+
             candidates.append(
                 WorkspaceCandidateFeatures(
                     handle=w.handle,
-                    drive_affinity=w.drive_affinity,
+                    drive_affinity=eff_aff,
                     local_state=(is_cur, rec_yield, ws_hab, norm_stale),
                     role_kind="open_workspace",
                 )
             )
 
+        new_aff = (-0.50, 0.05, 0.45, -0.20) if quota_exhausted else AFFINITY_SPAWN_NEW
         candidates.append(
             WorkspaceCandidateFeatures(
                 handle="NEW",
-                drive_affinity=AFFINITY_SPAWN_NEW,
-                local_state=(0.0, 0.0, 0.0, 0.0),
+                drive_affinity=new_aff,
+                local_state=(0.0, 0.0, 0.90 if quota_exhausted else 0.0, 0.0),
                 role_kind="spawn_new",
             )
         )
@@ -624,18 +699,20 @@ class WorkspaceRegistry:
         raw: Mapping[str, Any] | None,
         *,
         is_traveler: bool = False,
+        minimal_starter: bool = False,
     ) -> WorkspaceRegistry:
         if not isinstance(raw, Mapping):
-            return cls(is_traveler=is_traveler)
+            return cls(is_traveler=is_traveler, minimal_starter=minimal_starter)
         raw_list = raw.get("workspaces")
         if not isinstance(raw_list, list) or not raw_list:
-            return cls(is_traveler=is_traveler)
+            return cls(is_traveler=is_traveler, minimal_starter=minimal_starter)
         parsed = [OpenWorkspace.from_dict(item) for item in raw_list if isinstance(item, Mapping)]
         if not parsed:
-            return cls(is_traveler=is_traveler)
+            return cls(is_traveler=is_traveler, minimal_starter=minimal_starter)
         return cls(
             parsed,
             is_traveler=is_traveler,
+            minimal_starter=minimal_starter,
             next_handle_seq=int(raw.get("next_handle_seq", len(parsed) + 1) or (len(parsed) + 1)),
         )
 

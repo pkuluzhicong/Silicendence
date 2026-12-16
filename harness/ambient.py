@@ -90,14 +90,35 @@ class PassiveFeedSource:
 
 
 def resolve_feed_url_for_utc(url_template: str, now_utc: datetime) -> str:
-    """Resolve `<YYYY>/<MM>/<DD>` placeholders dynamically using `now_utc`."""
+    """Resolve `<YYYY>/<MM>/<DD>` and `{YYYY-MM-DD}` / `{YYYY}` / `{MM}` / `{DD}` placeholders dynamically using `now_utc`."""
     dt = now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc.astimezone(timezone.utc)
+    ymd = f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}"
     return (
         str(url_template)
+        .replace("<YYYY-MM-DD>", ymd)
+        .replace("{YYYY-MM-DD}", ymd)
         .replace("<YYYY>", f"{dt.year:04d}")
+        .replace("{YYYY}", f"{dt.year:04d}")
         .replace("<MM>", f"{dt.month:02d}")
+        .replace("{MM}", f"{dt.month:02d}")
         .replace("<DD>", f"{dt.day:02d}")
+        .replace("{DD}", f"{dt.day:02d}")
     )
+
+
+_VOLATILE_ENGAGEMENT_BADGE_RE = re.compile(
+    r"(?:\(\s*\d+\s*(?:评|pts|points|comments?|replies)\s*\)|\[\s*[♥★]\s*\d+\s*\])",
+    re.IGNORECASE,
+)
+
+
+def compute_ambient_item_fingerprint(line: str) -> str:
+    """Compute compact 16-hex SHA-256 fingerprint for cross-cycle `<ambient_pulse>` headline deduplication."""
+    stripped = _VOLATILE_ENGAGEMENT_BADGE_RE.sub("", sanitize_untrusted_text(str(line or "")))
+    norm = " ".join(stripped.lower().split()).strip()
+    if not norm:
+        return ""
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
 
 
 def create_default_passive_feed_pool() -> PassiveFeedPool:
@@ -284,6 +305,100 @@ def create_default_passive_feed_pool() -> PassiveFeedPool:
             source_id="en-wiki-featured-today",
             label="Wikipedia Featured & On-This-Day",
             url="https://en.wikipedia.org/api/rest_v1/feed/featured/<YYYY>/<MM>/<DD>",
+            weight=1.10,
+            origin="seed",
+        ),
+        # Modern netizen community hot topics, deals & gigs (Sinophone & global)
+        PassiveFeedSource(
+            source_id="v2ex-hot",
+            label="V2EX 社区最热帖 JSON",
+            url="https://www.v2ex.com/api/topics/hot.json",
+            weight=1.25,
+            origin="seed",
+        ),
+        PassiveFeedSource(
+            source_id="v2ex-all4all",
+            label="V2EX 二手交易与闲置 JSON",
+            url="https://www.v2ex.com/api/topics/show.json?node_name=all4all",
+            weight=1.05,
+            origin="seed",
+        ),
+        PassiveFeedSource(
+            source_id="v2ex-jobs",
+            label="V2EX 酷工作与远程零工 JSON",
+            url="https://www.v2ex.com/api/topics/show.json?node_name=jobs",
+            weight=1.05,
+            origin="seed",
+        ),
+        PassiveFeedSource(
+            source_id="bluesky-whats-hot",
+            label="Bluesky 公共热门动态流 JSON",
+            url="https://public.api.bsky.app/xrpc/app.bsky.feed.getFeed?feed=at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/whats-hot&limit=10",
+            weight=1.20,
+            origin="seed",
+        ),
+        PassiveFeedSource(
+            source_id="mastodon-trends",
+            label="Mastodon 热门动态 JSON",
+            url="https://mastodon.social/api/v1/trends/statuses?limit=10",
+            weight=1.10,
+            origin="seed",
+        ),
+        # Film, celebrity gossip, gaming culture & streaming/TV/radio schedules
+        PassiveFeedSource(
+            source_id="variety-entertainment",
+            label="Variety 影视娱乐资讯 RSS",
+            url="https://variety.com/feed/",
+            weight=1.05,
+            origin="seed",
+        ),
+        PassiveFeedSource(
+            source_id="tmz-gossip",
+            label="TMZ 名人娱乐八卦 RSS",
+            url="https://www.tmz.com/rss.xml",
+            weight=1.00,
+            origin="seed",
+        ),
+        PassiveFeedSource(
+            source_id="polygon-gaming",
+            label="Polygon 游戏与流行文化 RSS",
+            url="https://www.polygon.com/rss/index.xml",
+            weight=1.05,
+            origin="seed",
+        ),
+        PassiveFeedSource(
+            source_id="rps-pc-gaming",
+            label="Rock Paper Shotgun 独立与 PC 游戏 RSS",
+            url="https://www.rockpapershotgun.com/feed",
+            weight=1.00,
+            origin="seed",
+        ),
+        PassiveFeedSource(
+            source_id="tvmaze-web-schedule",
+            label="TVmaze 当日全球流媒体与电视排期 JSON",
+            url="https://api.tvmaze.com/schedule/web?date={YYYY-MM-DD}",
+            weight=1.05,
+            origin="seed",
+        ),
+        PassiveFeedSource(
+            source_id="radiobrowser-topclick",
+            label="Radio-Browser 全球实时热门广播电台 JSON",
+            url="https://de1.api.radio-browser.info/json/stations/topclick/15",
+            weight=1.10,
+            origin="seed",
+        ),
+        # Consumer deals, novel hardware & indie product launches
+        PassiveFeedSource(
+            source_id="slickdeals-frontpage",
+            label="Slickdeals 首页热门商品折扣 RSS",
+            url="https://slickdeals.net/newsearch.php?mode=frontpage&searcharea=deals&searchin=first&rss=1",
+            weight=1.10,
+            origin="seed",
+        ),
+        PassiveFeedSource(
+            source_id="producthunt-feed",
+            label="Product Hunt 新奇硬件与数字服务 Atom",
+            url="https://www.producthunt.com/feed",
             weight=1.10,
             origin="seed",
         ),
@@ -652,29 +767,93 @@ def extract_concise_feed_lines(fetch_res: Mapping[str, Any], *, max_items: int =
                 if cr_lines:
                     return cr_lines
 
-            # Generic JSON array under `items` / `preview`
+            # Bluesky public `app.bsky.feed.getFeed` / `searchPosts` (`feed` or `posts`)
+            if isinstance(obj.get("feed"), list) or isinstance(obj.get("posts"), list):
+                raw_posts = obj.get("feed") if isinstance(obj.get("feed"), list) else obj.get("posts")
+                b_lines: list[str] = []
+                for item in raw_posts or []:
+                    if not isinstance(item, dict):
+                        continue
+                    post = item.get("post") if isinstance(item.get("post"), dict) else item
+                    author = post.get("author") if isinstance(post.get("author"), dict) else {}
+                    rec = post.get("record") if isinstance(post.get("record"), dict) else {}
+                    handle = str(author.get("handle") or author.get("displayName") or "bsky")
+                    txt = str(rec.get("text") or post.get("text") or "").strip()
+                    if txt:
+                        likes = post.get("likeCount")
+                        lk_str = f" [♥{likes}]" if likes is not None else ""
+                        b_lines.append(_one_line_clean(f"@{handle}{lk_str}: {txt}", 150))
+                    if len(b_lines) >= cap:
+                        break
+                if b_lines:
+                    return b_lines
+
+            # Generic JSON array under `items` / `preview` / `data` wrapper
+            if isinstance(obj.get("data"), dict):
+                inner_d = obj["data"]
+                for inner_k in ("items", "feed", "posts", "topics", "stations"):
+                    if isinstance(inner_d.get(inner_k), list) and inner_d[inner_k]:
+                        sub_lines = extract_concise_feed_lines(
+                            {"text": json.dumps(inner_d[inner_k], ensure_ascii=False), "format_detected": "json"},
+                            max_items=cap,
+                        )
+                        if sub_lines:
+                            return sub_lines
+
             for list_key in ("items", "preview", "articles", "entries"):
                 arr = obj.get(list_key)
                 if isinstance(arr, list) and arr:
-                    g_lines = [
-                        _one_line_clean(
-                            str(x.get("title") or x.get("name") or x.get("message") or json.dumps(x, ensure_ascii=False)),
-                            140,
-                        )
-                        for x in arr[:cap]
-                        if isinstance(x, dict)
-                    ]
-                    if g_lines:
-                        return g_lines
+                    sub_lines = extract_concise_feed_lines(
+                        {"text": json.dumps(arr, ensure_ascii=False), "format_detected": "json"},
+                        max_items=cap,
+                    )
+                    if sub_lines:
+                        return sub_lines
 
         elif isinstance(obj, list):
-            # Polymarket active events / NOAA SWPC alerts array
+            # V2EX topics / Mastodon statuses / TVmaze schedule / Radio-Browser stations / Polymarket / NOAA alerts
             arr_lines: list[str] = []
             for entry in obj:
                 if not isinstance(entry, dict):
                     continue
-                if entry.get("title"):
-                    arr_lines.append(_one_line_clean(str(entry["title"]), 145))
+                # TVmaze schedule entry (`_embedded.show.name` or `show.name` + `name` + `airtime`)
+                emb = entry.get("_embedded") if isinstance(entry.get("_embedded"), dict) else {}
+                show_obj = (
+                    emb.get("show")
+                    if isinstance(emb.get("show"), dict)
+                    else (entry.get("show") if isinstance(entry.get("show"), dict) else None)
+                )
+                if isinstance(show_obj, dict) and show_obj.get("name"):
+                    ep_name = str(entry.get("name") or "")
+                    season = entry.get("season")
+                    number = entry.get("number")
+                    ep_code = f" S{season:02d}E{number:02d}" if isinstance(season, int) and isinstance(number, int) else ""
+                    air = f" ({entry['airtime']})" if entry.get("airtime") else ""
+                    arr_lines.append(_one_line_clean(f"《{show_obj['name']}》{ep_code} {ep_name}{air}", 145))
+                # Radio-Browser station (`stationuuid` / `url_resolved` + `name`)
+                elif entry.get("url_resolved") or entry.get("stationuuid"):
+                    st_name = str(entry.get("name") or "Radio").strip()
+                    country = str(entry.get("countrycode") or entry.get("country") or "").strip()
+                    tags = ",".join(str(entry.get("tags") or "").split(",")[:3]).strip()
+                    br = entry.get("bitrate")
+                    meta_bits = [x for x in (country, tags, f"{br}kbps" if br else "") if x]
+                    meta_str = f" [{' | '.join(meta_bits)}]" if meta_bits else ""
+                    arr_lines.append(_one_line_clean(f"📻 {st_name}{meta_str}", 145))
+                # Mastodon status (`account` + HTML `content`)
+                elif isinstance(entry.get("account"), dict) and entry.get("content"):
+                    acct = str(entry["account"].get("acct") or entry["account"].get("username") or "mastodon")
+                    plain_c = re.sub(r"<[^>]+>", " ", str(entry.get("content") or ""))
+                    favs = entry.get("favourites_count")
+                    fv_str = f" [★{favs}]" if favs is not None else ""
+                    arr_lines.append(_one_line_clean(f"@{acct}{fv_str}: {plain_c}", 150))
+                # V2EX topic (`title` + `node` / `replies`)
+                elif entry.get("title"):
+                    node_obj = entry.get("node") if isinstance(entry.get("node"), dict) else {}
+                    node_title = str(node_obj.get("title") or "").strip()
+                    replies = entry.get("replies")
+                    prefix = f"[{node_title}] " if node_title else ""
+                    rep_str = f" ({replies}评)" if isinstance(replies, int) else ""
+                    arr_lines.append(_one_line_clean(f"{prefix}{entry['title']}{rep_str}", 150))
                 elif entry.get("message"):
                     first_msg = " ".join(str(entry["message"]).splitlines()[:2])
                     arr_lines.append(_one_line_clean(first_msg, 145))
@@ -744,6 +923,7 @@ class AmbientPulseSweepResult:
     nominal_probe_count: int
     live_item_count: int
     vault_cue: str = ""
+    shown_item_fingerprints: tuple[str, ...] = ()
 
 
 async def sample_and_fetch_ambient_pulse(
@@ -752,6 +932,7 @@ async def sample_and_fetch_ambient_pulse(
     external_fetcher: ExternalTextFetcher,
     vault_reader: VaultReader | None = None,
     referenced_vault_ids: Collection[str] = (),
+    seen_item_fingerprints: Collection[str] = (),
     feeds_per_cycle: int = 4,
     epsilon_floor: float = 0.40,
     max_chars: int = 2000,
@@ -840,8 +1021,9 @@ async def sample_and_fetch_ambient_pulse(
     succeeded_urls: list[str] = []
     failed_urls: list[str] = []
     nominal_probes: list[str] = []
-    feed_entries_xml: list[str] = []
-    live_item_count = 0
+    feed_entries_with_fp: list[tuple[str, str]] = []
+    seen_fp_set: set[str] = {str(fp).strip() for fp in (seen_item_fingerprints or ()) if str(fp).strip()}
+    current_sweep_fps: set[str] = set()
 
     for src, resolved_url, res in ordered_outcomes:
         if res is None or not bool(res.get("ok")):
@@ -861,32 +1043,50 @@ async def sample_and_fetch_ambient_pulse(
                 nominal_probes.append(src.label)
                 continue
             for ln in inc_lines[:3]:
+                fp = compute_ambient_item_fingerprint(ln)
+                if fp and (fp in seen_fp_set or fp in current_sweep_fps):
+                    continue
+                if fp:
+                    current_sweep_fps.add(fp)
                 safe_ln = xml_escape(sanitize_untrusted_text(ln))
-                feed_entries_xml.append(
-                    f'  <feed_item source="{xml_escape(src.label)}" url="{xml_escape(final_u)}">{safe_ln}</feed_item>'
+                feed_entries_with_fp.append(
+                    (
+                        f'  <feed_item source="{xml_escape(src.label)}" url="{xml_escape(final_u)}">{safe_ln}</feed_item>',
+                        fp,
+                    )
                 )
-                live_item_count += 1
             continue
 
-        extracted = extract_concise_feed_lines(res, max_items=3)
-        for ln in extracted[:3]:
+        extracted = extract_concise_feed_lines(res, max_items=8)
+        added_for_src = 0
+        for ln in extracted:
+            fp = compute_ambient_item_fingerprint(ln)
+            if fp and (fp in seen_fp_set or fp in current_sweep_fps):
+                continue
+            if fp:
+                current_sweep_fps.add(fp)
             safe_ln = xml_escape(sanitize_untrusted_text(ln))
-            feed_entries_xml.append(
-                f'  <feed_item source="{xml_escape(src.label)}" url="{xml_escape(final_u)}">{safe_ln}</feed_item>'
+            feed_entries_with_fp.append(
+                (
+                    f'  <feed_item source="{xml_escape(src.label)}" url="{xml_escape(final_u)}">{safe_ln}</feed_item>',
+                    fp,
+                )
             )
-            live_item_count += 1
+            added_for_src += 1
+            if added_for_src >= 3:
+                break
 
-    xml_inner: list[str] = []
+    xml_inner_pairs: list[tuple[str, str]] = []
     if nominal_probes:
         compact_probe_note = format_nominal_status_probes_line(nominal_probes)
-        xml_inner.append(f"  <status_summary>{xml_escape(compact_probe_note)}</status_summary>")
+        xml_inner_pairs.append((f"  <status_summary>{xml_escape(compact_probe_note)}</status_summary>", ""))
 
-    xml_inner.extend(feed_entries_xml)
+    xml_inner_pairs.extend(feed_entries_with_fp)
 
     if vault_cue:
-        xml_inner.append(f"  <vault_echo>{xml_escape(sanitize_untrusted_text(vault_cue))}</vault_echo>")
+        xml_inner_pairs.append((f"  <vault_echo>{xml_escape(sanitize_untrusted_text(vault_cue))}</vault_echo>", ""))
 
-    if not xml_inner:
+    if not xml_inner_pairs:
         return AmbientPulseSweepResult(
             xml_block="",
             sampled_source_ids=sampled_ids,
@@ -895,19 +1095,26 @@ async def sample_and_fetch_ambient_pulse(
             nominal_probe_count=len(nominal_probes),
             live_item_count=0,
             vault_cue="",
+            shown_item_fingerprints=(),
         )
 
     open_tag = '<ambient_pulse obligation="none">'
     close_tag = "</ambient_pulse>"
     kept_lines: list[str] = []
+    shown_fps: list[str] = []
+    live_item_count = 0
     budget = char_cap - len(open_tag) - len(close_tag) - 4
     used = 0
-    for ln in xml_inner:
+    for ln, fp in xml_inner_pairs:
         if kept_lines and (used + len(ln) + 1 > budget):
             break
         if not kept_lines and (len(ln) > budget):
             ln = ln[: max(32, budget - 20)] + "...</feed_item>"
         kept_lines.append(ln)
+        if ln.lstrip().startswith("<feed_item "):
+            live_item_count += 1
+            if fp:
+                shown_fps.append(fp)
         used += len(ln) + 1
 
     xml_block = open_tag + "\n" + "\n".join(kept_lines) + "\n" + close_tag
@@ -919,6 +1126,7 @@ async def sample_and_fetch_ambient_pulse(
         nominal_probe_count=len(nominal_probes),
         live_item_count=live_item_count,
         vault_cue=vault_cue,
+        shown_item_fingerprints=tuple(shown_fps),
     )
 
 
@@ -961,6 +1169,7 @@ __all__ = [
     "NOMINAL_STATUS_INDICATORS",
     "PassiveFeedPool",
     "PassiveFeedSource",
+    "compute_ambient_item_fingerprint",
     "compute_epsilon_mixed_probabilities",
     "create_default_passive_feed_pool",
     "extract_concise_feed_lines",

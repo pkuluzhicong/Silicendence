@@ -398,10 +398,15 @@ class AutonomicWorldGovernor:
         workspace_registry: WorkspaceRegistry | None = None,
         passive_feed_pool: PassiveFeedPool | None = None,
         is_traveler: bool = False,
+        minimal_starter: bool = False,
         allow_llm: bool = True,
     ) -> tuple[WorkspaceRegistry, PassiveFeedPool, GovernorHomeostasisOutcome]:
         """Cast newborn `theta_0`, starter workspaces, flat passive feed pool lenses, and Cycle-1 `vivid` policy."""
-        ws_reg = workspace_registry if workspace_registry is not None else WorkspaceRegistry(is_traveler=is_traveler)
+        ws_reg = (
+            workspace_registry
+            if workspace_registry is not None
+            else WorkspaceRegistry(is_traveler=is_traveler, minimal_starter=minimal_starter)
+        )
         feed_pool = passive_feed_pool if passive_feed_pool is not None else create_default_passive_feed_pool()
 
         theta, policy, ws_actions, feed_actions = self._apply_heuristic_genesis_profile(
@@ -470,7 +475,7 @@ class AutonomicWorldGovernor:
                 theta = apply_bounded_theta_delta(theta, parsed["delta_theta"], max_step=0.25)
 
             starter_ws = parsed.get("starter_workspace")
-            if isinstance(starter_ws, Mapping) and str(starter_ws.get("title") or "").strip():
+            if not minimal_starter and isinstance(starter_ws, Mapping) and str(starter_ws.get("title") or "").strip():
                 raw_aff = starter_ws.get("drive_affinity")
                 aff = (
                     clamp_drive_affinity([float(x) for x in raw_aff])
