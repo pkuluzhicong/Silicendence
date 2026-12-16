@@ -140,8 +140,10 @@ class ContextAssembler:
         frontier_md: str,
         inbox_receipts: list[CarbonInboxReceipt],
         working_memory: Any | None = None,
+        workspace_registry: Any | None = None,
+        ambient_pulse_xml: str = "",
     ) -> str:
-        """Dynamic layer part 1–4: MEMORY.md -> FRONTIER.md -> pending bridge/inbox receipts -> 1+3+3 Working Memory."""
+        """Dynamic layer part 1–5: MEMORY.md -> FRONTIER.md -> pending bridge/inbox receipts -> Desk -> Ambient Pulse."""
         safe_memory = sanitize_untrusted_text(memory_md)
         safe_frontier = sanitize_untrusted_text(frontier_md)
         inbox_section = cls.render_inbox_section(inbox_receipts)
@@ -153,6 +155,15 @@ class ContextAssembler:
             "=== [3] PENDING BRIDGE INBOX RECEIPTS ===\n"
             f"{inbox_section}"
         )
+        if workspace_registry is not None and hasattr(workspace_registry, "render_bootstrap_desk_directory"):
+            desk_block = workspace_registry.render_bootstrap_desk_directory()
+            amb_body = ambient_pulse_xml.strip() if ambient_pulse_xml and ambient_pulse_xml.strip() else "(No morning ambient feeds sampled.)"
+            return (
+                f"{base}\n\n"
+                f"{desk_block}\n\n"
+                "=== [5] MORNING AMBIENT PULSE (OBLIGATION=NONE) ===\n"
+                f"{amb_body}"
+            )
         if working_memory is not None and hasattr(working_memory, "render_bootstrap_section"):
             return f"{base}\n\n{working_memory.render_bootstrap_section()}"
         return base

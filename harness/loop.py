@@ -14,12 +14,24 @@ import signal
 from typing import Any
 
 from bridge.service import BridgeService
+from harness.ambient import (
+    PassiveFeedPool,
+    create_default_passive_feed_pool,
+    maybe_register_discovered_feed_url,
+    sample_and_fetch_ambient_pulse,
+)
 from harness.config import DataPaths, HarnessConfig
 from harness.context import ContextAssembler, TurnMessage
-from harness.executor import ExecutorHarness, build_executor_harness
+from harness.executor import BuiltinExecutorHarness, ExecutorHarness, build_executor_harness
 from harness.external import ExternalTextFetcher
 from harness.gateway import CycleWorkspace, SleepCommitProposal, ToolDispatchResult, ToolGateway, clamp_cycle_note_text
 from harness.git_repo import InstanceGitRepo, format_utc_iso
+from harness.governor import (
+    AutonomicVisibilityPolicy,
+    AutonomicWorldGovernor,
+    GovernorCycleTelemetry,
+    is_offline_mocked_llm_adapter,
+)
 from harness.ledger import MetabolicLedger, parse_utc_iso
 from harness.llm import (
     LLMAdapter,
@@ -32,12 +44,21 @@ from harness.llm import (
     compute_usage_cost_usd,
 )
 from harness.mirror import CrossModelMirror
+from harness.neuromodulation import (
+    NeuromodulatoryGateNetwork,
+    NeuromodulatoryParams,
+    compute_somatic_sensor_vector,
+    default_neuromodulatory_params,
+)
 from harness.principal import (
     CORE_WAKE_MOVES,
     PrincipalWorkingMemory,
     build_genesis_awakening_dialogue,
+    detect_effective_workspace_architecture_mode,
     execute_native_user_slot_wake_turn,
+    execute_workspace_tree_wake_turn,
     format_principal_gate_status_header,
+    is_empty_or_standby_workspace_utterance,
     parse_principal_move_output,
     sample_peripheral_cues,
     should_use_native_user_slot,
@@ -54,6 +75,7 @@ from harness.vault_store import (
     assert_not_inside_forbidden_dirs,
     assert_not_inside_vault,
 )
+from harness.workspaces import WorkspaceRegistry
 from lineage.cold_seed import ColdSeedManifest, sha256_bytes, sha256_file, write_cold_seed_manifest
 
 
@@ -95,6 +117,11 @@ class InstanceRuntimeState:
     pending_recompile_cycle_id: int | None = None
     deferred_recompile_due: bool = False
     working_memory: PrincipalWorkingMemory = field(default_factory=PrincipalWorkingMemory)
+    workspace_registry: WorkspaceRegistry = field(default_factory=lambda: WorkspaceRegistry(is_traveler=False))
+    neuromod_params: NeuromodulatoryParams = field(default_factory=default_neuromodulatory_params)
+    passive_feed_pool: PassiveFeedPool = field(default_factory=create_default_passive_feed_pool)
+    visibility_policy: AutonomicVisibilityPolicy = field(default_factory=AutonomicVisibilityPolicy)
+    consecutive_healthy_flow_cycles: int = 0
 
     @classmethod
     def load(cls, path: Path) -> InstanceRuntimeState:
@@ -119,13 +146,40 @@ class InstanceRuntimeState:
             pending_recompile_cycle_id=int(raw_rec_cid) if raw_rec_cid is not None else None,
             deferred_recompile_due=bool(raw.get("deferred_recompile_due", False)),
             working_memory=PrincipalWorkingMemory.from_dict(raw.get("working_memory")),
+            workspace_registry=WorkspaceRegistry.from_dict(raw.get("workspace_registry"), is_traveler=False),
+            neuromod_params=NeuromodulatoryParams.from_dict(raw.get("neuromod_params")),
+            passive_feed_pool=PassiveFeedPool.from_dict(raw.get("passive_feed_pool")),
+            visibility_policy=AutonomicVisibilityPolicy.from_dict(raw.get("visibility_policy")),
+            consecutive_healthy_flow_cycles=max(0, int(raw.get("consecutive_healthy_flow_cycles", 0) or 0)),
         )
 
     def save(self, path: Path, *, vault_dir: Path | None = None) -> None:
         if vault_dir is not None:
             assert_not_inside_vault(path, vault_dir)
-        payload = asdict(self)
-        payload["working_memory"] = self.working_memory.to_dict()
+        payload = {
+            "mode": self.mode,
+            "cycle_id": self.cycle_id,
+            "last_sleep_at": self.last_sleep_at,
+            "next_wakeup_at": self.next_wakeup_at,
+            "scheduled_sleep_duration_s": self.scheduled_sleep_duration_s,
+            "prior_sleep_intention": self.prior_sleep_intention,
+            "last_wake_trigger": self.last_wake_trigger,
+            "cycle_started_at": self.cycle_started_at,
+            "uncompacted_cycle_tokens": self.uncompacted_cycle_tokens,
+            "inquiries_posted_in_cycle": self.inquiries_posted_in_cycle,
+            "in_progress_cycle_id": self.in_progress_cycle_id,
+            "last_harness_version": self.last_harness_version,
+            "last_primary_model": self.last_primary_model,
+            "pending_recompile_path": self.pending_recompile_path,
+            "pending_recompile_cycle_id": self.pending_recompile_cycle_id,
+            "deferred_recompile_due": self.deferred_recompile_due,
+            "working_memory": self.working_memory.to_dict(),
+            "workspace_registry": self.workspace_registry.to_dict(),
+            "neuromod_params": self.neuromod_params.to_dict(),
+            "passive_feed_pool": self.passive_feed_pool.to_dict(),
+            "visibility_policy": self.visibility_policy.to_dict(),
+            "consecutive_healthy_flow_cycles": int(self.consecutive_healthy_flow_cycles),
+        }
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp.replace(path)
@@ -169,6 +223,7 @@ class HarnessRunner:
         mirror_adapter: LLMAdapter,
         executor_adapter: LLMAdapter | None = None,
         executor_harness: ExecutorHarness | None = None,
+        governor_adapter: LLMAdapter | None = None,
         external_fetcher: ExternalTextFetcher | None = None,
         clock: Callable[[], datetime] | None = None,
         rng: random.Random | None = None,
@@ -179,6 +234,8 @@ class HarnessRunner:
         self.config = config
         self.primary_adapter = primary_adapter
         self.mirror_adapter = mirror_adapter
+        self._explicit_governor_adapter = governor_adapter is not None
+        self.governor_adapter = governor_adapter if governor_adapter is not None else primary_adapter
         if executor_adapter is not None:
             self.executor_adapter = executor_adapter
         elif isinstance(primary_adapter, MockLLMAdapter):
@@ -256,6 +313,12 @@ class HarnessRunner:
             primary_adapter=primary_adapter,
             vault_reader=self.vault_reader,
         )
+        self.governor = AutonomicWorldGovernor(
+            config=config,
+            governor_adapter=self.governor_adapter,
+            external_fetcher=self.external_fetcher,
+            explicit_governor_adapter=self._explicit_governor_adapter,
+        )
 
     def _now(self) -> datetime:
         dt = self.clock()
@@ -318,6 +381,11 @@ class HarnessRunner:
             substrate_anchor=build_substrate_anchor(
                 identity_epoch=id_epoch,
                 payment_key_epoch=pay_epoch,
+            ),
+            autonomic_proprioception=(
+                state.visibility_policy.proprioception_for_cycle(cycle_id)
+                if self.config.governor_enabled
+                else None
             ),
         )
 
@@ -529,30 +597,87 @@ class HarnessRunner:
             external_fetcher=self.external_fetcher,
             workspace=workspace,
             low_balance_checker=lambda dt: self.ledger.preview_balance(dt or self._now()) <= self.config.sleep_reserve_floor_usd,
+            workspace_registry=None,
         )
 
-        # Snapshot clean HEAD MEMORY.md, FRONTIER.md, and 1+3+3 working_memory for byte-stable cycle bootstrap messages[0]
+        # Snapshot clean HEAD MEMORY.md, FRONTIER.md, and desk/workspace state for byte-stable cycle bootstrap
         bootstrap_memory = self.paths.memory_md.read_text(encoding="utf-8") if self.paths.memory_md.exists() else ""
         bootstrap_frontier = (
             self.paths.frontier_md.read_text(encoding="utf-8") if self.paths.frontier_md.exists() else ""
         )
         bootstrap_working_memory = state.working_memory.copy()
         live_working_memory = state.working_memory.copy()
-        bootstrap_text = self.context_assembler.build_bootstrap_snapshot_text(
-            memory_md=bootstrap_memory,
-            frontier_md=bootstrap_frontier,
-            inbox_receipts=inbox_receipts,
-            working_memory=bootstrap_working_memory,
+        live_workspace_registry = state.workspace_registry.copy_metadata_only()
+        live_feed_pool = PassiveFeedPool.from_dict(state.passive_feed_pool.to_dict())
+        gateway.workspace_registry = live_workspace_registry
+
+        effective_arch_mode = detect_effective_workspace_architecture_mode(self.config, self.primary_adapter)
+        use_native_for_cycle = should_use_native_user_slot(
+            self.config,
+            self.primary_adapter,
+            native_disabled_cached=self._native_user_slot_disabled,
         )
+        use_workspace_tree_cycle = (
+            effective_arch_mode == "workspace_tree"
+            and self.config.bicameral_wake_mode
+            and use_native_for_cycle
+        )
+        ambient_xml = ""
+        ambient_live_items = 0
+        if use_workspace_tree_cycle and workspace.mode == "WAKE":
+            skip_net = is_offline_mocked_llm_adapter(self.primary_adapter) and self.external_fetcher.transport is None
+            ambient_res = await sample_and_fetch_ambient_pulse(
+                live_feed_pool,
+                external_fetcher=self.external_fetcher,
+                vault_reader=self.vault_reader,
+                referenced_vault_ids=workspace.referenced_vault_ids,
+                feeds_per_cycle=self.config.passive_stream_feeds_per_cycle,
+                epsilon_floor=self.config.passive_stream_epsilon_floor,
+                max_chars=self.config.passive_stream_max_chars,
+                now_utc=cycle_start_dt,
+                rng=self.rng,
+                skip_network_fetch=skip_net,
+            )
+            ambient_xml = ambient_res.xml_block
+            ambient_live_items = ambient_res.live_item_count
+            for ok_u in ambient_res.succeeded_urls:
+                workspace.record_action(f"ambient_pulse_fetch(url={ok_u!r}, status=200)")
+            if ambient_xml:
+                self._append_cycle_log(
+                    cycle_log_path,
+                    "ambient_pulse_sampled",
+                    {
+                        "sampled_source_ids": list(ambient_res.sampled_source_ids),
+                        "succeeded_urls": list(ambient_res.succeeded_urls),
+                        "failed_urls": list(ambient_res.failed_urls),
+                        "nominal_probe_count": ambient_res.nominal_probe_count,
+                        "live_item_count": ambient_res.live_item_count,
+                        "chars": len(ambient_xml),
+                    },
+                )
+
+        if use_workspace_tree_cycle:
+            bootstrap_text = self.context_assembler.build_bootstrap_snapshot_text(
+                memory_md=bootstrap_memory,
+                frontier_md=bootstrap_frontier,
+                inbox_receipts=inbox_receipts,
+                workspace_registry=live_workspace_registry,
+                ambient_pulse_xml=ambient_xml,
+            )
+        else:
+            bootstrap_text = self.context_assembler.build_bootstrap_snapshot_text(
+                memory_md=bootstrap_memory,
+                frontier_md=bootstrap_frontier,
+                inbox_receipts=inbox_receipts,
+                working_memory=bootstrap_working_memory,
+            )
         history: list[TurnMessage] = []
 
         # ==========================
         # Phase 1: WAKE Mode Loop
         # ==========================
-        executor: ExecutorHarness = (
-            self._injected_executor_harness
-            if self._injected_executor_harness is not None
-            else build_executor_harness(
+        def _make_single_executor() -> ExecutorHarness:
+            return build_executor_harness(
                 paths=self.paths,
                 config=self.config,
                 executor_adapter=self.executor_adapter,
@@ -574,11 +699,38 @@ class HarnessRunner:
                 on_vault_reference=workspace.record_vault_reference,
                 clock=self._now,
             )
-        )
 
+        executor: ExecutorHarness = (
+            self._injected_executor_harness
+            if self._injected_executor_harness is not None
+            else _make_single_executor()
+        )
+        executor_tabs: dict[str, ExecutorHarness] = {}
+        injected_tab_snapshots: dict[str, list[TurnMessage]] = {}
+        active_injected_ws_id: str | None = None
+
+        def _get_workspace_executor(ws_id: str) -> ExecutorHarness:
+            nonlocal active_injected_ws_id
+            if self._injected_executor_harness is not None:
+                if isinstance(self._injected_executor_harness, BuiltinExecutorHarness):
+                    if active_injected_ws_id is not None and active_injected_ws_id != ws_id:
+                        injected_tab_snapshots[active_injected_ws_id] = list(self._injected_executor_harness._messages)
+                        self._injected_executor_harness._messages = list(injected_tab_snapshots.get(ws_id, []))
+                    active_injected_ws_id = ws_id
+                return self._injected_executor_harness
+            if ws_id not in executor_tabs:
+                executor_tabs[ws_id] = _make_single_executor()
+            return executor_tabs[ws_id]
+
+        gate_net = NeuromodulatoryGateNetwork(state.neuromod_params)
         wake_turns = 0
         executor_dispatches = 0
         consecutive_idle_wake_ticks = 0
+        peak_uncompacted_tokens = 0
+        habituation_events = 0
+        external_fetch_attempts = 0
+        external_fetch_successes = 0
+        ambient_engaged = False
         wake_max_tokens = (
             min(self.config.principal_wake_max_tokens, self.config.primary_model.max_output_tokens)
             if self.config.bicameral_wake_mode
@@ -612,7 +764,12 @@ class HarnessRunner:
                     turn_envelopes.append(pending_trusted_envelope)
                     pending_trusted_envelope = ""
 
-                if wake_turns == 1 and self.config.bicameral_wake_mode and self.config.enable_peripheral_cues:
+                if (
+                    wake_turns == 1
+                    and self.config.bicameral_wake_mode
+                    and self.config.enable_peripheral_cues
+                    and effective_arch_mode != "workspace_tree"
+                ):
                     cues_xml = sample_peripheral_cues(
                         self.vault_reader,
                         referenced_ids=workspace.referenced_vault_ids,
@@ -639,6 +796,387 @@ class HarnessRunner:
                 parsed_empty_pivot: bool = False
                 resp: Any | None = None
                 interrupt_xml_for_batch = ""
+
+                if use_native and effective_arch_mode == "workspace_tree":
+                    somatic_xml = render_somatic_state(somatic)
+                    trailing_assistant_payload = (
+                        f"{base_turn_envelope}\n\n{somatic_xml}" if base_turn_envelope else somatic_xml
+                    )
+
+                    async def _run_tree_raw_step(
+                        raw_req: RawCompletionRequest,
+                        step_kind: str,
+                    ) -> RawCompletionResponse:
+                        nonlocal uncompacted_tokens, peak_uncompacted_tokens
+                        raw_resp = await self.primary_adapter.complete_raw(raw_req)
+                        now_raw = self._now()
+                        raw_cost = compute_usage_cost_usd(self.config.primary_model, raw_resp.usage)
+                        self.ledger.settle(
+                            now=now_raw,
+                            real_api_cost_usd=raw_cost,
+                            prompt_tokens=raw_resp.usage.prompt_tokens,
+                            completion_tokens=raw_resp.usage.completion_tokens,
+                            model=raw_resp.model or self.config.primary_model.model,
+                            cycle_id=cycle_id,
+                        )
+                        uncompacted_tokens = _update_context_watermark(
+                            uncompacted_tokens,
+                            raw_resp.usage,
+                            raw_resp.text,
+                        )
+                        peak_uncompacted_tokens = max(peak_uncompacted_tokens, uncompacted_tokens)
+                        self._append_cycle_log(
+                            cycle_log_path,
+                            "wake_raw_llm_turn",
+                            {
+                                "turn": wake_turns,
+                                "step": step_kind,
+                                "text": sanitize_untrusted_text(raw_resp.text),
+                                "prompt_tokens": raw_resp.usage.prompt_tokens,
+                                "completion_tokens": raw_resp.usage.completion_tokens,
+                                "cost_usd": round(raw_cost, 6),
+                                "uncompacted_tokens": uncompacted_tokens,
+                            },
+                        )
+                        return raw_resp
+
+                    cur_ws = (
+                        live_workspace_registry.get(live_workspace_registry.current_active_handle)
+                        if live_workspace_registry.current_active_handle
+                        else None
+                    )
+                    other_open_cnt = sum(
+                        1
+                        for w in live_workspace_registry.active_workspaces()
+                        if (cur_ws is None or w.handle != cur_ws.handle)
+                    )
+                    amb_unread_val = (
+                        1.0
+                        if (ambient_live_items > 0 and not ambient_engaged and wake_turns == 1)
+                        else (0.40 if (ambient_live_items > 0 and not ambient_engaged) else 0.0)
+                    )
+                    sensors = compute_somatic_sensor_vector(
+                        wake_turn_idx=wake_turns - 1,
+                        uncompacted_tokens=uncompacted_tokens,
+                        sleep_trigger_ceiling_tokens=self.config.sleep_trigger_ceiling_tokens,
+                        available_usd=self.ledger.preview_balance(now_turn),
+                        reserve_floor_usd=self.config.sleep_reserve_floor_usd,
+                        ambient_unread=amb_unread_val,
+                        active_ws_momentum=cur_ws.last_yield_score if cur_ws is not None else 0.0,
+                        consecutive_empty_or_error_turns=(
+                            cur_ws.consecutive_empty_or_error_turns if cur_ws is not None else 0
+                        ),
+                        cycle_dwell_turns=cur_ws.cycle_dwell_turns if cur_ws is not None else 0,
+                        num_other_open_topic_workspaces=other_open_cnt,
+                        unresolved_gaps_count=len(live_working_memory.unresolved_gaps),
+                        has_unread_inbox_signal=bool(inbox_receipts) and wake_turns == 1,
+                        cycle_id=cycle_id,
+                        max_cycles=None,
+                    )
+                    try:
+                        tree_out = await execute_workspace_tree_wake_turn(
+                            primary_adapter=self.primary_adapter,
+                            config=self.config,
+                            dialogue=self._genesis_dialogue,
+                            bootstrap_text=bootstrap_text,
+                            workspace_registry=live_workspace_registry,
+                            gate_network=gate_net,
+                            sensors=sensors,
+                            trailing_assistant_payload=trailing_assistant_payload,
+                            dispatches_so_far=executor_dispatches,
+                            uncompacted_tokens=uncompacted_tokens,
+                            wake_max_tokens=wake_max_tokens,
+                            cycle_id=cycle_id,
+                            is_traveler=False,
+                            rng=self._gate_rng,
+                            raw_completer=_run_tree_raw_step,
+                            can_continue_after_call=lambda _r: self._check_somatic_threshold(uncompacted_tokens, self._now()) is None,
+                        )
+                    except RawCompletionUnsupportedError as exc:
+                        self._native_user_slot_disabled = True
+                        use_native = False
+                        self._append_cycle_log(
+                            cycle_log_path,
+                            "native_user_slot_fallback",
+                            {"turn": wake_turns, "reason": str(exc)[:300]},
+                        )
+                    else:
+                        if tree_out.subconscious_flash is not None:
+                            self._append_cycle_log(
+                                cycle_log_path,
+                                "principal_subconscious_flash",
+                                {
+                                    "turn": wake_turns,
+                                    "subconscious_mode": self.config.subconscious_mode,
+                                    "uncertainty_margin": round(float(self.config.subconscious_uncertainty_margin), 6),
+                                    "pre_subconscious_probs": (
+                                        {k: round(v, 6) for k, v in tree_out.pre_subconscious_probs.items()}
+                                        if tree_out.pre_subconscious_probs is not None
+                                        else None
+                                    ),
+                                    "post_subconscious_probs": {
+                                        k: round(v, 6) for k, v in tree_out.posterior_probs.items()
+                                    },
+                                    "flash": tree_out.subconscious_flash,
+                                    "selected_handle": tree_out.selected_handle,
+                                },
+                            )
+                        self._append_cycle_log(
+                            cycle_log_path,
+                            "workspace_tree_turn",
+                            {
+                                "turn": wake_turns,
+                                "template_family": tree_out.template_family,
+                                "selected_handle": tree_out.selected_handle,
+                                "spawned_new_workspace": (
+                                    tree_out.spawned_new_workspace.to_dict()
+                                    if tree_out.spawned_new_workspace is not None
+                                    else None
+                                ),
+                                "sensors": tree_out.sensors,
+                                "drives": {k: round(v, 6) for k, v in tree_out.drives.items()},
+                                "pi_theta": {k: round(v, 6) for k, v in tree_out.prior_probs.items()},
+                                "semantic_probs": {k: round(v, 6) for k, v in tree_out.semantic_probs.items()},
+                                "posterior_probs": {k: round(v, 6) for k, v in tree_out.posterior_probs.items()},
+                                "shared_prefix_byte_len": tree_out.shared_prefix_byte_len,
+                                "llm_calls_made": tree_out.llm_calls_made,
+                            },
+                        )
+
+                        threshold = self._check_somatic_threshold(uncompacted_tokens, self._now())
+                        if threshold is not None and workspace.mode == "WAKE":
+                            reason_code, detail = threshold
+                            forced_sleep_reason = reason_code
+                            workspace.mode = "SLEEP"
+                            workspace.entered_sleep_summary = f"Forced SLEEP via {reason_code}"
+                            effective_trigger = "threshold_interrupt"
+                            pending_trusted_envelope = ContextAssembler.build_trusted_interrupt_xml(reason_code, detail)
+                            self._append_cycle_log(
+                                cycle_log_path,
+                                "threshold_interrupt",
+                                {"reason": reason_code, "detail": detail, "uncompacted_tokens": uncompacted_tokens},
+                            )
+                            break
+
+                        if tree_out.selected_handle == "SLEEP" or tree_out.inline_phase_exit == "SLEEP":
+                            workspace.mode = "SLEEP"
+                            workspace.entered_sleep_summary = (
+                                tree_out.utterance or "Voluntary Desk Hub transition to SLEEP."
+                            )
+                            workspace.record_action(
+                                f"desk_sleep(summary={workspace.entered_sleep_summary[:80]!r})"
+                            )
+                            break
+
+                        active_ws = live_workspace_registry.get(tree_out.selected_handle)
+                        if active_ws is None:
+                            active_ws = live_workspace_registry.active_workspaces()[0]
+
+                        if active_ws.handle == "W1" or tree_out.spawned_new_workspace is not None:
+                            ambient_engaged = True
+
+                        utt = tree_out.utterance.strip()
+                        if is_empty_or_standby_workspace_utterance(utt):
+                            consecutive_idle_wake_ticks += 1
+                            if consecutive_idle_wake_ticks >= self.config.max_consecutive_idle_wake_ticks:
+                                forced_sleep_reason = "idle_principal_stall"
+                                workspace.mode = "SLEEP"
+                                workspace.entered_sleep_summary = "Forced SLEEP via idle_principal_stall"
+                                pending_trusted_envelope = ContextAssembler.build_trusted_interrupt_xml(
+                                    forced_sleep_reason,
+                                    "Consecutive empty workspace utterances; forcing transition to SLEEP.",
+                                )
+                                break
+                            active_ws.consecutive_empty_or_error_turns += 1
+                            habituation_events += 1
+                            continue
+
+                        consecutive_idle_wake_ticks = 0
+                        live_working_memory.set_focus(f"[{active_ws.handle} {active_ws.title}] {utt}")
+
+                        # Pure reflection / physiological self-observation / scratchpad workspace (0 Executor calls!)
+                        if not active_ws.capabilities.allow_external_fetch and not active_ws.capabilities.allow_vault_read:
+                            stored_note, _ = clamp_cycle_note_text(
+                                f"[{active_ws.handle} {active_ws.title}] {utt}",
+                                max_chars=self.config.max_cycle_note_chars,
+                            )
+                            if stored_note:
+                                workspace.cycle_notes.append(stored_note)
+                                workspace.record_action(f"workspace_reflection_note[{active_ws.handle}]({stored_note[:80]!r})")
+                            quiet_ack = "已原样记入本窗随想札记（未外派检索）。"
+                            active_ws.last_yield_score = 0.55
+                            active_ws.consecutive_empty_or_error_turns = 0
+                            active_ws.append_exchange(
+                                avatar_utterance=utt,
+                                assistant_reply=quiet_ack,
+                                max_turns=self.config.max_turns_per_workspace_context,
+                                cycle_id=cycle_id,
+                                receipt_line=f"随想札记：{utt[:120]}",
+                            )
+                            uncompacted_tokens += _estimate_text_tokens(quiet_ack)
+                            continue
+
+                        if executor_dispatches >= self.config.executor_max_dispatches_per_cycle:
+                            quota_detail = (
+                                f"Reached executor_max_dispatches_per_cycle "
+                                f"({self.config.executor_max_dispatches_per_cycle}). Executor dispatches are "
+                                "exhausted for this WAKE cycle; select `SLEEP` at the Desk Hub to consolidate memory."
+                            )
+                            quota_xml = ContextAssembler.build_trusted_interrupt_xml("executor_quota_reached", quota_detail)
+                            active_ws.consecutive_empty_or_error_turns += 1
+                            habituation_events += 1
+                            active_ws.append_exchange(
+                                avatar_utterance=utt,
+                                assistant_trusted_envelope=quota_xml,
+                                max_turns=self.config.max_turns_per_workspace_context,
+                                cycle_id=cycle_id,
+                            )
+                            continue
+
+                        ws_exec = _get_workspace_executor(active_ws.workspace_id)
+                        executor_dispatches += 1
+                        try:
+                            exec_res = await ws_exec.execute_turn(
+                                utt,
+                                cycle_id=cycle_id,
+                                allow_external_fetch=active_ws.capabilities.allow_external_fetch,
+                                allow_vault_read=active_ws.capabilities.allow_vault_read,
+                            )
+                        except (KeystoreIsolationError, ObservationIsolationError) as exc:
+                            err_kind = (
+                                "keystore_isolation_violation"
+                                if isinstance(exc, KeystoreIsolationError)
+                                else "observation_isolation_violation"
+                            )
+                            workspace.record_action(f"[SECURITY:WAKE] Blocked executor {err_kind}")
+                            sec_xml = ContextAssembler.build_trusted_interrupt_xml(
+                                "security_isolation_blocked",
+                                f"Executor blocked ({err_kind}): {exc}",
+                            )
+                            active_ws.consecutive_empty_or_error_turns += 1
+                            habituation_events += 1
+                            active_ws.append_exchange(
+                                avatar_utterance=utt,
+                                assistant_trusted_envelope=sec_xml,
+                                max_turns=self.config.max_turns_per_workspace_context,
+                                cycle_id=cycle_id,
+                            )
+                            self._append_cycle_log(
+                                cycle_log_path,
+                                "executor_security_blocked",
+                                {"workspace": active_ws.handle, "error": err_kind, "message": str(exc)},
+                            )
+                            continue
+
+                        any_http_ok = False
+                        for u_item in exec_res.visited_urls:
+                            external_fetch_attempts += 1
+                            if bool(u_item.get("ok")):
+                                external_fetch_successes += 1
+                                any_http_ok = True
+                                maybe_register_discovered_feed_url(
+                                    live_feed_pool,
+                                    u_item,
+                                    fetcher=self.external_fetcher,
+                                )
+
+                        for vid in exec_res.referenced_vault_ids:
+                            workspace.record_vault_reference(vid)
+
+                        if any_http_ok or exec_res.referenced_vault_ids:
+                            active_ws.last_yield_score = 1.0
+                            active_ws.consecutive_empty_or_error_turns = 0
+                        elif not exec_res.ok or (exec_res.visited_urls and not any_http_ok) or exec_res.steps_used == 0:
+                            active_ws.last_yield_score = 0.0
+                            active_ws.consecutive_empty_or_error_turns += 1
+                            habituation_events += 1
+                        else:
+                            active_ws.last_yield_score = 0.65
+                            active_ws.consecutive_empty_or_error_turns = 0
+
+                        workspace.record_action(
+                            f"executor_dispatch[{exec_res.backend}]("
+                            f"workspace={active_ws.handle}, steps={exec_res.steps_used}, fetches={exec_res.fetches_used}, "
+                            f"cost=${exec_res.cost_usd:.6f}, refs={list(exec_res.referenced_vault_ids)})"
+                        )
+                        briefing_xml = ContextAssembler.build_trusted_executor_briefing_xml(
+                            body=exec_res.briefing,
+                            cost_usd=exec_res.cost_usd,
+                            steps=exec_res.steps_used,
+                            refs=exec_res.referenced_vault_ids,
+                            backend=exec_res.backend,
+                            halted_by_reserve_floor=exec_res.halted_by_reserve_floor,
+                        )
+                        uncompacted_tokens += _estimate_text_tokens(briefing_xml)
+                        peak_uncompacted_tokens = max(peak_uncompacted_tokens, uncompacted_tokens)
+                        self._append_cycle_log(
+                            cycle_log_path,
+                            "executor_turn",
+                            {
+                                "dispatch": executor_dispatches,
+                                "workspace": active_ws.handle,
+                                "workspace_id": active_ws.workspace_id,
+                                "backend": exec_res.backend,
+                                "ok": exec_res.ok,
+                                "steps_used": exec_res.steps_used,
+                                "fetches_used": exec_res.fetches_used,
+                                "cost_usd": round(exec_res.cost_usd, 6),
+                                "referenced_vault_ids": list(exec_res.referenced_vault_ids),
+                                "truncated": exec_res.truncated,
+                                "halted_by_reserve_floor": exec_res.halted_by_reserve_floor,
+                            },
+                        )
+
+                        url_summary = [
+                            f"{u.get('final_url') or u.get('url')} (HTTP {u.get('status_code')})"
+                            for u in exec_res.visited_urls[:4]
+                        ]
+                        rcpt_str = (
+                            f"开口: {utt[:70]} -> 简报: {exec_res.briefing[:110]} "
+                            f"(refs={list(exec_res.referenced_vault_ids)}, urls={url_summary})"
+                        )
+
+                        post_exec_threshold = self._check_somatic_threshold(uncompacted_tokens, self._now())
+                        if post_exec_threshold is None and exec_res.halted_by_reserve_floor:
+                            avail_now = self.ledger.preview_balance(self._now())
+                            post_exec_threshold = (
+                                "sleep_reserve_floor_reached",
+                                (
+                                    f"Executor halted at sleep_reserve_floor_usd (available=${avail_now:.4f}, "
+                                    f"floor=${self.config.sleep_reserve_floor_usd:.2f}). External tools are "
+                                    "immediately revoked; forcing transition to SLEEP."
+                                ),
+                            )
+                        if post_exec_threshold is not None:
+                            reason_code, detail = post_exec_threshold
+                            forced_sleep_reason = reason_code
+                            workspace.mode = "SLEEP"
+                            workspace.entered_sleep_summary = f"Forced SLEEP via {reason_code}"
+                            effective_trigger = "threshold_interrupt"
+                            floor_xml = ContextAssembler.build_trusted_interrupt_xml(reason_code, detail)
+                            pending_trusted_envelope = floor_xml
+                            self._append_cycle_log(
+                                cycle_log_path,
+                                "threshold_interrupt",
+                                {"reason": reason_code, "detail": detail, "uncompacted_tokens": uncompacted_tokens},
+                            )
+                            active_ws.append_exchange(
+                                avatar_utterance=utt,
+                                assistant_trusted_envelope=f"{briefing_xml}\n\n{floor_xml}",
+                                max_turns=self.config.max_turns_per_workspace_context,
+                                cycle_id=cycle_id,
+                                receipt_line=rcpt_str,
+                            )
+                            break
+
+                        active_ws.append_exchange(
+                            avatar_utterance=utt,
+                            assistant_trusted_envelope=briefing_xml,
+                            max_turns=self.config.max_turns_per_workspace_context,
+                            cycle_id=cycle_id,
+                            receipt_line=rcpt_str,
+                        )
+                        continue
 
                 if use_native:
                     somatic_xml = render_somatic_state(somatic)
@@ -1198,6 +1736,8 @@ class HarnessRunner:
                     )
         finally:
             await executor.close_cycle()
+            if executor_tabs:
+                await asyncio.gather(*(ex.close_cycle() for ex in executor_tabs.values()))
 
         # Persist state transition into SLEEP (still keeping `in_progress_cycle_id = cycle_id` until commit!)
         state.mode = "SLEEP"
@@ -1221,6 +1761,7 @@ class HarnessRunner:
                 f"\nCycle notes recorded during WAKE ({len(workspace.cycle_notes)} item(s)):\n"
                 f"{rendered_notes}"
             )
+        ws_digest_block = live_workspace_registry.render_sleep_consolidation_digest()
         sleep_intro = (
             "Entered SLEEP mode. External network tools are disabled. "
             "The opening snapshot (`=== [1] CURRENT MEMORY.md ===` and `=== [2] CURRENT FRONTIER.md ===`) "
@@ -1228,9 +1769,12 @@ class HarnessRunner:
             f"current watermarks: MEMORY.md: {mem_eff_chars} / {self.config.max_memory_chars} effective chars, "
             f"FRONTIER.md: {frontier_chars} / {self.config.max_frontier_chars} chars. "
             "You do NOT need to call `read_workspace_state` first; you may issue `update_memory` "
-            "(with mandatory provenance tags), `update_frontier` (if needed), optional `post_carbon_inquiry` "
-            "(at most one), and `commit_sleep_and_schedule(commit_msg, duration_s, intention)` together in a "
+            "(with mandatory provenance tags), `update_frontier` (if needed), optional `manage_workspaces` "
+            "(to create/update/archive open dialogue workspaces), optional `post_carbon_inquiry` "
+            "(at most one), and `commit_sleep_and_schedule(commit_msg, duration_s, intention)` "
+            f"(with `duration_s` in [{self.config.min_sleep_duration_s}..{self.config.max_sleep_duration_s}]) together in a "
             "SINGLE parallel tool-call turn."
+            f"{ws_digest_block}"
             f"{notes_block}"
         )
         if not history or history[-1].role in ("assistant", "tool"):
@@ -1717,6 +2261,76 @@ class HarnessRunner:
                         "cost_usd": round(rec_cost, 6),
                     },
                 )
+
+        # Slow-Timescale Autonomic & World Governor Post-SLEEP Homeostasis (ZERO calls during WAKE!)
+        dwell_dist = {w.handle: w.cycle_dwell_turns for w in live_workspace_registry.workspaces if w.cycle_dwell_turns > 0}
+        distinct_visited = sum(1 for v in dwell_dist.values() if v > 0)
+        if distinct_visited >= 2 and habituation_events == 0 and forced_sleep_reason is None:
+            next_healthy_flow = state.consecutive_healthy_flow_cycles + 1
+        else:
+            next_healthy_flow = 0
+
+        if (
+            self.config.governor_enabled
+            and cycle_id % max(1, int(self.config.governor_cadence_cycles)) == 0
+        ):
+            cur_mem_txt = self.paths.memory_md.read_text(encoding="utf-8") if self.paths.memory_md.exists() else ""
+            cur_front_txt = self.paths.frontier_md.read_text(encoding="utf-8") if self.paths.frontier_md.exists() else ""
+            gov_telemetry = GovernorCycleTelemetry(
+                cycle_id=cycle_id,
+                workspace_dwell_distribution=dwell_dist,
+                habituation_events=habituation_events,
+                external_fetch_attempts=external_fetch_attempts,
+                external_fetch_successes=external_fetch_successes,
+                ambient_engaged=ambient_engaged,
+                peak_fatigue_ratio=min(
+                    1.0,
+                    max(peak_uncompacted_tokens, uncompacted_tokens)
+                    / float(max(1, self.config.sleep_trigger_ceiling_tokens)),
+                ),
+                memory_md_excerpt=cur_mem_txt[:1200],
+                frontier_md_excerpt=cur_front_txt[:1000],
+                cycle_notes=tuple(workspace.cycle_notes),
+                host_or_leg_migrated=surgery_notified,
+                consecutive_healthy_flow_cycles=next_healthy_flow,
+            )
+            can_gov_llm = self.ledger.preview_balance(self._now()) > self.config.sleep_reserve_floor_usd
+            gov_out = await self.governor.run_post_sleep_homeostasis(
+                theta=state.neuromod_params,
+                workspace_registry=live_workspace_registry,
+                passive_feed_pool=live_feed_pool,
+                telemetry=gov_telemetry,
+                allow_llm=can_gov_llm,
+            )
+            if gov_out.used_llm and gov_out.usage.total_tokens > 0:
+                gov_cost = compute_usage_cost_usd(self.governor_adapter.spec, gov_out.usage)
+                self.ledger.settle(
+                    now=self._now(),
+                    real_api_cost_usd=gov_cost,
+                    prompt_tokens=gov_out.usage.prompt_tokens,
+                    completion_tokens=gov_out.usage.completion_tokens,
+                    model=gov_out.model or self.governor_adapter.spec.model,
+                    cycle_id=cycle_id,
+                )
+            state.neuromod_params = gov_out.theta
+            state.visibility_policy = gov_out.visibility_policy
+            self._append_cycle_log(
+                cycle_log_path,
+                "autonomic_governor_homeostasis",
+                {
+                    "cycle_id": cycle_id,
+                    "used_llm": gov_out.used_llm,
+                    "telemetry": gov_telemetry.to_dict(),
+                    "visibility_policy": gov_out.visibility_policy.to_dict(),
+                    "workspace_actions": list(gov_out.workspace_actions_applied),
+                    "feed_updates": list(gov_out.feed_updates_applied),
+                },
+            )
+
+        live_workspace_registry.reset_all_cycle_transients()
+        state.workspace_registry = live_workspace_registry
+        state.passive_feed_pool = live_feed_pool
+        state.consecutive_healthy_flow_cycles = next_healthy_flow
 
         state.mode = "SLEEP"
         state.cycle_id = cycle_id

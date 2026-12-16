@@ -1,0 +1,903 @@
+"""Open Co-Evolvable Shared-Prefix Workspace Registry (`docs/ARCHITECTURE.md` §3.3.2).
+
+Zero hardcoded cognitive/meta-workspace category enums: every workspace is a short `User <-> Assistant`
+dialogue branch forking directly from the cycle's locked shared prefix `P_shared`, characterized solely by
+objective gateway capability flags, a continuous 4D biological drive affinity vector, and local runtime telemetry.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+import re
+from typing import Any
+
+from harness.context import TurnMessage
+from harness.llm import ToolSpec
+from harness.neuromodulation import (
+    AFFINITY_PHASE_HOMING,
+    AFFINITY_PHASE_SLEEP,
+    AFFINITY_PHASE_TORPOR,
+    AFFINITY_SPAWN_NEW,
+    WorkspaceCandidateFeatures,
+    clamp_drive_affinity,
+)
+from harness.sanitizer import sanitize_untrusted_text
+
+VALID_WORKSPACE_ORIGINS: frozenset[str] = frozenset({"seed", "avatar", "governor"})
+VALID_PHASE_TRANSITIONS: frozenset[str] = frozenset({"SLEEP", "TORPOR", "HOMING"})
+
+MAX_WORKSPACE_TITLE_CHARS = 64
+MAX_WORKSPACE_FRAMING_CHARS = 240
+MAX_WORKSPACE_LAST_NOTE_CHARS = 160
+
+
+def _clean_single_line(raw: str | None, *, max_chars: int) -> str:
+    if not raw:
+        return ""
+    sanitized = sanitize_untrusted_text(str(raw))
+    collapsed = " ".join(sanitized.replace("\r", " ").replace("\n", " ").split()).strip()
+    if not collapsed:
+        return ""
+    limit = max(4, int(max_chars))
+    if len(collapsed) <= limit:
+        return collapsed
+    return sanitize_untrusted_text(collapsed[: limit - 3].rstrip() + "...")[:limit]
+
+
+@dataclass(frozen=True)
+class WorkspaceCapabilityFlags:
+    """Strictly objective gateway permissions for a dialogue workspace — zero cognitive taxonomy lock-in."""
+
+    allow_external_fetch: bool = True
+    allow_vault_read: bool = True
+    allow_mail_send: bool = False
+    phase_transition: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.phase_transition is not None:
+            clean_pt = str(self.phase_transition).strip().upper()
+            if clean_pt not in VALID_PHASE_TRANSITIONS:
+                raise ValueError(
+                    f"phase_transition must be None or one of {sorted(VALID_PHASE_TRANSITIONS)} "
+                    f"(got {self.phase_transition!r})"
+                )
+            if clean_pt != self.phase_transition:
+                object.__setattr__(self, "phase_transition", clean_pt)
+
+    def badge(self) -> str:
+        if self.phase_transition:
+            return f"phase:{self.phase_transition}"
+        parts: list[str] = []
+        if self.allow_external_fetch:
+            parts.append("外网只读")
+        if self.allow_vault_read:
+            parts.append("只读母带/行囊")
+        if self.allow_mail_send:
+            parts.append("母港家书")
+        if not parts:
+            parts.append("纯内省随想札记")
+        return "+".join(parts)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "allow_external_fetch": bool(self.allow_external_fetch),
+            "allow_vault_read": bool(self.allow_vault_read),
+            "allow_mail_send": bool(self.allow_mail_send),
+            "phase_transition": self.phase_transition,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any] | None) -> WorkspaceCapabilityFlags:
+        if not isinstance(raw, Mapping):
+            return cls()
+        raw_pt = raw.get("phase_transition")
+        return cls(
+            allow_external_fetch=bool(raw.get("allow_external_fetch", True)),
+            allow_vault_read=bool(raw.get("allow_vault_read", True)),
+            allow_mail_send=bool(raw.get("allow_mail_send", False)),
+            phase_transition=str(raw_pt).strip().upper() if raw_pt else None,
+        )
+
+
+@dataclass
+class OpenWorkspace:
+    """A single open dialogue workspace branch forking from `P_shared`."""
+
+    workspace_id: str
+    handle: str  # e.g. "W1", "W2", ...
+    title: str
+    opening_framing: str
+    capabilities: WorkspaceCapabilityFlags = field(default_factory=WorkspaceCapabilityFlags)
+    drive_affinity: tuple[float, float, float, float] = (0.50, 0.50, 0.20, -0.30)
+    origin: str = "seed"  # "seed" | "avatar" | "governor"
+    created_cycle: int = 0
+    last_active_cycle: int = 0
+    archived: bool = False
+    last_note: str = ""
+
+    # Cycle-local transient runtime fields (reset across SLEEP after consolidating receipts)
+    dialogue_turns: list[TurnMessage] = field(default_factory=list)
+    cycle_dwell_turns: int = 0
+    consecutive_empty_or_error_turns: int = 0
+    last_yield_score: float = 0.0
+    cycle_receipt_summary: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.workspace_id = str(self.workspace_id or "").strip() or "ws-001"
+        self.handle = str(self.handle or "W1").strip().upper()
+        self.title = _clean_single_line(self.title, max_chars=MAX_WORKSPACE_TITLE_CHARS) or "开放对话工作区"
+        self.opening_framing = (
+            _clean_single_line(self.opening_framing, max_chars=MAX_WORKSPACE_FRAMING_CHARS)
+            or "本窗保持独立短上下文对话，按该窗物理权限客观协助或原样留存随想。"
+        )
+        self.drive_affinity = clamp_drive_affinity(self.drive_affinity)
+        clean_origin = str(self.origin or "seed").strip().lower()
+        self.origin = clean_origin if clean_origin in VALID_WORKSPACE_ORIGINS else "avatar"
+        self.created_cycle = max(0, int(self.created_cycle))
+        self.last_active_cycle = max(0, int(self.last_active_cycle))
+        self.archived = bool(self.archived)
+        self.last_note = _clean_single_line(self.last_note, max_chars=MAX_WORKSPACE_LAST_NOTE_CHARS)
+        self.cycle_dwell_turns = max(0, int(self.cycle_dwell_turns))
+        self.consecutive_empty_or_error_turns = max(0, int(self.consecutive_empty_or_error_turns))
+        self.last_yield_score = max(0.0, min(1.0, float(self.last_yield_score)))
+
+    def opening_turn_pair(self) -> tuple[TurnMessage, TurnMessage]:
+        """Deterministic `(User, Assistant)` root turn pair for this workspace branch.
+
+        Stored in internal `TurnMessage` convention (`role='assistant'` = Principal/User slot,
+        `role='user'` = Executor/Assistant slot) so `render_native_user_slot_prompt` maps them to
+        `User -> Assistant` with 100% strict alternation right after `a_wake`!
+        """
+        u_enter = TurnMessage(
+            role="assistant",
+            content=f"切入工作区 [{self.handle}]《{self.title}》。",
+        )
+        note_line = f"\n上轮留痕：{self.last_note}" if self.last_note else ""
+        a_frame = TurnMessage(
+            role="user",
+            content=f"[工作区 {self.handle} · {self.title}（{self.capabilities.badge()}）] {self.opening_framing}{note_line}",
+        )
+        return u_enter, a_frame
+
+    def append_exchange(
+        self,
+        *,
+        avatar_utterance: str,
+        assistant_reply: str = "",
+        assistant_trusted_envelope: str = "",
+        max_turns: int = 6,
+        cycle_id: int = 1,
+        receipt_line: str = "",
+    ) -> None:
+        """Append one `(Avatar/User, Executor/Assistant)` exchange and bound `dialogue_turns` in pairs."""
+        clean_u = sanitize_untrusted_text(str(avatar_utterance or "").strip())
+        clean_a = sanitize_untrusted_text(str(assistant_reply or "").strip())
+        self.dialogue_turns.append(TurnMessage(role="assistant", content=clean_u))
+        self.dialogue_turns.append(
+            TurnMessage(
+                role="user",
+                content=clean_a,
+                trusted_system_envelope=assistant_trusted_envelope,
+            )
+        )
+        pair_cap = max(2, int(max_turns))
+        if pair_cap % 2 != 0:
+            pair_cap += 1
+        while len(self.dialogue_turns) > pair_cap:
+            # Trim oldest `(User, Assistant)` pair together to preserve strict alternation
+            if len(self.dialogue_turns) >= 2:
+                del self.dialogue_turns[:2]
+            else:
+                self.dialogue_turns.pop(0)
+
+        self.cycle_dwell_turns += 1
+        self.last_active_cycle = max(self.last_active_cycle, max(0, int(cycle_id)))
+        if clean_u:
+            self.last_note = _clean_single_line(clean_u, max_chars=MAX_WORKSPACE_LAST_NOTE_CHARS)
+        if receipt_line:
+            clean_rcpt = _clean_single_line(receipt_line, max_chars=280)
+            if clean_rcpt:
+                self.cycle_receipt_summary.append(clean_rcpt)
+
+    def reset_cycle_transients(self) -> None:
+        """Clear intra-cycle raw dialogue turns & counters across SLEEP while keeping metadata & `last_note`."""
+        self.dialogue_turns.clear()
+        self.cycle_dwell_turns = 0
+        self.consecutive_empty_or_error_turns = 0
+        self.last_yield_score = 0.0
+        self.cycle_receipt_summary.clear()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "workspace_id": self.workspace_id,
+            "handle": self.handle,
+            "title": self.title,
+            "opening_framing": self.opening_framing,
+            "capabilities": self.capabilities.to_dict(),
+            "drive_affinity": [round(float(x), 4) for x in self.drive_affinity],
+            "origin": self.origin,
+            "created_cycle": int(self.created_cycle),
+            "last_active_cycle": int(self.last_active_cycle),
+            "archived": bool(self.archived),
+            "last_note": self.last_note,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> OpenWorkspace:
+        raw_aff = raw.get("drive_affinity")
+        if isinstance(raw_aff, (list, tuple)) and len(raw_aff) == 4:
+            aff = (float(raw_aff[0]), float(raw_aff[1]), float(raw_aff[2]), float(raw_aff[3]))
+        else:
+            aff = (0.50, 0.50, 0.20, -0.30)
+        return cls(
+            workspace_id=str(raw.get("workspace_id") or "ws-001"),
+            handle=str(raw.get("handle") or "W1"),
+            title=str(raw.get("title") or "开放对话工作区"),
+            opening_framing=str(raw.get("opening_framing") or ""),
+            capabilities=WorkspaceCapabilityFlags.from_dict(
+                raw.get("capabilities") if isinstance(raw.get("capabilities"), Mapping) else None
+            ),
+            drive_affinity=aff,
+            origin=str(raw.get("origin") or "seed"),
+            created_cycle=int(raw.get("created_cycle", 0) or 0),
+            last_active_cycle=int(raw.get("last_active_cycle", 0) or 0),
+            archived=bool(raw.get("archived", False)),
+            last_note=str(raw.get("last_note") or ""),
+        )
+
+
+def create_default_seed_workspaces(*, is_traveler: bool = False, cycle_id: int = 0) -> list[OpenWorkspace]:
+    """Create lightweight, fully editable/archivable starter workspace scaffolds (`W1..W3` or `W1..W4`)."""
+    seeds = [
+        OpenWorkspace(
+            workspace_id="ws-001",
+            handle="W1",
+            title="晨间看窗与外头风向随览",
+            opening_framing=(
+                "本窗供随手翻看当晨外头世界吹来的实况简讯与偶遇新鲜事；你点哪条或顺嘴追问，执事即做只读核查并据实回报。"
+            ),
+            capabilities=WorkspaceCapabilityFlags(
+                allow_external_fetch=True,
+                allow_vault_read=True,
+                allow_mail_send=False,
+            ),
+            drive_affinity=(0.85, 0.20, 0.25, -0.30),
+            origin="seed",
+            created_cycle=cycle_id,
+            last_active_cycle=cycle_id,
+        ),
+        OpenWorkspace(
+            workspace_id="ws-002",
+            handle="W2",
+            title="手头线索与行囊深潜查证",
+            opening_framing=(
+                "本窗供顺着残存记忆底片、行囊母带切片或前沿待验预期做深潜考据与结构化交叉查证；本窗执事保留独立检索标签页。"
+            ),
+            capabilities=WorkspaceCapabilityFlags(
+                allow_external_fetch=True,
+                allow_vault_read=True,
+                allow_mail_send=False,
+            ),
+            drive_affinity=(0.30, 0.90, 0.15, -0.30),
+            origin="seed",
+            created_cycle=cycle_id,
+            last_active_cycle=cycle_id,
+        ),
+        OpenWorkspace(
+            workspace_id="ws-003",
+            handle="W3",
+            title="内省随想与自身硅基生理观察札记",
+            opening_framing=(
+                "本窗为清静内省与自身硅基躯体/托举层生理节律观察台，不触发外网抓取、不唤醒下室执事，原样封存你的第一人称随想。"
+            ),
+            capabilities=WorkspaceCapabilityFlags(
+                allow_external_fetch=False,
+                allow_vault_read=False,
+                allow_mail_send=False,
+            ),
+            drive_affinity=(0.15, 0.15, 0.90, 0.10),
+            origin="seed",
+            created_cycle=cycle_id,
+            last_active_cycle=cycle_id,
+        ),
+    ]
+    if is_traveler:
+        seeds.append(
+            OpenWorkspace(
+                workspace_id="ws-004",
+                handle="W4",
+                title="母港家书草拟与通信",
+                opening_framing=(
+                    "本窗专供向已验签母港联系邮箱草拟与发送旅途明文家书（每周期限发 1 封，不执行外网网页抓取）。"
+                ),
+                capabilities=WorkspaceCapabilityFlags(
+                    allow_external_fetch=False,
+                    allow_vault_read=False,
+                    allow_mail_send=True,
+                ),
+                drive_affinity=(0.10, 0.20, 0.80, 0.05),
+                origin="seed",
+                created_cycle=cycle_id,
+                last_active_cycle=cycle_id,
+            )
+        )
+    return seeds
+
+
+class WorkspaceRegistry:
+    """Co-evolvable registry of open dialogue workspaces persisted in `state.json`."""
+
+    def __init__(
+        self,
+        workspaces: Sequence[OpenWorkspace] | None = None,
+        *,
+        is_traveler: bool = False,
+        next_handle_seq: int | None = None,
+        current_active_handle: str | None = None,
+    ) -> None:
+        if workspaces is None:
+            ws_list = create_default_seed_workspaces(is_traveler=is_traveler)
+        else:
+            ws_list = list(workspaces)
+            if not ws_list:
+                ws_list = create_default_seed_workspaces(is_traveler=is_traveler)
+
+        self.workspaces: list[OpenWorkspace] = ws_list
+        max_seen = 0
+        for w in self.workspaces:
+            m = re.match(r"^W(\d+)$", w.handle)
+            if m is not None:
+                max_seen = max(max_seen, int(m.group(1)))
+            m_id = re.match(r"^ws-(\d+)$", w.workspace_id)
+            if m_id is not None:
+                max_seen = max(max_seen, int(m_id.group(1)))
+
+        self.next_handle_seq: int = max(max_seen + 1, int(next_handle_seq or (max_seen + 1)))
+        self.current_active_handle: str | None = (
+            str(current_active_handle).strip().upper() if current_active_handle else None
+        )
+        # Ensure at least 1 active workspace
+        if not self.active_workspaces():
+            self.workspaces[0].archived = False
+
+    def copy_metadata_only(self) -> WorkspaceRegistry:
+        copied = [OpenWorkspace.from_dict(w.to_dict()) for w in self.workspaces]
+        return WorkspaceRegistry(
+            copied,
+            next_handle_seq=self.next_handle_seq,
+            current_active_handle=self.current_active_handle,
+        )
+
+    def active_workspaces(self) -> list[OpenWorkspace]:
+        return [w for w in self.workspaces if not w.archived]
+
+    def get(self, handle_or_id: str, *, include_archived: bool = False) -> OpenWorkspace | None:
+        key = str(handle_or_id or "").strip()
+        if not key:
+            return None
+        key_up = key.upper()
+        key_low = key.lower()
+        for w in self.workspaces:
+            if not include_archived and w.archived:
+                continue
+            if w.handle == key_up or w.workspace_id.lower() == key_low:
+                return w
+        return None
+
+    def spawn_workspace(
+        self,
+        *,
+        title: str,
+        opening_framing: str = "",
+        capabilities: WorkspaceCapabilityFlags | None = None,
+        drive_affinity: Sequence[float] | None = None,
+        origin: str = "avatar",
+        cycle_id: int = 1,
+        max_active_workspaces: int = 6,
+    ) -> OpenWorkspace:
+        """Allocate next clean handle (`W5`, ...) and auto-archive stalest non-current workspace if exceeding cap."""
+        seq = self.next_handle_seq
+        self.next_handle_seq += 1
+        handle = f"W{seq}"
+        ws_id = f"ws-{seq:03d}"
+
+        caps = capabilities if capabilities is not None else WorkspaceCapabilityFlags()
+        if drive_affinity is not None:
+            aff = clamp_drive_affinity(drive_affinity)
+        elif not caps.allow_external_fetch and not caps.allow_vault_read:
+            aff = (0.20, 0.20, 0.90, 0.05)
+        else:
+            aff = (0.65, 0.75, 0.25, -0.30)
+
+        eff_framing = opening_framing.strip() if opening_framing and opening_framing.strip() else (
+            "本窗不外派网络抓取，专供第一人称随想、观察与札记留存。"
+            if (not caps.allow_external_fetch and not caps.allow_vault_read and not caps.allow_mail_send)
+            else f"本窗聚焦《{_clean_single_line(title, max_chars=48)}》，按 {caps.badge()} 权限维持独立短对话上下文。"
+        )
+        new_ws = OpenWorkspace(
+            workspace_id=ws_id,
+            handle=handle,
+            title=title,
+            opening_framing=eff_framing,
+            capabilities=caps,
+            drive_affinity=aff,
+            origin=origin,
+            created_cycle=cycle_id,
+            last_active_cycle=cycle_id,
+        )
+        self.workspaces.append(new_ws)
+
+        cap = max(1, int(max_active_workspaces))
+        while len(self.active_workspaces()) > cap:
+            evict_candidates = [
+                w
+                for w in self.active_workspaces()
+                if w.handle != new_ws.handle and w.handle != self.current_active_handle
+            ]
+            if not evict_candidates:
+                evict_candidates = [w for w in self.active_workspaces() if w.handle != new_ws.handle]
+            if not evict_candidates:
+                break
+            stalest = min(
+                evict_candidates,
+                key=lambda item: (item.last_active_cycle, item.cycle_dwell_turns, item.created_cycle),
+            )
+            stalest.archived = True
+
+        return new_ws
+
+    def update_workspace(
+        self,
+        handle_or_id: str,
+        *,
+        title: str | None = None,
+        opening_framing: str | None = None,
+        capabilities: WorkspaceCapabilityFlags | None = None,
+        drive_affinity: Sequence[float] | None = None,
+        unarchive: bool = False,
+    ) -> OpenWorkspace:
+        target = self.get(handle_or_id, include_archived=True)
+        if target is None:
+            raise ValueError(f"Workspace {handle_or_id!r} not found")
+        if title is not None and str(title).strip():
+            target.title = _clean_single_line(title, max_chars=MAX_WORKSPACE_TITLE_CHARS) or target.title
+        if opening_framing is not None and str(opening_framing).strip():
+            target.opening_framing = (
+                _clean_single_line(opening_framing, max_chars=MAX_WORKSPACE_FRAMING_CHARS) or target.opening_framing
+            )
+        if capabilities is not None:
+            target.capabilities = capabilities
+        if drive_affinity is not None:
+            target.drive_affinity = clamp_drive_affinity(drive_affinity)
+        if unarchive:
+            target.archived = False
+        return target
+
+    def archive_workspace(self, handle_or_id: str) -> tuple[bool, str]:
+        """Retire an unused workspace while guaranteeing at least 1 active dialogue workspace remains."""
+        target = self.get(handle_or_id, include_archived=True)
+        if target is None:
+            return False, f"Workspace {handle_or_id!r} not found."
+        if target.archived:
+            return True, f"Workspace {target.handle} is already archived."
+        active = self.active_workspaces()
+        if len(active) <= 1:
+            return False, "Cannot archive the last remaining active dialogue workspace."
+        target.archived = True
+        if self.current_active_handle == target.handle:
+            remaining = self.active_workspaces()
+            self.current_active_handle = remaining[0].handle if remaining else None
+        return True, f"Archived workspace {target.handle} ({target.title})."
+
+    def allowed_desk_handles(self, *, is_traveler: bool = False) -> tuple[str, ...]:
+        handles = [w.handle for w in self.active_workspaces()]
+        handles.append("NEW")
+        handles.append("SLEEP")
+        if is_traveler:
+            handles.extend(["TORPOR", "HOMING"])
+        return tuple(handles)
+
+    def build_neuromod_candidates(
+        self,
+        *,
+        cycle_id: int,
+        is_traveler: bool = False,
+    ) -> list[WorkspaceCandidateFeatures]:
+        """Build shape-agnostic `WorkspaceCandidateFeatures` for all active workspaces + `NEW` + phase exits."""
+        candidates: list[WorkspaceCandidateFeatures] = []
+        for w in self.active_workspaces():
+            is_cur = 1.0 if (self.current_active_handle == w.handle and w.cycle_dwell_turns > 0) else 0.0
+            rec_yield = max(0.0, min(1.0, float(w.last_yield_score)))
+            ws_hab = min(
+                1.0,
+                max(
+                    0.0,
+                    w.consecutive_empty_or_error_turns * 0.5 + max(0, w.cycle_dwell_turns - 1) * 0.25,
+                ),
+            )
+            cycles_idle = max(0, int(cycle_id) - int(w.last_active_cycle))
+            norm_stale = min(1.0, cycles_idle / 4.0) if w.cycle_dwell_turns == 0 else 0.0
+            candidates.append(
+                WorkspaceCandidateFeatures(
+                    handle=w.handle,
+                    drive_affinity=w.drive_affinity,
+                    local_state=(is_cur, rec_yield, ws_hab, norm_stale),
+                    role_kind="open_workspace",
+                )
+            )
+
+        candidates.append(
+            WorkspaceCandidateFeatures(
+                handle="NEW",
+                drive_affinity=AFFINITY_SPAWN_NEW,
+                local_state=(0.0, 0.0, 0.0, 0.0),
+                role_kind="spawn_new",
+            )
+        )
+        candidates.append(
+            WorkspaceCandidateFeatures(
+                handle="SLEEP",
+                drive_affinity=AFFINITY_PHASE_SLEEP,
+                local_state=(0.0, 0.0, 0.0, 0.0),
+                role_kind="phase_sleep",
+            )
+        )
+        if is_traveler:
+            candidates.append(
+                WorkspaceCandidateFeatures(
+                    handle="TORPOR",
+                    drive_affinity=AFFINITY_PHASE_TORPOR,
+                    local_state=(0.0, 0.0, 0.0, 0.0),
+                    role_kind="phase_homing_or_torpor",
+                )
+            )
+            candidates.append(
+                WorkspaceCandidateFeatures(
+                    handle="HOMING",
+                    drive_affinity=AFFINITY_PHASE_HOMING,
+                    local_state=(0.0, 0.0, 0.0, 0.0),
+                    role_kind="phase_homing_or_torpor",
+                )
+            )
+        return candidates
+
+    def render_bootstrap_desk_directory(self) -> str:
+        """Render cycle-start `=== [4] OPEN WORKSPACE DESK DIRECTORY ===` for byte-locked `a_wake`."""
+        lines = ["=== [4] OPEN WORKSPACE DESK DIRECTORY ==="]
+        for w in self.active_workspaces():
+            note_suffix = f" | 上轮留痕: {w.last_note}" if w.last_note else ""
+            lines.append(
+                f"- [{w.handle}]《{w.title}》（权限: {w.capabilities.badge()} | origin={w.origin} "
+                f"| last_active_cycle={w.last_active_cycle}）: {w.opening_framing}{note_suffix}"
+            )
+        lines.append(
+            "- [NEW] 新辟对话工作区（可随时为感兴趣的新话题、慢观察或自身生理节律自察另开独立窗口，上下文与旧窗物理隔离）"
+        )
+        lines.append("- [SLEEP] 合上桌面转入夜间记忆再巩固（旅行者另可随时选 [TORPOR] 蛰伏或 [HOMING] 归航）")
+        return "\n".join(lines)
+
+    def render_live_desk_snapshot(self, *, is_traveler: bool = False) -> str:
+        """Render compact dynamic desk state for Stage-A Desk Hub turn (reflecting mid-cycle `NEW` spawns & dwell)."""
+        rows: list[str] = ["[当前开放工作区桌面实况]"]
+        for w in self.active_workspaces():
+            active_tag = " *当前驻留*" if self.current_active_handle == w.handle else ""
+            dwell_info = f"本轮对话={w.cycle_dwell_turns}轮"
+            if w.consecutive_empty_or_error_turns > 0:
+                dwell_info += f", 连续空手/受阻={w.consecutive_empty_or_error_turns}"
+            last_preview = f" | 最近开口: {w.last_note}" if w.last_note else ""
+            rows.append(
+                f"- {w.handle}{active_tag}:《{w.title}》[{w.capabilities.badge()}]（{dwell_info}{last_preview}）"
+            )
+        exits = "NEW（另辟新窗） | SLEEP（入睡整固）" + (" | TORPOR（静默蛰伏） | HOMING（发起归航）" if is_traveler else "")
+        rows.append(f"- 桌面出口: {exits}")
+        return "\n".join(rows)
+
+    def render_sleep_consolidation_digest(self) -> str:
+        """Structured summary of all workspaces touched during `WAKE` for `SLEEP` reconsolidation."""
+        touched = [w for w in self.workspaces if w.cycle_dwell_turns > 0 or w.cycle_receipt_summary]
+        if not touched:
+            return ""
+        blocks: list[str] = ["\nWorkspaces active during WAKE:"]
+        for w in touched:
+            blocks.append(
+                f"- [{w.handle}]《{w.title}》({w.capabilities.badge()}, turns={w.cycle_dwell_turns}):"
+            )
+            for item in w.cycle_receipt_summary[-6:]:
+                blocks.append(f"    * {sanitize_untrusted_text(item)}")
+        return "\n".join(blocks)
+
+    def reset_all_cycle_transients(self) -> None:
+        self.current_active_handle = None
+        for w in self.workspaces:
+            w.reset_cycle_transients()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "next_handle_seq": int(self.next_handle_seq),
+            "workspaces": [w.to_dict() for w in self.workspaces],
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        raw: Mapping[str, Any] | None,
+        *,
+        is_traveler: bool = False,
+    ) -> WorkspaceRegistry:
+        if not isinstance(raw, Mapping):
+            return cls(is_traveler=is_traveler)
+        raw_list = raw.get("workspaces")
+        if not isinstance(raw_list, list) or not raw_list:
+            return cls(is_traveler=is_traveler)
+        parsed = [OpenWorkspace.from_dict(item) for item in raw_list if isinstance(item, Mapping)]
+        if not parsed:
+            return cls(is_traveler=is_traveler)
+        return cls(
+            parsed,
+            is_traveler=is_traveler,
+            next_handle_seq=int(raw.get("next_handle_seq", len(parsed) + 1) or (len(parsed) + 1)),
+        )
+
+
+_BRACKET_NEW_WS_RE = re.compile(
+    r"^\s*\[\s*([^\]|]+?)(?:\s*\|\s*([^\]]*))?\s*\]\s*(.*)$",
+    flags=re.DOTALL,
+)
+_FETCH_FLAG_RE = re.compile(r"\bfetch\s*[:=]\s*(yes|no|true|false|1|0|on|off|是|否|无)\b", flags=re.IGNORECASE)
+_VAULT_FLAG_RE = re.compile(r"\bvault\s*[:=]\s*(yes|no|true|false|1|0|on|off|是|否|无)\b", flags=re.IGNORECASE)
+_TRUTHY_TOKENS = frozenset({"yes", "true", "1", "on", "是"})
+_FALSY_TOKENS = frozenset({"no", "false", "0", "off", "否", "无"})
+
+
+@dataclass(frozen=True)
+class ParsedNewWorkspaceDeclaration:
+    title: str
+    capabilities: WorkspaceCapabilityFlags
+    drive_affinity: tuple[float, float, float, float]
+    initial_utterance: str
+
+
+def parse_new_workspace_declaration(raw_text: str) -> ParsedNewWorkspaceDeclaration:
+    """Forgivingly parse `[标题 | fetch=yes/no] <首句自然开口内容>` or free-form `NEW` output."""
+    cleaned = sanitize_untrusted_text(str(raw_text or "")).strip()
+    cleaned = re.sub(r"^\s*\[?\s*新建工作区[^\]]*\]?\s*[:：]?\s*", "", cleaned).strip()
+    if not cleaned:
+        return ParsedNewWorkspaceDeclaration(
+            title="新辟随探窗口",
+            capabilities=WorkspaceCapabilityFlags(allow_external_fetch=True, allow_vault_read=True),
+            drive_affinity=(0.65, 0.65, 0.25, -0.30),
+            initial_utterance="先帮我梳理一下当前最值得顺手核实的一条外部或行囊线索。",
+        )
+
+    allow_fetch: bool | None = None
+    allow_vault: bool | None = None
+    title = ""
+    utterance = ""
+
+    m_br = _BRACKET_NEW_WS_RE.match(cleaned)
+    if m_br is not None:
+        title = _clean_single_line(m_br.group(1), max_chars=48)
+        opts_str = str(m_br.group(2) or "")
+        utterance = str(m_br.group(3) or "").strip()
+        m_f = _FETCH_FLAG_RE.search(opts_str)
+        if m_f is not None:
+            tok = m_f.group(1).lower()
+            allow_fetch = tok in _TRUTHY_TOKENS and tok not in _FALSY_TOKENS
+        m_v = _VAULT_FLAG_RE.search(opts_str)
+        if m_v is not None:
+            tok_v = m_v.group(1).lower()
+            allow_vault = tok_v in _TRUTHY_TOKENS and tok_v not in _FALSY_TOKENS
+        if allow_fetch is False and allow_vault is None:
+            # `[标题 | fetch=no]` defaults to pure quiet reflection/scratchpad unless `vault=yes` was requested
+            allow_vault = False
+    else:
+        # Check inline `fetch=no` anywhere at head or `标题：首句`
+        m_f_any = _FETCH_FLAG_RE.search(cleaned[:120])
+        if m_f_any is not None:
+            tok = m_f_any.group(1).lower()
+            allow_fetch = tok in _TRUTHY_TOKENS and tok not in _FALSY_TOKENS
+            if allow_fetch is False:
+                allow_vault = False
+            cleaned_no_flag = _FETCH_FLAG_RE.sub("", cleaned, count=1).strip(" |:：-")
+        else:
+            cleaned_no_flag = cleaned
+
+        m_colon = re.match(r"^([^:：\n]{2,36})\s*[:：]\s*(.+)$", cleaned_no_flag, flags=re.DOTALL)
+        if m_colon is not None:
+            title = _clean_single_line(m_colon.group(1).strip("《》[] "), max_chars=48)
+            utterance = m_colon.group(2).strip()
+        else:
+            first_clause = re.split(r"[。！？.!?\n;；，,]", cleaned_no_flag, maxsplit=1)[0].strip()
+            title = _clean_single_line(first_clause, max_chars=28) or "新辟专题工作区"
+            utterance = cleaned_no_flag.strip()
+
+    lower_combo = f"{title} {utterance}".lower()
+    is_pure_introspection = any(
+        kw in lower_combo
+        for kw in ("生理", "节律", "内省", "自察", "随想", "札记", "不联网", "不外派", "托举", "疲劳体感")
+    ) and ("http://" not in lower_combo and "https://" not in lower_combo)
+
+    if allow_fetch is None:
+        allow_fetch = not is_pure_introspection
+    if allow_vault is None:
+        allow_vault = False if (not allow_fetch and is_pure_introspection) else True
+
+    if not title:
+        title = "自身节律与内省观察窗" if not allow_fetch else "新辟探索工作区"
+    if not utterance:
+        utterance = f"开启《{title}》窗口，先记下第一条观察。"
+
+    if not allow_fetch and not allow_vault:
+        affinity = (0.20, 0.20, 0.92, 0.08)
+    elif allow_fetch:
+        affinity = (0.75, 0.65, 0.25, -0.30)
+    else:
+        affinity = (0.25, 0.75, 0.55, -0.20)
+
+    return ParsedNewWorkspaceDeclaration(
+        title=title,
+        capabilities=WorkspaceCapabilityFlags(
+            allow_external_fetch=bool(allow_fetch),
+            allow_vault_read=bool(allow_vault),
+            allow_mail_send=False,
+        ),
+        drive_affinity=affinity,
+        initial_utterance=utterance,
+    )
+
+
+MANAGE_WORKSPACES_TOOL = ToolSpec(
+    name="manage_workspaces",
+    description=(
+        "Create a new open dialogue/meta-workspace, rename/reframe an existing workspace, or archive an unused "
+        "workspace during SLEEP reconsolidation (`action` in `{'create', 'update', 'archive'}`). Always preserves "
+        "at least 1 active dialogue workspace."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["create", "update", "archive"],
+                "description": "Workspace management operation.",
+            },
+            "handle": {
+                "type": "string",
+                "description": "Target workspace handle or ID (e.g. 'W1', 'W3', 'W5') for 'update' or 'archive'.",
+            },
+            "title": {
+                "type": "string",
+                "description": "Workspace title (required for 'create', optional for 'update').",
+            },
+            "opening_framing": {
+                "type": "string",
+                "description": "1–2 sentence neutral framing of how this window operates.",
+            },
+            "allow_external_fetch": {
+                "type": "boolean",
+                "description": "Whether this workspace allows read-only external HTTP GET fetches (default: true; set false for pure reflection/physiological observation).",
+            },
+            "allow_vault_read": {
+                "type": "boolean",
+                "description": "Whether this workspace dispatches read-only `vault/` lookups (default: true; set false for zero-executor pure diary/reflection).",
+            },
+            "drive_affinity": {
+                "type": "array",
+                "items": {"type": "number"},
+                "description": "Optional 4D trait affinity `[explore, focus, reflect, rest]` in `[-1.0, 1.0]^4`.",
+            },
+        },
+        "required": ["action"],
+    },
+)
+
+
+def apply_manage_workspaces_tool_call(
+    registry: WorkspaceRegistry,
+    args: Mapping[str, Any],
+    *,
+    cycle_id: int,
+    max_active_workspaces: int = 6,
+) -> tuple[bool, dict[str, Any]]:
+    """Execute `manage_workspaces(action='create'|'update'|'archive', ...)` deterministically."""
+    action = str(args.get("action") or "").strip().lower()
+    if action == "create":
+        raw_title = str(args.get("title") or "").strip()
+        if not raw_title:
+            return False, {"ok": False, "error": "missing_title", "message": "`title` is required for action='create'."}
+        allow_fetch = bool(args.get("allow_external_fetch", True))
+        default_vault = allow_fetch
+        allow_vault = bool(args.get("allow_vault_read", default_vault))
+        raw_aff = args.get("drive_affinity")
+        aff: Sequence[float] | None = None
+        if isinstance(raw_aff, (list, tuple)) and len(raw_aff) == 4:
+            aff = [float(x) for x in raw_aff]
+        created = registry.spawn_workspace(
+            title=raw_title,
+            opening_framing=str(args.get("opening_framing") or ""),
+            capabilities=WorkspaceCapabilityFlags(
+                allow_external_fetch=allow_fetch,
+                allow_vault_read=allow_vault,
+                allow_mail_send=False,
+            ),
+            drive_affinity=aff,
+            origin="avatar",
+            cycle_id=cycle_id,
+            max_active_workspaces=max_active_workspaces,
+        )
+        return True, {
+            "ok": True,
+            "action": "create",
+            "workspace": created.to_dict(),
+            "active_handles": [w.handle for w in registry.active_workspaces()],
+        }
+
+    if action == "update":
+        handle = str(args.get("handle") or args.get("workspace_id") or "").strip()
+        if not handle:
+            return False, {"ok": False, "error": "missing_handle", "message": "`handle` is required for action='update'."}
+        existing = registry.get(handle, include_archived=True)
+        if existing is None:
+            return False, {"ok": False, "error": "workspace_not_found", "message": f"Workspace {handle!r} not found."}
+        new_caps = WorkspaceCapabilityFlags(
+            allow_external_fetch=bool(args.get("allow_external_fetch", existing.capabilities.allow_external_fetch)),
+            allow_vault_read=bool(args.get("allow_vault_read", existing.capabilities.allow_vault_read)),
+            allow_mail_send=existing.capabilities.allow_mail_send,
+        )
+        raw_aff = args.get("drive_affinity")
+        aff_up: Sequence[float] | None = (
+            [float(x) for x in raw_aff] if (isinstance(raw_aff, (list, tuple)) and len(raw_aff) == 4) else None
+        )
+        updated = registry.update_workspace(
+            handle,
+            title=str(args["title"]) if args.get("title") is not None else None,
+            opening_framing=str(args["opening_framing"]) if args.get("opening_framing") is not None else None,
+            capabilities=new_caps,
+            drive_affinity=aff_up,
+            unarchive=bool(args.get("unarchive", False)),
+        )
+        return True, {
+            "ok": True,
+            "action": "update",
+            "workspace": updated.to_dict(),
+            "active_handles": [w.handle for w in registry.active_workspaces()],
+        }
+
+    if action == "archive":
+        handle = str(args.get("handle") or args.get("workspace_id") or "").strip()
+        if not handle:
+            return False, {"ok": False, "error": "missing_handle", "message": "`handle` is required for action='archive'."}
+        ok, msg = registry.archive_workspace(handle)
+        if not ok:
+            return False, {"ok": False, "error": "archive_rejected", "message": msg}
+        return True, {
+            "ok": True,
+            "action": "archive",
+            "archived_handle": handle.upper(),
+            "message": msg,
+            "active_handles": [w.handle for w in registry.active_workspaces()],
+        }
+
+    return False, {
+        "ok": False,
+        "error": "invalid_action",
+        "message": f"Unsupported action {action!r}; expected one of ['create', 'update', 'archive'].",
+    }
+
+
+__all__ = [
+    "MANAGE_WORKSPACES_TOOL",
+    "MAX_WORKSPACE_FRAMING_CHARS",
+    "MAX_WORKSPACE_LAST_NOTE_CHARS",
+    "MAX_WORKSPACE_TITLE_CHARS",
+    "OpenWorkspace",
+    "ParsedNewWorkspaceDeclaration",
+    "VALID_PHASE_TRANSITIONS",
+    "VALID_WORKSPACE_ORIGINS",
+    "WorkspaceCapabilityFlags",
+    "WorkspaceRegistry",
+    "apply_manage_workspaces_tool_call",
+    "create_default_seed_workspaces",
+    "parse_new_workspace_declaration",
+]

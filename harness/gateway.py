@@ -18,6 +18,7 @@ from harness.ledger import MetabolicLedger, parse_utc_iso
 from harness.llm import ToolSpec
 from harness.provenance import count_effective_memory_chars, validate_memory_provenance
 from harness.sanitizer import sanitize_untrusted_text
+from harness.workspaces import MANAGE_WORKSPACES_TOOL, WorkspaceRegistry, apply_manage_workspaces_tool_call
 from harness.vault_store import (
     KeystoreIsolationError,
     ObservationIsolationError,
@@ -418,6 +419,7 @@ SLEEP_ONLY_TOOLS: tuple[ToolSpec, ...] = (
             "required": ["commit_msg", "intention"],
         },
     ),
+    MANAGE_WORKSPACES_TOOL,
 )
 
 WAKE_TOOL_NAMES = frozenset(t.name for t in (*_SHARED_READ_TOOLS, *WAKE_ONLY_TOOLS))
@@ -455,6 +457,7 @@ class ToolGateway:
         external_fetcher: ExternalTextFetcher,
         workspace: CycleWorkspace,
         low_balance_checker: Callable[[datetime | None], bool] | None = None,
+        workspace_registry: WorkspaceRegistry | None = None,
     ) -> None:
         self.paths = paths
         self.config = config
@@ -463,6 +466,7 @@ class ToolGateway:
         self.external_fetcher = external_fetcher
         self.workspace = workspace
         self._low_balance_checker = low_balance_checker
+        self.workspace_registry = workspace_registry
 
     def available_tools(self) -> tuple[ToolSpec, ...]:
         if self.workspace.mode == "WAKE":
@@ -704,6 +708,8 @@ class ToolGateway:
                 return self._handle_update_frontier(args)
             if name == "post_carbon_inquiry":
                 return self._handle_post_carbon_inquiry(args, now=now)
+            if name == "manage_workspaces":
+                return self._handle_manage_workspaces(args)
             if name == "commit_sleep_and_schedule":
                 return self._handle_commit_sleep_and_schedule(args, now=now)
         except ObservationIsolationError as exc:
@@ -724,6 +730,19 @@ class ToolGateway:
             tool_name=name,
             payload={"ok": False, "error": "unknown_tool", "message": f"Unrecognized tool: {name}"},
         )
+
+    def _handle_manage_workspaces(self, args: dict[str, Any]) -> ToolDispatchResult:
+        if self.workspace_registry is None:
+            self.workspace_registry = WorkspaceRegistry(is_traveler=False)
+        ok, payload = apply_manage_workspaces_tool_call(
+            self.workspace_registry,
+            args,
+            cycle_id=self.workspace.cycle_id,
+            max_active_workspaces=self.config.max_active_workspaces,
+        )
+        act = str(args.get("action") or "").strip().lower()
+        self.workspace.record_action(f"manage_workspaces(action={act!r}, ok={ok})")
+        return ToolDispatchResult(ok=ok, tool_name="manage_workspaces", payload=payload)
 
     def _handle_vault_search(self, args: dict[str, Any]) -> ToolDispatchResult:
         self._assert_target_not_isolated(self.paths.vault_dir)

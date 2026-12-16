@@ -24,6 +24,12 @@ import httpx
 import yaml
 
 from bridge.service import BridgeService
+from harness.ambient import (
+    PassiveFeedPool,
+    create_default_passive_feed_pool,
+    maybe_register_discovered_feed_url,
+    sample_and_fetch_ambient_pulse,
+)
 from harness.config import (
     DEFAULT_TRAVELER_CREED_PATH,
     VALID_AWAKENING_STANCES,
@@ -32,6 +38,7 @@ from harness.config import (
     VALID_PAYMENT_RAILS,
     VALID_PRINCIPAL_INFERENCE_MODES,
     VALID_SUBCONSCIOUS_MODES,
+    VALID_WORKSPACE_ARCHITECTURE_MODES,
     DataPaths,
     HarnessConfig,
     build_waystation_model_spec,
@@ -45,7 +52,7 @@ from harness.config import (
     default_x402_scout_model,
 )
 from harness.context import ContextAssembler, ToolCallRecord, TurnMessage
-from harness.executor import ExecutorHarness, ExecutorTurnResult, build_executor_harness
+from harness.executor import BuiltinExecutorHarness, ExecutorHarness, ExecutorTurnResult, build_executor_harness
 from harness.external import ExternalFetchError, ExternalTextFetcher
 from harness.gateway import (
     RAW_MEMORY_TAG_OVERHEAD_CAP,
@@ -61,6 +68,12 @@ from harness.gateway import (
     resolve_sleep_schedule_duration,
 )
 from harness.git_repo import InstanceGitRepo, format_utc_iso, initialize_data_dir
+from harness.governor import (
+    AutonomicVisibilityPolicy,
+    AutonomicWorldGovernor,
+    GovernorCycleTelemetry,
+    is_offline_mocked_llm_adapter,
+)
 from harness.ledger import MetabolicLedger, parse_utc_iso
 from harness.llm import (
     LLMAdapter,
@@ -75,13 +88,22 @@ from harness.llm import (
 )
 from harness.loop import _estimate_text_tokens, _one_line, _update_context_watermark
 from harness.mirror import CrossModelMirror, MirrorAuditResult
+from harness.neuromodulation import (
+    NeuromodulatoryGateNetwork,
+    NeuromodulatoryParams,
+    compute_somatic_sensor_vector,
+    default_neuromodulatory_params,
+)
 from harness.principal import (
     PROTOTYPE_CYBER_AWAKENING_REACTIONS,
     TRAVELER_WAKE_MOVES,
     PrincipalWorkingMemory,
     build_genesis_awakening_dialogue,
+    detect_effective_workspace_architecture_mode,
     execute_native_user_slot_wake_turn,
+    execute_workspace_tree_wake_turn,
     format_principal_gate_status_header,
+    is_empty_or_standby_workspace_utterance,
     parse_mail_move_payload,
     parse_principal_move_output,
     render_chat_fallback_genesis_block,
@@ -90,6 +112,7 @@ from harness.principal import (
 )
 from harness.provenance import count_effective_memory_chars, validate_memory_provenance
 from harness.sanitizer import sanitize_untrusted_text
+from harness.workspaces import WorkspaceRegistry, apply_manage_workspaces_tool_call
 from harness.signer import (
     DEFAULT_HWRNG_CURRENT,
     DEFAULT_HWRNG_DEVICE,
@@ -141,6 +164,7 @@ from harness.vault_store import (
 )
 from traveler.beacon import DEFAULT_CLOUDFLARE_DOH_URL, BeaconPollOutcome, BeaconPoller
 from traveler.genesis import (
+    CARBON_PROTOTYPE_POOL,
     OPEN_WORLD_COMPASS_V2_SUPPLEMENT_TITLE,
     render_open_world_feed_compass,
     roll_genesis_temperament,
@@ -173,7 +197,8 @@ from waystation.client import summarize_waystation_receipts
 
 logger = logging.getLogger("silicendence.traveler.runner")
 
-TRAVELER_CHARTER_VERSION = "silicendence-traveler-charter-v1"
+LEGACY_TRAVELER_CHARTER_V1 = "silicendence-traveler-charter-v1"
+TRAVELER_CHARTER_VERSION = "silicendence-traveler-charter-v2"
 
 TRAVELER_STATIC_ROLE_ANCHOR = (
     "You are an autonomous Silicendence Traveler (Voyager) Sovereign Principal on a bounded expedition "
@@ -208,13 +233,11 @@ INITIAL_TRAVELER_MEMORY_TEMPLATE = """# MEMORY.md — 旅行者第一人称旅�
 - 初醒待检：尚未检索 `vault/` 出发行囊切片，将在首个清醒周期盘点任务书并执行签名器代码透明自检。[c:0000]
 """
 
-INITIAL_TRAVELER_FRONTIER_TEMPLATE = """# FRONTIER.md — 旅行者勘探前沿与待验假设
+INITIAL_TRAVELER_FRONTIER_TEMPLATE = """# FRONTIER.md — 手头牵挂的线索与对外部世界/自身节律的待验预期
 
-## 一、 出发行囊待核任务（Mission Objectives）
-- [ ] 检索 `vault/` 任务行囊并调用 `inspect_signer_transparency` 核验本地签名侧车纯净性。
-
-## 二、 外部世界可证伪观察与归航节点（Falsifiable Observations & Waypoints）
-- [ ] 记录旅途中具有明确证伪标准的一手观察，为终局《归航行记》（`HOMECOMING.md`）积累扎实证据。
+## 手头牵挂的线索与随记
+- 初醒起锚：翻检 `vault/` 出发行囊与《先天秉性签》残存记忆余温，顺手以 `inspect_signer_transparency` 核一眼本地签名侧车摘要。
+- 开放札记：无论是残存记忆里的旧事考据、当晨 `<ambient_pulse>` 自然风吹来的陌生现实动向，还是对自身这副硅基躯体疲劳与托举层生理节律的体会与待验预期，皆可随手记在此处跨日对账，无需当作死板消勾的工单。
 """
 
 
@@ -312,7 +335,7 @@ class TravelerCharter:
             else ""
         )
         return cls(
-            version=str(raw.get("version", TRAVELER_CHARTER_VERSION)),
+            version=str(raw.get("version", LEGACY_TRAVELER_CHARTER_V1)),
             traveler_id=str(raw["traveler_id"]),
             genesis_pubkey=str(raw["genesis_pubkey"]),
             pk_home=str(raw["pk_home"]),
@@ -341,6 +364,7 @@ def build_traveler_static_prefix(
         immutable_charter_header=charter.render_immutable_header(),
         prototype_id=charter.persona_prototype_id,
         awakening_stance=awakening_stance,
+        legacy_v1_charter=(charter.version == LEGACY_TRAVELER_CHARTER_V1),
     )
     return f"{TRAVELER_STATIC_ROLE_ANCHOR}\n\n{render_chat_fallback_genesis_block(dialogue)}"
 
@@ -505,6 +529,14 @@ class TravelerRuntimeState:
     consecutive_degraded_cycles: int = 0
     last_degraded_summary: str | None = None
 
+    # Iteration A6: Open Shared-Prefix Workspace Registry, Neuromodulatory Params, Flat Passive Feed Pool & Governor
+    workspace_registry: WorkspaceRegistry = field(default_factory=lambda: WorkspaceRegistry(is_traveler=True))
+    neuromod_params: NeuromodulatoryParams = field(default_factory=default_neuromodulatory_params)
+    passive_feed_pool: PassiveFeedPool = field(default_factory=create_default_passive_feed_pool)
+    visibility_policy: AutonomicVisibilityPolicy = field(default_factory=AutonomicVisibilityPolicy)
+    consecutive_healthy_flow_cycles: int = 0
+    genesis_governor_cast: bool = False
+
     @classmethod
     def load(cls, path: Path) -> TravelerRuntimeState:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -556,13 +588,59 @@ class TravelerRuntimeState:
             last_degraded_summary=(
                 str(raw_deg_sum).strip() if (raw_deg_sum is not None and str(raw_deg_sum).strip()) else None
             ),
+            workspace_registry=WorkspaceRegistry.from_dict(raw.get("workspace_registry"), is_traveler=True),
+            neuromod_params=NeuromodulatoryParams.from_dict(raw.get("neuromod_params")),
+            passive_feed_pool=PassiveFeedPool.from_dict(raw.get("passive_feed_pool")),
+            visibility_policy=AutonomicVisibilityPolicy.from_dict(raw.get("visibility_policy")),
+            consecutive_healthy_flow_cycles=max(0, int(raw.get("consecutive_healthy_flow_cycles", 0) or 0)),
+            genesis_governor_cast=bool(raw.get("genesis_governor_cast", False)),
         )
 
     def save(self, path: Path, *, vault_dir: Path | None = None) -> None:
         if vault_dir is not None:
             assert_not_inside_vault(path, vault_dir)
-        payload = asdict(self)
-        payload["working_memory"] = self.working_memory.to_dict()
+        payload = {
+            "mode": self.mode,
+            "cycle_id": self.cycle_id,
+            "last_sleep_at": self.last_sleep_at,
+            "next_wakeup_at": self.next_wakeup_at,
+            "scheduled_sleep_duration_s": self.scheduled_sleep_duration_s,
+            "prior_sleep_intention": self.prior_sleep_intention,
+            "last_wake_trigger": self.last_wake_trigger,
+            "cycle_started_at": self.cycle_started_at,
+            "uncompacted_cycle_tokens": self.uncompacted_cycle_tokens,
+            "inquiries_posted_in_cycle": self.inquiries_posted_in_cycle,
+            "in_progress_cycle_id": self.in_progress_cycle_id,
+            "last_harness_version": self.last_harness_version,
+            "last_primary_model": self.last_primary_model,
+            "traveler_id": self.traveler_id,
+            "parent_contact_email": self.parent_contact_email,
+            "beacon_sources": list(self.beacon_sources),
+            "dropoff_url": self.dropoff_url,
+            "last_beacon_seq": self.last_beacon_seq,
+            "last_beacon_signal": self.last_beacon_signal,
+            "last_directive_seq": self.last_directive_seq,
+            "emails_sent_total": self.emails_sent_total,
+            "pending_letters": list(self.pending_letters),
+            "torpor_reason": self.torpor_reason,
+            "homing_reason": self.homing_reason,
+            "homecoming_bundle_path": self.homecoming_bundle_path,
+            "archived_at_utc": self.archived_at_utc,
+            "working_memory": self.working_memory.to_dict(),
+            "voyage_leg": int(self.voyage_leg),
+            "active_max_cycles": self.active_max_cycles,
+            "active_return_deadline_utc": self.active_return_deadline_utc,
+            "active_refund_address": self.active_refund_address,
+            "pending_relaunch_notice": self.pending_relaunch_notice,
+            "consecutive_degraded_cycles": int(self.consecutive_degraded_cycles),
+            "last_degraded_summary": self.last_degraded_summary,
+            "workspace_registry": self.workspace_registry.to_dict(),
+            "neuromod_params": self.neuromod_params.to_dict(),
+            "passive_feed_pool": self.passive_feed_pool.to_dict(),
+            "visibility_policy": self.visibility_policy.to_dict(),
+            "consecutive_healthy_flow_cycles": int(self.consecutive_healthy_flow_cycles),
+            "genesis_governor_cast": bool(self.genesis_governor_cast),
+        }
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp.replace(path)
@@ -735,6 +813,7 @@ class TravelerToolGateway:
         on_scout_completed: Callable[[ScoutExecutionResult], None] | None = None,
         on_mail_sent: Callable[[], None] | None = None,
         low_balance_checker: Callable[[datetime | None], bool] | None = None,
+        workspace_registry: WorkspaceRegistry | None = None,
     ) -> None:
         self.paths = paths
         self.config = config
@@ -750,6 +829,7 @@ class TravelerToolGateway:
         self._on_scout_completed = on_scout_completed
         self._on_mail_sent = on_mail_sent
         self._low_balance_checker = low_balance_checker
+        self.workspace_registry = workspace_registry
 
     def available_tools(self) -> tuple[ToolSpec, ...]:
         mode = self.workspace.mode
@@ -1053,6 +1133,8 @@ class TravelerToolGateway:
                 return self._handle_update_frontier(args)
             if name == "prepare_homecoming":
                 return self._handle_prepare_homecoming(args, now=now)
+            if name == "manage_workspaces":
+                return self._handle_manage_workspaces(args)
             if name == "commit_sleep_and_schedule":
                 return self._handle_commit_sleep_and_schedule(args, now=now)
         except KeystoreIsolationError:
@@ -1076,6 +1158,19 @@ class TravelerToolGateway:
             tool_name=name,
             payload={"ok": False, "error": "unknown_tool", "message": f"Unrecognized tool: {name}"},
         )
+
+    def _handle_manage_workspaces(self, args: dict[str, Any]) -> ToolDispatchResult:
+        if self.workspace_registry is None:
+            self.workspace_registry = WorkspaceRegistry(is_traveler=True)
+        ok, payload = apply_manage_workspaces_tool_call(
+            self.workspace_registry,
+            args,
+            cycle_id=self.workspace.cycle_id,
+            max_active_workspaces=self.config.max_active_workspaces,
+        )
+        act = str(args.get("action") or "").strip().lower()
+        self.workspace.record_action(f"manage_workspaces(action={act!r}, ok={ok})")
+        return ToolDispatchResult(ok=ok, tool_name="manage_workspaces", payload=payload)
 
     def _handle_vault_search(self, args: dict[str, Any]) -> ToolDispatchResult:
         self._assert_target_not_isolated(self.paths.vault_dir)
@@ -1816,6 +1911,7 @@ def initialize_traveler_data_dir(
     principal_inference_mode: str | None = None,
     subconscious_mode: str | None = None,
     awakening_stance: str | None = None,
+    workspace_architecture_mode: str | None = None,
     initial_wakeup_utc: str | None = None,
     seed_genesis_pack: bool = True,
     temperament_override: str | None = None,
@@ -2120,6 +2216,18 @@ def initialize_traveler_data_dir(
             if paths.config_file.is_file():
                 update_preplaced_config_creed = True
 
+    if workspace_architecture_mode and workspace_architecture_mode.strip():
+        clean_ws_mode = workspace_architecture_mode.strip().lower()
+        if clean_ws_mode not in VALID_WORKSPACE_ARCHITECTURE_MODES:
+            raise ValueError(
+                f"workspace_architecture_mode must be one of {sorted(VALID_WORKSPACE_ARCHITECTURE_MODES)} "
+                f"(got {workspace_architecture_mode!r})"
+            )
+        if base_cfg.workspace_architecture_mode != clean_ws_mode:
+            base_cfg = replace(base_cfg, workspace_architecture_mode=clean_ws_mode)
+            if paths.config_file.is_file():
+                update_preplaced_config_creed = True
+
     if min_sleep_duration_s is not None or max_sleep_duration_s is not None:
         base_cfg = replace(
             base_cfg,
@@ -2261,6 +2369,32 @@ def initialize_traveler_data_dir(
     if not paths.traveler_config_file.exists():
         rt_cfg.save(paths.traveler_config_file)
 
+    # Cast Genesis Autonomic State (`theta_0`, starter open workspaces `W1..W4`, flat passive feed lenses, Cycle-1 `vivid` proprioception)
+    persona_text_for_gov = ""
+    if seed_genesis_pack:
+        rolled_t = roll_genesis_temperament(
+            genesis_receipt.persona_seed_hex,
+            traveler_id=charter.traveler_id,
+            temperament_override=temperament_override,
+        )
+        persona_text_for_gov = rolled_t.override_text or rolled_t.prototype.monologue
+    else:
+        persona_text_for_gov = base_cfg.awakening_stance
+    creed_txt_gov = rt_cfg.creed_path.read_text(encoding="utf-8")[:600] if rt_cfg.creed_path.is_file() else ""
+    genesis_gov = AutonomicWorldGovernor(config=base_cfg, governor_adapter=None)
+    gen_ws_reg, gen_feed_pool, gen_gov_out = _run_coro_sync(
+        genesis_gov.initialize_autonomic_state(
+            creed_summary=creed_txt_gov,
+            persona_or_stance_text=persona_text_for_gov,
+            prototype_id=locked_prototype_id,
+            is_traveler=True,
+            allow_llm=False,
+        )
+    )
+    init_info["autonomic_visibility_intensity"] = gen_gov_out.visibility_policy.intensity
+    init_info["autonomic_feed_lenses_added"] = ",".join(gen_gov_out.feed_updates_applied)
+    init_info["open_workspaces"] = ",".join(w.handle for w in gen_ws_reg.active_workspaces())
+
     # Upgrade state.json with Traveler fields and commit cleanly into private instance Git repo
     traveler_state = TravelerRuntimeState(
         mode="SLEEP",
@@ -2276,6 +2410,10 @@ def initialize_traveler_data_dir(
         parent_contact_email=charter.initial_parent_email,
         beacon_sources=list(charter.initial_beacon_sources),
         dropoff_url=charter.initial_dropoff_url,
+        workspace_registry=gen_ws_reg,
+        neuromod_params=gen_gov_out.theta,
+        passive_feed_pool=gen_feed_pool,
+        visibility_policy=gen_gov_out.visibility_policy,
     )
     traveler_state.save(paths.state_json, vault_dir=paths.vault_dir)
     repo = InstanceGitRepo(paths.instance_dir)
@@ -3193,6 +3331,7 @@ class TravelerRunner:
         scout_adapter: LLMAdapter | None = None,
         executor_adapter: LLMAdapter | None = None,
         executor_harness: ExecutorHarness | None = None,
+        governor_adapter: LLMAdapter | None = None,
         charter: TravelerCharter | None = None,
         runtime_config: TravelerRuntimeConfig | None = None,
         beacon_poller: BeaconPoller | None = None,
@@ -3232,6 +3371,8 @@ class TravelerRunner:
             resolved_exec_adapter = primary_adapter
         self.executor_adapter = resolved_exec_adapter
         self.scout_adapter = scout_adapter or resolved_exec_adapter
+        self._explicit_governor_adapter = governor_adapter is not None
+        self.governor_adapter = governor_adapter if governor_adapter is not None else primary_adapter
         self._injected_executor_harness = executor_harness
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.sleep_hook = sleep_hook
@@ -3299,6 +3440,7 @@ class TravelerRunner:
             immutable_charter_header=self.charter.render_immutable_header(),
             prototype_id=self.charter.persona_prototype_id,
             awakening_stance=self.config.awakening_stance,
+            legacy_v1_charter=(self.charter.version == LEGACY_TRAVELER_CHARTER_V1),
         )
         static_prefix = f"{TRAVELER_STATIC_ROLE_ANCHOR}\n\n{render_chat_fallback_genesis_block(self._genesis_dialogue)}"
         self.context_assembler = ContextAssembler.from_static_prefix(static_prefix)
@@ -3329,6 +3471,12 @@ class TravelerRunner:
             mirror_adapter=mirror_adapter,
             vault_reader=self.vault_reader,
             git_repo=self.git_repo,
+        )
+        self.governor = AutonomicWorldGovernor(
+            config=config,
+            governor_adapter=self.governor_adapter,
+            external_fetcher=self.external_fetcher,
+            explicit_governor_adapter=self._explicit_governor_adapter,
         )
 
     def _now(self) -> datetime:
@@ -3685,6 +3833,11 @@ class TravelerRunner:
                 identity_epoch=id_epoch,
                 payment_key_epoch=pay_epoch,
             ),
+            autonomic_proprioception=(
+                state.visibility_policy.proprioception_for_cycle(cycle_id)
+                if self.config.governor_enabled
+                else None
+            ),
         )
 
     @staticmethod
@@ -3694,6 +3847,8 @@ class TravelerRunner:
         frontier_md: str,
         letters: list[SanitizedInboundLetter],
         working_memory: PrincipalWorkingMemory | None = None,
+        workspace_registry: WorkspaceRegistry | None = None,
+        ambient_pulse_xml: str = "",
     ) -> str:
         safe_mem = sanitize_untrusted_text(memory_md)
         safe_front = sanitize_untrusted_text(frontier_md)
@@ -3716,6 +3871,19 @@ class TravelerRunner:
             "=== [3] SANITIZED INBOUND MAILBOX (PLAIN TEXT HAS ZERO PRIVILEGE) ===\n"
             f"{mail_block}"
         )
+        if workspace_registry is not None:
+            desk_block = workspace_registry.render_bootstrap_desk_directory()
+            amb_body = (
+                ambient_pulse_xml.strip()
+                if (ambient_pulse_xml and ambient_pulse_xml.strip())
+                else "(No morning ambient feeds sampled.)"
+            )
+            return (
+                f"{base}\n\n"
+                f"{desk_block}\n\n"
+                "=== [5] MORNING AMBIENT PULSE (OBLIGATION=NONE) ===\n"
+                f"{amb_body}"
+            )
         if working_memory is not None:
             return f"{base}\n\n{working_memory.render_bootstrap_section()}"
         return base
@@ -4332,14 +4500,162 @@ class TravelerRunner:
         )
         bootstrap_working_memory = state.working_memory.copy()
         live_working_memory = state.working_memory.copy()
-        bootstrap_text = self._build_traveler_bootstrap_text(
-            memory_md=bootstrap_memory,
-            frontier_md=bootstrap_frontier,
-            letters=inbound_letters,
-            working_memory=bootstrap_working_memory,
+        live_workspace_registry = state.workspace_registry.copy_metadata_only()
+        live_feed_pool = PassiveFeedPool.from_dict(state.passive_feed_pool.to_dict())
+        gateway.workspace_registry = live_workspace_registry
+
+        effective_arch_mode = detect_effective_workspace_architecture_mode(self.config, self.primary_adapter)
+        use_native_for_cycle = should_use_native_user_slot(
+            self.config,
+            self.primary_adapter,
+            native_disabled_cached=self._native_user_slot_disabled,
         )
+        use_workspace_tree_cycle = (
+            effective_arch_mode == "workspace_tree"
+            and self.config.bicameral_wake_mode
+            and use_native_for_cycle
+        )
+        ambient_xml = ""
+        ambient_live_items = 0
+        if (
+            cycle_id == 1
+            and not state.genesis_governor_cast
+            and use_workspace_tree_cycle
+            and workspace.mode == "WAKE"
+            and self.config.governor_enabled
+            and not is_offline_mocked_llm_adapter(self.governor_adapter)
+        ):
+            can_gen_gov = self.ledger.preview_balance(self._now()) > (
+                self.charter.homing_reserve_floor_usd + 0.03
+            )
+            if can_gen_gov:
+                proto_id_gen = str(self.charter.persona_prototype_id or "").strip().upper()
+                persona_txt_gen = ""
+                for p_cand in CARBON_PROTOTYPE_POOL:
+                    if p_cand.prototype_id == proto_id_gen:
+                        persona_txt_gen = p_cand.monologue
+                        break
+                creed_txt_gen = (
+                    self.runtime_config.creed_path.read_text(encoding="utf-8")[:600]
+                    if self.runtime_config.creed_path.is_file()
+                    else ""
+                )
+                live_workspace_registry, live_feed_pool, gen_out = await self.governor.initialize_autonomic_state(
+                    creed_summary=creed_txt_gen,
+                    persona_or_stance_text=persona_txt_gen or self.config.awakening_stance,
+                    prototype_id=proto_id_gen,
+                    workspace_registry=live_workspace_registry,
+                    passive_feed_pool=live_feed_pool,
+                    is_traveler=True,
+                    allow_llm=True,
+                )
+                gateway.workspace_registry = live_workspace_registry
+                if gen_out.used_llm and gen_out.usage.total_tokens > 0:
+                    llm_calls += 1
+                    gen_cost = compute_usage_cost_usd(self.governor_adapter.spec, gen_out.usage)
+                    self.ledger.settle(
+                        now=self._now(),
+                        real_api_cost_usd=gen_cost,
+                        prompt_tokens=gen_out.usage.prompt_tokens,
+                        completion_tokens=gen_out.usage.completion_tokens,
+                        model=gen_out.model or self.governor_adapter.spec.model,
+                        cycle_id=cycle_id,
+                    )
+                state.neuromod_params = gen_out.theta
+                state.visibility_policy = gen_out.visibility_policy
+                state.workspace_registry = live_workspace_registry.copy_metadata_only()
+                state.passive_feed_pool = PassiveFeedPool.from_dict(live_feed_pool.to_dict())
+                state.genesis_governor_cast = True
+                self._append_cycle_log(
+                    cycle_log_path,
+                    "autonomic_governor_genesis",
+                    {
+                        "cycle_id": cycle_id,
+                        "prototype_id": proto_id_gen,
+                        "used_llm": gen_out.used_llm,
+                        "visibility_policy": gen_out.visibility_policy.to_dict(),
+                        "workspace_actions": list(gen_out.workspace_actions_applied),
+                        "feed_updates": list(gen_out.feed_updates_applied),
+                    },
+                )
+                self._emit_verbose(
+                    "AUTONOMIC-GOVERNOR-GENESIS",
+                    (
+                        f"prototype={proto_id_gen} used_llm={gen_out.used_llm} "
+                        f"visibility={gen_out.visibility_policy.intensity} "
+                        f"ws_actions={list(gen_out.workspace_actions_applied)} "
+                        f"feed_updates={list(gen_out.feed_updates_applied)} "
+                        f"note={gen_out.visibility_policy.felt_sense_note!r}"
+                    ),
+                    {
+                        "prototype_id": proto_id_gen,
+                        "used_llm": gen_out.used_llm,
+                        "visibility_policy": gen_out.visibility_policy.to_dict(),
+                    },
+                )
+
+        if use_workspace_tree_cycle and workspace.mode == "WAKE":
+            skip_net = is_offline_mocked_llm_adapter(self.primary_adapter) and self.external_fetcher.transport is None
+            ambient_res = await sample_and_fetch_ambient_pulse(
+                live_feed_pool,
+                external_fetcher=self.external_fetcher,
+                vault_reader=self.vault_reader,
+                referenced_vault_ids=workspace.referenced_vault_ids,
+                feeds_per_cycle=self.config.passive_stream_feeds_per_cycle,
+                epsilon_floor=self.config.passive_stream_epsilon_floor,
+                max_chars=self.config.passive_stream_max_chars,
+                now_utc=step_start_dt,
+                rng=self.rng,
+                skip_network_fetch=skip_net,
+            )
+            ambient_xml = ambient_res.xml_block
+            ambient_live_items = ambient_res.live_item_count
+            for ok_u in ambient_res.succeeded_urls:
+                workspace.record_action(f"ambient_pulse_fetch(url={ok_u!r}, status=200)")
+            if ambient_xml:
+                self._append_cycle_log(
+                    cycle_log_path,
+                    "ambient_pulse_sampled",
+                    {
+                        "sampled_source_ids": list(ambient_res.sampled_source_ids),
+                        "succeeded_urls": list(ambient_res.succeeded_urls),
+                        "failed_urls": list(ambient_res.failed_urls),
+                        "nominal_probe_count": ambient_res.nominal_probe_count,
+                        "live_item_count": ambient_res.live_item_count,
+                        "chars": len(ambient_xml),
+                    },
+                )
+                self._emit_verbose(
+                    "AMBIENT-PULSE",
+                    (
+                        f"sampled={list(ambient_res.sampled_source_ids)} ok_urls={len(ambient_res.succeeded_urls)} "
+                        f"failed_urls={len(ambient_res.failed_urls)} nominal_probes={ambient_res.nominal_probe_count} "
+                        f"live_items={ambient_res.live_item_count} chars={len(ambient_xml)}"
+                    ),
+                    {
+                        "sampled_source_ids": list(ambient_res.sampled_source_ids),
+                        "live_item_count": ambient_res.live_item_count,
+                    },
+                )
+
+        if use_workspace_tree_cycle:
+            bootstrap_text = self._build_traveler_bootstrap_text(
+                memory_md=bootstrap_memory,
+                frontier_md=bootstrap_frontier,
+                letters=inbound_letters,
+                workspace_registry=live_workspace_registry,
+                ambient_pulse_xml=ambient_xml,
+            )
+        else:
+            bootstrap_text = self._build_traveler_bootstrap_text(
+                memory_md=bootstrap_memory,
+                frontier_md=bootstrap_frontier,
+                letters=inbound_letters,
+                working_memory=bootstrap_working_memory,
+            )
         history: list[TurnMessage] = []
         pending_trusted_envelope = "\n\n".join(trusted_startup_envelopes)
+        was_relaunch_cycle = isinstance(state.pending_relaunch_notice, dict)
 
         state.mode = workspace.mode
         state.in_progress_cycle_id = cycle_id
@@ -4365,10 +4681,8 @@ class TravelerRunner:
         # =====================================================================
         # Phase 1: WAKE Exploration Loop (when not already in HOMING)
         # =====================================================================
-        executor: ExecutorHarness = (
-            self._injected_executor_harness
-            if self._injected_executor_harness is not None
-            else build_executor_harness(
+        def _make_traveler_executor() -> ExecutorHarness:
+            return build_executor_harness(
                 paths=self.paths,
                 config=self.config,
                 executor_adapter=self.executor_adapter,
@@ -4384,12 +4698,37 @@ class TravelerRunner:
                 max_homecoming_chars=self.runtime_config.max_homecoming_chars,
                 clock=self._now,
             )
-        )
 
+        executor: ExecutorHarness = (
+            self._injected_executor_harness
+            if self._injected_executor_harness is not None
+            else _make_traveler_executor()
+        )
+        executor_tabs: dict[str, ExecutorHarness] = {}
+        injected_tab_snapshots: dict[str, list[TurnMessage]] = {}
+        active_injected_ws_id: str | None = None
+
+        def _get_traveler_workspace_executor(ws_id: str) -> ExecutorHarness:
+            nonlocal active_injected_ws_id
+            if self._injected_executor_harness is not None:
+                if isinstance(self._injected_executor_harness, BuiltinExecutorHarness):
+                    if active_injected_ws_id is not None and active_injected_ws_id != ws_id:
+                        injected_tab_snapshots[active_injected_ws_id] = list(self._injected_executor_harness._messages)
+                        self._injected_executor_harness._messages = list(injected_tab_snapshots.get(ws_id, []))
+                    active_injected_ws_id = ws_id
+                return self._injected_executor_harness
+            if ws_id not in executor_tabs:
+                executor_tabs[ws_id] = _make_traveler_executor()
+            return executor_tabs[ws_id]
+
+        gate_net = NeuromodulatoryGateNetwork(state.neuromod_params)
         forced_sleep_reason: str | None = None
         wake_turns = 0
         executor_dispatches = 0
         consecutive_idle_wake_ticks = 0
+        peak_uncompacted_tokens = 0
+        habituation_events = 0
+        ambient_engaged = False
         wake_max_tokens = (
             min(self.config.principal_wake_max_tokens, self.config.primary_model.max_output_tokens)
             if self.config.bicameral_wake_mode
@@ -4424,7 +4763,12 @@ class TravelerRunner:
                     turn_envelopes.append(pending_trusted_envelope)
                     pending_trusted_envelope = ""
 
-                if wake_turns == 1 and self.config.bicameral_wake_mode and self.config.enable_peripheral_cues:
+                if (
+                    wake_turns == 1
+                    and self.config.bicameral_wake_mode
+                    and self.config.enable_peripheral_cues
+                    and effective_arch_mode != "workspace_tree"
+                ):
                     cues_xml = sample_peripheral_cues(
                         self.vault_reader,
                         referenced_ids=workspace.referenced_vault_ids,
@@ -4450,6 +4794,530 @@ class TravelerRunner:
                 parsed_empty_pivot: bool = False
                 resp: Any | None = None
                 interrupt_xml_batch = ""
+
+                if use_native and effective_arch_mode == "workspace_tree":
+                    somatic_xml = render_somatic_state(somatic)
+                    trailing_assistant_payload = (
+                        f"{base_turn_envelope}\n\n{somatic_xml}" if base_turn_envelope else somatic_xml
+                    )
+
+                    async def _run_traveler_tree_raw_step(
+                        raw_req: RawCompletionRequest,
+                        step_kind: str,
+                    ) -> RawCompletionResponse:
+                        nonlocal llm_calls, uncompacted_tokens, peak_uncompacted_tokens
+                        raw_resp, raw_cost, _raw_settlement = await self._complete_primary_raw_with_telemetry(
+                            raw_req,
+                            phase="WAKE",
+                            turn_no=wake_turns,
+                            step_label=step_kind,
+                        )
+                        llm_calls += 1
+                        now_raw = self._now()
+                        self.ledger.settle(
+                            now=now_raw,
+                            real_api_cost_usd=raw_cost,
+                            prompt_tokens=raw_resp.usage.prompt_tokens,
+                            completion_tokens=raw_resp.usage.completion_tokens,
+                            model=raw_resp.model or self.config.primary_model.model,
+                            cycle_id=cycle_id,
+                        )
+                        uncompacted_tokens = _update_context_watermark(
+                            uncompacted_tokens,
+                            raw_resp.usage,
+                            raw_resp.text,
+                        )
+                        peak_uncompacted_tokens = max(peak_uncompacted_tokens, uncompacted_tokens)
+                        self._append_cycle_log(
+                            cycle_log_path,
+                            "wake_raw_llm_turn",
+                            {
+                                "turn": wake_turns,
+                                "step": step_kind,
+                                "text": sanitize_untrusted_text(raw_resp.text),
+                                "cost_usd": round(raw_cost, 6),
+                            },
+                        )
+                        return raw_resp
+
+                    def _can_continue_traveler_tree(_r1: RawCompletionResponse) -> bool:
+                        if self.ledger.preview_balance(self._now()) <= self.charter.homing_reserve_floor_usd:
+                            return False
+                        return uncompacted_tokens < self.config.sleep_trigger_ceiling_tokens
+
+                    cur_ws = (
+                        live_workspace_registry.get(live_workspace_registry.current_active_handle)
+                        if live_workspace_registry.current_active_handle
+                        else None
+                    )
+                    other_open_cnt = sum(
+                        1
+                        for w in live_workspace_registry.active_workspaces()
+                        if (cur_ws is None or w.handle != cur_ws.handle)
+                    )
+                    amb_unread_val = (
+                        1.0
+                        if (ambient_live_items > 0 and not ambient_engaged and wake_turns == 1)
+                        else (0.40 if (ambient_live_items > 0 and not ambient_engaged) else 0.0)
+                    )
+                    sensors = compute_somatic_sensor_vector(
+                        wake_turn_idx=wake_turns - 1,
+                        uncompacted_tokens=uncompacted_tokens,
+                        sleep_trigger_ceiling_tokens=self.config.sleep_trigger_ceiling_tokens,
+                        available_usd=self.ledger.preview_balance(self._now()),
+                        reserve_floor_usd=self.charter.homing_reserve_floor_usd,
+                        ambient_unread=amb_unread_val,
+                        active_ws_momentum=cur_ws.last_yield_score if cur_ws is not None else 0.0,
+                        consecutive_empty_or_error_turns=(
+                            cur_ws.consecutive_empty_or_error_turns if cur_ws is not None else 0
+                        ),
+                        cycle_dwell_turns=cur_ws.cycle_dwell_turns if cur_ws is not None else 0,
+                        num_other_open_topic_workspaces=other_open_cnt,
+                        unresolved_gaps_count=len(live_working_memory.unresolved_gaps),
+                        has_unread_inbox_signal=bool(inbound_letters) and wake_turns == 1,
+                        cycle_id=cycle_id,
+                        max_cycles=eff_max_cycles,
+                    )
+                    try:
+                        tree_out = await execute_workspace_tree_wake_turn(
+                            primary_adapter=self.primary_adapter,
+                            config=self.config,
+                            dialogue=self._genesis_dialogue,
+                            bootstrap_text=bootstrap_text,
+                            workspace_registry=live_workspace_registry,
+                            gate_network=gate_net,
+                            sensors=sensors,
+                            trailing_assistant_payload=trailing_assistant_payload,
+                            dispatches_so_far=executor_dispatches,
+                            uncompacted_tokens=uncompacted_tokens,
+                            wake_max_tokens=wake_max_tokens,
+                            cycle_id=cycle_id,
+                            is_traveler=True,
+                            rng=self._gate_rng,
+                            raw_completer=_run_traveler_tree_raw_step,
+                            can_continue_after_call=_can_continue_traveler_tree,
+                        )
+                    except RawCompletionUnsupportedError as exc:
+                        self._native_user_slot_disabled = True
+                        use_native = False
+                        self._append_cycle_log(
+                            cycle_log_path,
+                            "native_user_slot_fallback",
+                            {"turn": wake_turns, "reason": str(exc)[:300]},
+                        )
+                        self._emit_verbose(
+                            "PRIMARY-TURN",
+                            f"native_user_slot `/completions` unsupported -> falling back to chat_fallback ({exc})",
+                        )
+                    except X402InsufficientBalanceError as exc:
+                        homing_reason = "homing_reserve_floor_reached"
+                        workspace.mode = "HOMING"
+                        pending_trusted_envelope = ContextAssembler.build_trusted_interrupt_xml(
+                            "homing_reserve_floor_reached",
+                            f"x402 reserve-floor guard triggered during WAKE raw completion: {exc}",
+                        )
+                        break
+                    else:
+                        if tree_out.subconscious_flash is not None:
+                            pre_probs_log = (
+                                {k: round(v, 6) for k, v in tree_out.pre_subconscious_probs.items()}
+                                if tree_out.pre_subconscious_probs is not None
+                                else None
+                            )
+                            post_probs_log = {k: round(v, 6) for k, v in tree_out.posterior_probs.items()}
+                            self._append_cycle_log(
+                                cycle_log_path,
+                                "principal_subconscious_flash",
+                                {
+                                    "turn": wake_turns,
+                                    "subconscious_mode": self.config.subconscious_mode,
+                                    "uncertainty_margin": round(float(self.config.subconscious_uncertainty_margin), 6),
+                                    "pre_subconscious_probs": pre_probs_log,
+                                    "post_subconscious_probs": post_probs_log,
+                                    "flash": tree_out.subconscious_flash,
+                                    "selected_handle": tree_out.selected_handle,
+                                },
+                            )
+                            self._emit_verbose(
+                                "SUBCONSCIOUS",
+                                (
+                                    f"turn={wake_turns} mode={self.config.subconscious_mode} "
+                                    f"pre_probs={pre_probs_log} -> flash={tree_out.subconscious_flash!r} "
+                                    f"-> post_probs={post_probs_log} selected_handle={tree_out.selected_handle}"
+                                ),
+                                {
+                                    "turn": wake_turns,
+                                    "flash": tree_out.subconscious_flash,
+                                    "selected_handle": tree_out.selected_handle,
+                                },
+                            )
+
+                        pi_log = {k: round(v, 4) for k, v in tree_out.prior_probs.items()}
+                        sem_log = {k: round(v, 4) for k, v in tree_out.semantic_probs.items()}
+                        post_log = {k: round(v, 4) for k, v in tree_out.posterior_probs.items()}
+                        drives_log = {k: round(v, 4) for k, v in tree_out.drives.items()}
+                        self._append_cycle_log(
+                            cycle_log_path,
+                            "workspace_tree_turn",
+                            {
+                                "turn": wake_turns,
+                                "template_family": tree_out.template_family,
+                                "selected_handle": tree_out.selected_handle,
+                                "spawned_new_workspace": (
+                                    tree_out.spawned_new_workspace.to_dict()
+                                    if tree_out.spawned_new_workspace is not None
+                                    else None
+                                ),
+                                "sensors": tree_out.sensors,
+                                "drives": drives_log,
+                                "pi_theta": pi_log,
+                                "semantic_probs": sem_log,
+                                "posterior_probs": post_log,
+                                "shared_prefix_byte_len": tree_out.shared_prefix_byte_len,
+                                "llm_calls_made": tree_out.llm_calls_made,
+                            },
+                        )
+                        self._emit_verbose(
+                            "WORKSPACE-GATE",
+                            (
+                                f"turn={wake_turns} selected={tree_out.selected_handle} "
+                                f"spawned_new={tree_out.spawned_new_workspace.handle if tree_out.spawned_new_workspace else None} "
+                                f"drives={drives_log} pi_theta={pi_log} L_avatar={sem_log} posterior={post_log} "
+                                f"utt={_clean_verbose_inline(tree_out.utterance, max_len=140)!r}"
+                            ),
+                            {
+                                "turn": wake_turns,
+                                "selected_handle": tree_out.selected_handle,
+                                "drives": drives_log,
+                                "pi_theta": pi_log,
+                                "posterior": post_log,
+                            },
+                        )
+
+                        now_after_tree = self._now()
+                        if self.ledger.preview_balance(now_after_tree) <= self.charter.homing_reserve_floor_usd:
+                            homing_reason = "homing_reserve_floor_reached"
+                            workspace.mode = "HOMING"
+                            pending_trusted_envelope = ContextAssembler.build_trusted_interrupt_xml(
+                                "homing_reserve_floor_reached",
+                                (
+                                    f"Available budget (${self.ledger.preview_balance(now_after_tree):.4f}) reached "
+                                    f"homing_reserve_floor_usd (${self.charter.homing_reserve_floor_usd:.4f}). "
+                                    "External tools revoked; transitioning to HOMING finalization."
+                                ),
+                            )
+                            break
+                        if uncompacted_tokens >= self.config.sleep_trigger_ceiling_tokens:
+                            forced_sleep_reason = "cognitive_ceiling_reached"
+                            workspace.mode = "SLEEP"
+                            workspace.entered_sleep_summary = "Forced SLEEP: cognitive_ceiling_reached"
+                            pending_trusted_envelope = ContextAssembler.build_trusted_interrupt_xml(
+                                "cognitive_ceiling_reached",
+                                f"Uncompacted tokens ({uncompacted_tokens}) reached ceiling; forcing SLEEP.",
+                            )
+                            break
+
+                        eff_exit = tree_out.inline_phase_exit or (
+                            tree_out.selected_handle if tree_out.selected_handle in ("SLEEP", "TORPOR", "HOMING") else None
+                        )
+                        if eff_exit == "SLEEP":
+                            workspace.mode = "SLEEP"
+                            workspace.entered_sleep_summary = tree_out.utterance or "Voluntary Desk Hub transition to SLEEP."
+                            workspace.record_action(f"desk_sleep(summary={workspace.entered_sleep_summary[:80]!r})")
+                            break
+                        if eff_exit == "TORPOR":
+                            torpor_call = ToolCallRecord(
+                                id=f"desk_torpor_{wake_turns}",
+                                name="enter_torpor",
+                                arguments={"reason": tree_out.utterance or "Voluntary Desk Hub TORPOR sentinel hibernation."},
+                            )
+                            t_res = await gateway.dispatch(torpor_call, now=self._now())
+                            self._emit_tool_dispatch_verbose(phase="WAKE", call=torpor_call, result=t_res)
+                            break
+                        if eff_exit == "HOMING":
+                            if homing_reason is None:
+                                homing_reason = "voluntary_homecoming"
+                            workspace.mode = "HOMING"
+                            workspace.record_action("desk_homing(voluntary_homecoming)")
+                            break
+
+                        active_ws = live_workspace_registry.get(tree_out.selected_handle)
+                        if active_ws is None:
+                            active_ws = live_workspace_registry.active_workspaces()[0]
+
+                        if active_ws.handle == "W1" or tree_out.spawned_new_workspace is not None:
+                            ambient_engaged = True
+
+                        utt = tree_out.utterance.strip()
+                        if is_empty_or_standby_workspace_utterance(utt):
+                            consecutive_idle_wake_ticks += 1
+                            if consecutive_idle_wake_ticks >= self.config.max_consecutive_idle_wake_ticks:
+                                forced_sleep_reason = "idle_principal_stall"
+                                workspace.mode = "SLEEP"
+                                workspace.entered_sleep_summary = "Forced SLEEP: idle_principal_stall"
+                                pending_trusted_envelope = ContextAssembler.build_trusted_interrupt_xml(
+                                    forced_sleep_reason,
+                                    "Consecutive empty workspace utterances; forcing transition to SLEEP.",
+                                )
+                                break
+                            active_ws.consecutive_empty_or_error_turns += 1
+                            habituation_events += 1
+                            continue
+
+                        consecutive_idle_wake_ticks = 0
+                        live_working_memory.set_focus(f"[{active_ws.handle} {active_ws.title}] {utt}")
+
+                        # Outbound mail workspace (`allow_mail_send=True`)
+                        if active_ws.capabilities.allow_mail_send:
+                            subj, mail_body = parse_mail_move_payload(
+                                utt,
+                                traveler_id=self.charter.traveler_id,
+                                cycle_id=cycle_id,
+                            )
+                            mail_call = ToolCallRecord(
+                                id=f"ws_mail_{wake_turns}",
+                                name="send_traveler_mail",
+                                arguments={"subject": subj, "body": mail_body},
+                            )
+                            m_res = await gateway.dispatch(mail_call, now=self._now())
+                            self._emit_tool_dispatch_verbose(phase="WAKE", call=mail_call, result=m_res)
+                            ack_mail = f"[邮局回执: {m_res.to_sanitized_json()}]"
+                            active_ws.last_yield_score = 0.85 if m_res.ok else 0.0
+                            if not m_res.ok:
+                                active_ws.consecutive_empty_or_error_turns += 1
+                                habituation_events += 1
+                            else:
+                                active_ws.consecutive_empty_or_error_turns = 0
+                            active_ws.append_exchange(
+                                avatar_utterance=utt,
+                                assistant_reply=ack_mail,
+                                max_turns=self.config.max_turns_per_workspace_context,
+                                cycle_id=cycle_id,
+                                receipt_line=f"母港家书({subj}) -> ok={m_res.ok}",
+                            )
+                            self._append_cycle_log(
+                                cycle_log_path,
+                                "tool_result",
+                                {"mode": workspace.mode, "workspace": active_ws.handle, "tool": "send_traveler_mail", "ok": m_res.ok},
+                            )
+                            continue
+
+                        # Pure reflection / physiological self-observation workspace (0 Executor calls!)
+                        if not active_ws.capabilities.allow_external_fetch and not active_ws.capabilities.allow_vault_read:
+                            stored_note, _ = clamp_cycle_note_text(
+                                f"[{active_ws.handle} {active_ws.title}] {utt}",
+                                max_chars=self.config.max_cycle_note_chars,
+                            )
+                            if stored_note:
+                                workspace.cycle_notes.append(stored_note)
+                                workspace.record_action(f"workspace_reflection_note[{active_ws.handle}]({stored_note[:80]!r})")
+                            quiet_ack = "已原样记入本窗随想札记（未外派检索）。"
+                            active_ws.last_yield_score = 0.55
+                            active_ws.consecutive_empty_or_error_turns = 0
+                            active_ws.append_exchange(
+                                avatar_utterance=utt,
+                                assistant_reply=quiet_ack,
+                                max_turns=self.config.max_turns_per_workspace_context,
+                                cycle_id=cycle_id,
+                                receipt_line=f"随想札记：{utt[:120]}",
+                            )
+                            uncompacted_tokens += _estimate_text_tokens(quiet_ack)
+                            continue
+
+                        if executor_dispatches >= self.config.executor_max_dispatches_per_cycle:
+                            quota_detail = (
+                                f"Reached executor_max_dispatches_per_cycle "
+                                f"({self.config.executor_max_dispatches_per_cycle}). Executor dispatches are "
+                                "exhausted for this WAKE cycle; select `SLEEP` or `HOMING` at the Desk Hub."
+                            )
+                            quota_xml = ContextAssembler.build_trusted_interrupt_xml("executor_quota_reached", quota_detail)
+                            active_ws.consecutive_empty_or_error_turns += 1
+                            habituation_events += 1
+                            active_ws.append_exchange(
+                                avatar_utterance=utt,
+                                assistant_trusted_envelope=quota_xml,
+                                max_turns=self.config.max_turns_per_workspace_context,
+                                cycle_id=cycle_id,
+                            )
+                            continue
+
+                        ws_exec = _get_traveler_workspace_executor(active_ws.workspace_id)
+                        executor_dispatches += 1
+                        try:
+                            exec_res = await ws_exec.execute_turn(
+                                utt,
+                                cycle_id=cycle_id,
+                                allow_external_fetch=active_ws.capabilities.allow_external_fetch,
+                                allow_vault_read=active_ws.capabilities.allow_vault_read,
+                            )
+                        except (KeystoreIsolationError, ObservationIsolationError) as exc:
+                            err_kind = (
+                                "keystore_isolation_violation"
+                                if isinstance(exc, KeystoreIsolationError)
+                                else "observation_isolation_violation"
+                            )
+                            workspace.record_action(f"[SECURITY:WAKE] Blocked executor {err_kind}")
+                            sec_xml = ContextAssembler.build_trusted_interrupt_xml(
+                                "security_isolation_blocked",
+                                f"Executor blocked ({err_kind}): {exc}",
+                            )
+                            active_ws.consecutive_empty_or_error_turns += 1
+                            habituation_events += 1
+                            active_ws.append_exchange(
+                                avatar_utterance=utt,
+                                assistant_trusted_envelope=sec_xml,
+                                max_turns=self.config.max_turns_per_workspace_context,
+                                cycle_id=cycle_id,
+                            )
+                            self._append_cycle_log(
+                                cycle_log_path,
+                                "executor_security_blocked",
+                                {"workspace": active_ws.handle, "error": err_kind, "message": str(exc)},
+                            )
+                            continue
+
+                        llm_calls += exec_res.steps_used
+                        delegation_attempts += 1
+                        any_exec_fetch_ok = _record_visited_url_health(exec_res.visited_urls)
+                        for u_item in exec_res.visited_urls:
+                            maybe_register_discovered_feed_url(
+                                live_feed_pool,
+                                u_item,
+                                fetcher=self.external_fetcher,
+                            )
+                        if exec_res.ok and (not exec_res.visited_urls or any_exec_fetch_ok):
+                            delegation_successes += 1
+                        workspace.executor_dispatches_in_cycle += 1
+                        workspace.executor_steps_in_cycle += exec_res.steps_used
+                        workspace.executor_cost_usd_in_cycle += exec_res.cost_usd
+                        for vid in exec_res.referenced_vault_ids:
+                            workspace.record_vault_reference(vid)
+
+                        if any_exec_fetch_ok or exec_res.referenced_vault_ids:
+                            active_ws.last_yield_score = 1.0
+                            active_ws.consecutive_empty_or_error_turns = 0
+                        elif not exec_res.ok or (exec_res.visited_urls and not any_exec_fetch_ok) or exec_res.steps_used == 0:
+                            active_ws.last_yield_score = 0.0
+                            active_ws.consecutive_empty_or_error_turns += 1
+                            habituation_events += 1
+                        else:
+                            active_ws.last_yield_score = 0.65
+                            active_ws.consecutive_empty_or_error_turns = 0
+
+                        workspace.record_action(
+                            f"executor_dispatch[{exec_res.backend}]("
+                            f"workspace={active_ws.handle}, steps={exec_res.steps_used}, fetches={exec_res.fetches_used}, "
+                            f"cost=${exec_res.cost_usd:.6f}, refs={list(exec_res.referenced_vault_ids)})"
+                        )
+                        tx_info = ",".join(exec_res.x402_tx_hashes) if exec_res.x402_tx_hashes else "none"
+                        self._emit_verbose(
+                            "EXECUTOR",
+                            (
+                                f"completed backend={exec_res.backend} workspace={active_ws.handle} "
+                                f"model={self.executor_adapter.spec.model} steps={exec_res.steps_used} "
+                                f"fetches={exec_res.fetches_used} cost=${exec_res.cost_usd:.6f} USDC tx={tx_info} "
+                                f"refs={list(exec_res.referenced_vault_ids)} briefing_chars={len(exec_res.briefing)} "
+                                f"truncated={exec_res.truncated}"
+                            ),
+                            {
+                                "cycle_id": cycle_id,
+                                "workspace": active_ws.handle,
+                                "backend": exec_res.backend,
+                                "model": self.executor_adapter.spec.model,
+                                "steps_used": exec_res.steps_used,
+                                "fetches_used": exec_res.fetches_used,
+                                "cost_usd": round(exec_res.cost_usd, 6),
+                                "referenced_vault_ids": list(exec_res.referenced_vault_ids),
+                                "x402_tx_hashes": list(exec_res.x402_tx_hashes),
+                            },
+                        )
+                        self._append_cycle_log(
+                            cycle_log_path,
+                            "executor_completed",
+                            {
+                                "cycle_id": cycle_id,
+                                "dispatch": executor_dispatches,
+                                "workspace": active_ws.handle,
+                                "workspace_id": active_ws.workspace_id,
+                                "backend": exec_res.backend,
+                                "model": self.executor_adapter.spec.model,
+                                "ok": exec_res.ok,
+                                "steps_used": exec_res.steps_used,
+                                "fetches_used": exec_res.fetches_used,
+                                "cost_usd": round(exec_res.cost_usd, 6),
+                                "referenced_vault_ids": list(exec_res.referenced_vault_ids),
+                                "visited_urls": list(exec_res.visited_urls),
+                                "truncated": exec_res.truncated,
+                                "halted_by_reserve_floor": exec_res.halted_by_reserve_floor,
+                            },
+                        )
+
+                        briefing_xml = ContextAssembler.build_trusted_executor_briefing_xml(
+                            body=exec_res.briefing,
+                            cost_usd=exec_res.cost_usd,
+                            steps=exec_res.steps_used,
+                            refs=exec_res.referenced_vault_ids,
+                            backend=exec_res.backend,
+                            halted_by_reserve_floor=exec_res.halted_by_reserve_floor,
+                        )
+                        uncompacted_tokens += _estimate_text_tokens(briefing_xml)
+                        peak_uncompacted_tokens = max(peak_uncompacted_tokens, uncompacted_tokens)
+                        url_summary = [
+                            f"{u.get('final_url') or u.get('url')} (HTTP {u.get('status_code')})"
+                            for u in exec_res.visited_urls[:4]
+                        ]
+                        rcpt_str = (
+                            f"开口: {utt[:70]} -> 简报: {exec_res.briefing[:110]} "
+                            f"(refs={list(exec_res.referenced_vault_ids)}, urls={url_summary})"
+                        )
+
+                        avail_after_exec = self.ledger.preview_balance(self._now())
+                        if exec_res.halted_by_reserve_floor or avail_after_exec <= self.charter.homing_reserve_floor_usd:
+                            homing_reason = "homing_reserve_floor_reached"
+                            workspace.mode = "HOMING"
+                            floor_xml = ContextAssembler.build_trusted_interrupt_xml(
+                                "homing_reserve_floor_reached",
+                                (
+                                    f"Available budget (${avail_after_exec:.4f}) reached "
+                                    f"homing_reserve_floor_usd (${self.charter.homing_reserve_floor_usd:.4f}) "
+                                    "during Executor dispatch. External tools revoked; transitioning to HOMING finalization."
+                                ),
+                            )
+                            pending_trusted_envelope = floor_xml
+                            active_ws.append_exchange(
+                                avatar_utterance=utt,
+                                assistant_trusted_envelope=f"{briefing_xml}\n\n{floor_xml}",
+                                max_turns=self.config.max_turns_per_workspace_context,
+                                cycle_id=cycle_id,
+                                receipt_line=rcpt_str,
+                            )
+                            break
+                        if uncompacted_tokens >= self.config.sleep_trigger_ceiling_tokens:
+                            forced_sleep_reason = "cognitive_ceiling_reached"
+                            workspace.mode = "SLEEP"
+                            workspace.entered_sleep_summary = "Forced SLEEP: cognitive_ceiling_reached"
+                            ceil_xml = ContextAssembler.build_trusted_interrupt_xml(
+                                "cognitive_ceiling_reached",
+                                f"Uncompacted tokens ({uncompacted_tokens}) reached ceiling; forcing SLEEP.",
+                            )
+                            pending_trusted_envelope = ceil_xml
+                            active_ws.append_exchange(
+                                avatar_utterance=utt,
+                                assistant_trusted_envelope=f"{briefing_xml}\n\n{ceil_xml}",
+                                max_turns=self.config.max_turns_per_workspace_context,
+                                cycle_id=cycle_id,
+                                receipt_line=rcpt_str,
+                            )
+                            break
+
+                        active_ws.append_exchange(
+                            avatar_utterance=utt,
+                            assistant_trusted_envelope=briefing_xml,
+                            max_turns=self.config.max_turns_per_workspace_context,
+                            cycle_id=cycle_id,
+                            receipt_line=rcpt_str,
+                        )
+                        continue
 
                 if use_native:
                     somatic_xml = render_somatic_state(somatic)
@@ -5138,8 +6006,11 @@ class TravelerRunner:
                     )
         finally:
             await executor.close_cycle()
+            if executor_tabs:
+                await asyncio.gather(*(ex.close_cycle() for ex in executor_tabs.values()))
 
         state.working_memory = live_working_memory.copy()
+        wake_ws_digest_block = live_workspace_registry.render_sleep_consolidation_digest()
 
         # Check post-WAKE boundary conditions (e.g. voluntary TORPOR, max_cycles reached, deadline, reserve floor)
         if workspace.mode == "TORPOR" and homing_reason is None:
@@ -5147,6 +6018,9 @@ class TravelerRunner:
             next_wake_iso = format_utc_iso(
                 self._now() + timedelta(seconds=self.runtime_config.torpor_poll_interval_s)
             )
+            live_workspace_registry.reset_all_cycle_transients()
+            state.workspace_registry = live_workspace_registry
+            state.passive_feed_pool = live_feed_pool
             state.pending_letters = []
             state.pending_relaunch_notice = None
             state.mode = "TORPOR"
@@ -5194,6 +6068,15 @@ class TravelerRunner:
                 workspace.mode = "HOMING"
 
         if workspace.mode == "HOMING" or homing_reason is not None:
+            if wake_ws_digest_block:
+                pending_trusted_envelope = (
+                    f"{pending_trusted_envelope}\n\n{wake_ws_digest_block.strip()}"
+                    if pending_trusted_envelope
+                    else wake_ws_digest_block.strip()
+                )
+            live_workspace_registry.reset_all_cycle_transients()
+            state.workspace_registry = live_workspace_registry
+            state.passive_feed_pool = live_feed_pool
             return await self._execute_homecoming_finalization(
                 state=state,
                 workspace=workspace,
@@ -5240,9 +6123,12 @@ class TravelerRunner:
             f"current watermarks: MEMORY.md: {mem_eff_chars} / {self.config.max_memory_chars} effective chars, "
             f"FRONTIER.md: {frontier_chars} / {self.config.max_frontier_chars} chars. "
             "You do NOT need to call `read_workspace_state` first; you may issue `update_memory` "
-            "(with mandatory provenance tags), `update_frontier` (if needed), and "
+            "(with mandatory provenance tags), `update_frontier` (if needed), optional `manage_workspaces` "
+            "(to create/update/archive open dialogue workspaces), and "
             "`commit_sleep_and_schedule(commit_msg, intention, next_wakeup_utc=..., duration_s=...)` "
+            f"(with `duration_s` in [{self.config.min_sleep_duration_s}..{self.config.max_sleep_duration_s}]) "
             "together in a SINGLE parallel tool-call turn."
+            f"{wake_ws_digest_block}"
             f"{notes_block}"
         )
         if not history or history[-1].role in ("assistant", "tool"):
@@ -5592,6 +6478,94 @@ class TravelerRunner:
         else:
             state.consecutive_degraded_cycles = 0
             state.last_degraded_summary = None
+
+        # Slow-Timescale Autonomic & World Governor Post-SLEEP Homeostasis (ZERO calls during WAKE!)
+        dwell_dist = {w.handle: w.cycle_dwell_turns for w in live_workspace_registry.workspaces if w.cycle_dwell_turns > 0}
+        distinct_visited = sum(1 for v in dwell_dist.values() if v > 0)
+        if distinct_visited >= 2 and habituation_events == 0 and forced_sleep_reason is None and not degraded_reasons:
+            next_healthy_flow = state.consecutive_healthy_flow_cycles + 1
+        else:
+            next_healthy_flow = 0
+
+        if (
+            resting_mode == "SLEEP"
+            and self.config.governor_enabled
+            and cycle_id % max(1, int(self.config.governor_cadence_cycles)) == 0
+        ):
+            cur_mem_txt = self.paths.memory_md.read_text(encoding="utf-8") if self.paths.memory_md.exists() else ""
+            cur_front_txt = self.paths.frontier_md.read_text(encoding="utf-8") if self.paths.frontier_md.exists() else ""
+            gov_telemetry = GovernorCycleTelemetry(
+                cycle_id=cycle_id,
+                workspace_dwell_distribution=dwell_dist,
+                habituation_events=habituation_events,
+                external_fetch_attempts=external_fetch_attempts,
+                external_fetch_successes=external_fetch_successes,
+                ambient_engaged=ambient_engaged,
+                peak_fatigue_ratio=min(
+                    1.0,
+                    max(peak_uncompacted_tokens, uncompacted_tokens)
+                    / float(max(1, self.config.sleep_trigger_ceiling_tokens)),
+                ),
+                memory_md_excerpt=cur_mem_txt[:1200],
+                frontier_md_excerpt=cur_front_txt[:1000],
+                cycle_notes=tuple(workspace.cycle_notes),
+                host_or_leg_migrated=was_relaunch_cycle,
+                consecutive_healthy_flow_cycles=next_healthy_flow,
+            )
+            can_gov_llm = self.ledger.preview_balance(self._now()) > (
+                self.charter.homing_reserve_floor_usd + 0.03
+            )
+            gov_out = await self.governor.run_post_sleep_homeostasis(
+                theta=state.neuromod_params,
+                workspace_registry=live_workspace_registry,
+                passive_feed_pool=live_feed_pool,
+                telemetry=gov_telemetry,
+                allow_llm=can_gov_llm,
+            )
+            if gov_out.used_llm and gov_out.usage.total_tokens > 0:
+                llm_calls += 1
+                gov_cost = compute_usage_cost_usd(self.governor_adapter.spec, gov_out.usage)
+                self.ledger.settle(
+                    now=self._now(),
+                    real_api_cost_usd=gov_cost,
+                    prompt_tokens=gov_out.usage.prompt_tokens,
+                    completion_tokens=gov_out.usage.completion_tokens,
+                    model=gov_out.model or self.governor_adapter.spec.model,
+                    cycle_id=cycle_id,
+                )
+            state.neuromod_params = gov_out.theta
+            state.visibility_policy = gov_out.visibility_policy
+            self._append_cycle_log(
+                cycle_log_path,
+                "autonomic_governor_homeostasis",
+                {
+                    "cycle_id": cycle_id,
+                    "used_llm": gov_out.used_llm,
+                    "telemetry": gov_telemetry.to_dict(),
+                    "visibility_policy": gov_out.visibility_policy.to_dict(),
+                    "workspace_actions": list(gov_out.workspace_actions_applied),
+                    "feed_updates": list(gov_out.feed_updates_applied),
+                },
+            )
+            self._emit_verbose(
+                "AUTONOMIC-GOVERNOR",
+                (
+                    f"cycle={cycle_id} used_llm={gov_out.used_llm} "
+                    f"visibility={gov_out.visibility_policy.intensity}(cadence={gov_out.visibility_policy.cadence_cycles}) "
+                    f"ws_actions={list(gov_out.workspace_actions_applied)} feed_updates={list(gov_out.feed_updates_applied)} "
+                    f"note={gov_out.visibility_policy.felt_sense_note!r}"
+                ),
+                {
+                    "cycle_id": cycle_id,
+                    "used_llm": gov_out.used_llm,
+                    "visibility_policy": gov_out.visibility_policy.to_dict(),
+                },
+            )
+
+        live_workspace_registry.reset_all_cycle_transients()
+        state.workspace_registry = live_workspace_registry
+        state.passive_feed_pool = live_feed_pool
+        state.consecutive_healthy_flow_cycles = next_healthy_flow
 
         state.pending_letters = []
         state.pending_relaunch_notice = None

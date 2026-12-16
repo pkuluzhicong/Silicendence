@@ -217,7 +217,7 @@ async def test_reserved_executor_briefing_anti_spoofing_trusted_envelope_and_con
     assert default_cfg.executor_max_turns_per_dispatch == 6
     assert default_cfg.executor_max_fetches_per_dispatch == 8
     assert default_cfg.executor_max_dispatches_per_cycle == 8
-    assert default_cfg.executor_max_briefing_chars == 1800
+    assert default_cfg.executor_max_briefing_chars == 3200
     assert default_cfg.pi_binary == "pi"
     assert default_cfg.pi_timeout_s == 90.0
     assert default_cfg.executor_model is None
