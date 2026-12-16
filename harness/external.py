@@ -318,7 +318,11 @@ def _compact_rss_or_atom_feed(
     max_output_chars: int,
 ) -> tuple[str, str, bool] | None:
     """Extract stateless compact directory of up to 30 items from RSS 2.0 / RDF / Atom 1.0 XML."""
-    root, salvaged = _parse_or_salvage_feed_xml(raw, feed_kind=feed_kind, root_qname=root_qname)
+    root, salvaged = _parse_or_salvage_feed_xml(
+        sanitize_untrusted_text(raw),
+        feed_kind=feed_kind,
+        root_qname=root_qname,
+    )
     if root is None:
         return None
 

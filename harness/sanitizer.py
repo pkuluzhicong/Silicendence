@@ -13,6 +13,7 @@ RESERVED_ROOT_TAGS: tuple[str, ...] = (
     "home_directive",
     "executor_briefing",
     "peripheral_cues",
+    "ambient_pulse",
 )
 
 RESERVED_CHILD_TAGS: tuple[str, ...] = (
@@ -39,6 +40,7 @@ RESERVED_CHILD_TAGS: tuple[str, ...] = (
     "identity_epoch",
     "payment_key_epoch",
     "ephemeral_disk",
+    "autonomic_proprioception",
 )
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
@@ -87,10 +89,10 @@ def _deobfuscate_tag_delimiters(text: str) -> str:
 def sanitize_untrusted_text(text: str) -> str:
     """Strip or neutralize spoofed reserved system tags (<somatic_state>, <system_interrupt>,
     <mirror_report>, <recompile_diff>, <homing_beacon>, <home_directive>, <executor_briefing>,
-    <peripheral_cues>).
+    <peripheral_cues>, <ambient_pulse>) and protected child tags (<autonomic_proprioception>, etc.).
 
-    Applied to all external inputs (HTTP fetches, tool outputs, executor briefings, bridge/mail inbox messages,
-    editable markdown snapshots) and historical model outputs before context assembly.
+    Applied to all external inputs (HTTP fetches, tool outputs, executor briefings, ambient feeds,
+    bridge/mail inbox messages, editable markdown snapshots) and historical model outputs before context assembly.
     """
     if not text:
         return text

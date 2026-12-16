@@ -341,7 +341,14 @@ class ExecutorHarness(ABC):
     """Abstract lower-chamber Executor session active only within a single `WAKE` cycle."""
 
     @abstractmethod
-    async def execute_turn(self, instruction: str, *, cycle_id: int) -> ExecutorTurnResult:
+    async def execute_turn(
+        self,
+        instruction: str,
+        *,
+        cycle_id: int,
+        allow_external_fetch: bool = True,
+        allow_vault_read: bool = True,
+    ) -> ExecutorTurnResult:
         """Execute a single Principal natural-language instruction within the current WAKE session."""
 
     @abstractmethod
@@ -451,7 +458,14 @@ class BuiltinExecutorHarness(ExecutorHarness):
             parts.append("No read/fetch results produced before Executor turn termination.")
         return "\n\n".join(p for p in parts if p.strip())
 
-    async def execute_turn(self, instruction: str, *, cycle_id: int) -> ExecutorTurnResult:
+    async def execute_turn(
+        self,
+        instruction: str,
+        *,
+        cycle_id: int,
+        allow_external_fetch: bool = True,
+        allow_vault_read: bool = True,
+    ) -> ExecutorTurnResult:
         assert_safe_executor_instruction(self.paths, instruction)
         clean_instruction = sanitize_untrusted_text(str(instruction or "").strip())
         if not clean_instruction:
@@ -512,7 +526,15 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 and turn_idx == self.max_turns_per_dispatch - 1
                 and steps_used > 0
             )
-            offered_tools: tuple[ToolSpec, ...] = () if is_final_synthesis else EXECUTOR_TOOLS
+            if is_final_synthesis:
+                offered_tools: tuple[ToolSpec, ...] = ()
+            else:
+                offered_tools = tuple(
+                    t
+                    for t in EXECUTOR_TOOLS
+                    if (allow_external_fetch or t.name != "fetch_external_text")
+                    and (allow_vault_read or not t.name.startswith("vault_"))
+                )
 
             eff_reasoning = (
                 None
@@ -632,6 +654,8 @@ class BuiltinExecutorHarness(ExecutorHarness):
                         cycle_id=cycle_id,
                         fetch_slot_granted=slot_ok,
                         fetches_remaining=rem_cnt,
+                        allow_external_fetch=allow_external_fetch,
+                        allow_vault_read=allow_vault_read,
                     )
                     for tc, slot_ok, rem_cnt in planned_calls
                 )
@@ -713,10 +737,35 @@ class BuiltinExecutorHarness(ExecutorHarness):
         cycle_id: int,
         fetch_slot_granted: bool,
         fetches_remaining: int = 0,
+        allow_external_fetch: bool = True,
+        allow_vault_read: bool = True,
     ) -> tuple[dict[str, Any], str | None, dict[str, Any] | None, str]:
         name = tc.name.strip()
         args = dict(tc.arguments or {})
         lowered = name.lower()
+
+        if name == "fetch_external_text" and not allow_external_fetch:
+            return (
+                {
+                    "ok": False,
+                    "error": "workspace_capability_denied",
+                    "message": "External HTTP fetches (`fetch_external_text`) are disabled in this workspace.",
+                },
+                None,
+                None,
+                "",
+            )
+        if lowered.startswith("vault_") and name in ("vault_list_tags", "vault_search", "vault_read_fragment") and not allow_vault_read:
+            return (
+                {
+                    "ok": False,
+                    "error": "workspace_capability_denied",
+                    "message": "Vault read tools are disabled in this workspace.",
+                },
+                None,
+                None,
+                "",
+            )
 
         if lowered.startswith("vault_") and name not in ("vault_list_tags", "vault_search", "vault_read_fragment"):
             return (
@@ -1551,7 +1600,15 @@ class PiSubprocessExecutorHarness(ExecutorHarness):
 
         shutil.rmtree(stage, onerror=_on_rm_error)
 
-    async def execute_turn(self, instruction: str, *, cycle_id: int) -> ExecutorTurnResult:
+    async def execute_turn(
+        self,
+        instruction: str,
+        *,
+        cycle_id: int,
+        allow_external_fetch: bool = True,
+        allow_vault_read: bool = True,
+    ) -> ExecutorTurnResult:
+        _ = (allow_external_fetch, allow_vault_read)
         assert_safe_executor_instruction(self.paths, instruction)
         clean_instruction = sanitize_untrusted_text(str(instruction or "").strip())
         if not clean_instruction:

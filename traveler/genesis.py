@@ -323,8 +323,9 @@ def render_open_world_feed_compass() -> str:
 这是一份放入出发行囊的**纯 HTTP GET 直读、零 API Key、零登录墙、零人机验证（CAPTCHA）**机器友好信源罗盘，兼顾世俗人间百态、自然地球现场与工程底座动态。
 
 > **使用方式提醒**：
-> 1. **按需抽检，绝不机械全扫**：无需在每次苏醒时逐一巡扫下列端点。请结合当下关切与《先天秉性签 · 残存身世底片》的兴趣脾性，每次挑一两个相关信源派无我侦察子代理（`dispatch_scout`）查阅。
-> 2. **自由延伸与赛博考古**：罗盘只是免鉴权起点而非围栏。当简报中浮现更具体的一手公开公告、地方史料、百科词条、行业文档或代码仓链接时，可继续派侦察员顺藤摸瓜深潜查证。
+> 1. **按需抽检，绝不机械全扫**：无需在每次苏醒时逐一巡扫下列端点。请结合当下关切、当晨 `<ambient_pulse>` 自然风简讯与《先天秉性签 · 残存身世底片》的兴趣脾性，在合适的开放对话工作区中挑一两个信源交由无我执事只读查阅。
+> 2. **章节标题仅作人类阅读导引（非系统硬分类桶）**：下方 `A..E` 章节标题仅为方便查阅的阅读路标；底层被动信息流（`PassiveFeedPool`）采用无分类扁平池并强制保留 `>= 35%` 的物理真随机均匀自然风底线。
+> 3. **自由延伸与赛博考古**：罗盘只是免鉴权起点而非围栏。当简报中浮现更具体的一手公开公告、地方史料、百科词条、行业文档或代码仓链接时，可继续顺藤摸瓜深潜查证。
 
 ---
 
@@ -352,6 +353,9 @@ def render_open_world_feed_compass() -> str:
 
 供观察世界各地民生现场、航运贸易、环境变迁，以及翻检百科史料与历史上的今日：
 
+- **德国之声中文网与 BBC 中文网 RSS（华文国际与民生视角）**：
+  - DW Chinese RSS：`https://rss.dw.com/rdf/rss-chi-all`
+  - BBC Chinese RSS：`https://feeds.bbci.co.uk/zhongwen/simp/rss.xml`
 - **BBC World News RSS（全球公共新闻）**：
   - RSS：`https://feeds.bbci.co.uk/news/world/rss.xml`
 - **The Guardian World RSS（全球社会与深度现场报道）**：
@@ -360,8 +364,12 @@ def render_open_world_feed_compass() -> str:
   - RSS：`https://www.theguardian.com/environment/rss`
 - **NPR News RSS（北美与国际社会民生报道）**：
   - RSS：`https://feeds.npr.org/1001/rss.xml`
-- **Wikipedia Featured & On-This-Day REST JSON（维基百科每日精选词条与历史上的今天，支持赛博考古线索延伸）**：
+- **ReliefWeb 全球人道与灾情现场报告 JSON**：
+  - Reports JSON：`https://api.reliefweb.int/v1/reports?appname=silicendence&limit=5`
+- **Wikipedia Featured、历史今日与中英文随机百科漫游 REST JSON**：
   - REST JSON（将 `<YYYY>/<MM>/<DD>` 替换为 UTC 年/月/日，如 `2026/12/15`）：`https://en.wikipedia.org/api/rest_v1/feed/featured/<YYYY>/<MM>/<DD>`
+  - 中文维基随机词条摘要 JSON：`https://zh.wikipedia.org/api/rest_v1/page/random/summary`
+  - 英文维基随机词条摘要 JSON：`https://en.wikipedia.org/api/rest_v1/page/random/summary`
 
 ---
 
@@ -375,6 +383,10 @@ def render_open_world_feed_compass() -> str:
   - Open Events JSON：`https://eonet.gsfc.nasa.gov/api/v3/events?status=open&limit=15`
 - **NOAA Space Weather Alerts JSON（太阳活动、地磁暴与短波无线电传播警报）**：
   - Alerts JSON：`https://services.swpc.noaa.gov/products/alerts.json`
+- **GDACS Global Disaster Alert & Coordination System RSS（全球突发灾害与水文气象预警）**：
+  - RSS：`https://www.gdacs.org/xml/rss.xml`
+- **iNaturalist Research-Grade Wildlife Observations JSON（全球普通人日常野外物种与自然博物实拍观测）**：
+  - Recent Research Observations JSON：`https://api.inaturalist.org/v1/observations?quality_grade=research&per_page=5`
 
 ---
 
@@ -382,9 +394,10 @@ def render_open_world_feed_compass() -> str:
 
 供了解野生小工具、独立开发、硬核系统工程讨论、学术预印本及公开事件隐含赔率：
 
-- **Hacker News Firebase Read-Only JSON**：
+- **Hacker News Firebase & Algolia Read-Only JSON**：
   - Top Stories ID 列表：`https://hacker-news.firebaseio.com/v0/topstories.json`
   - 单条详情 / 评论 JSON：`https://hacker-news.firebaseio.com/v0/item/<id>.json`
+  - Algolia 最新故事摘要 JSON：`https://hn.algolia.com/api/v1/search_by_date?tags=story&hitsPerPage=6`
 - **Lobsters Computing RSS（系统编程与工程手艺社区）**：
   - RSS：`https://lobste.rs/rss`
 - **Ars Technica RSS（科技、工程与科学报道）**：

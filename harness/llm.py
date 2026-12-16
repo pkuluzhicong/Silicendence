@@ -1103,7 +1103,61 @@ class MockLLMAdapter(LLMAdapter):
         has_briefing = (
             "<executor_briefing" in request.prompt
             or 'reason="executor_quota_reached"' in request.prompt
+            or "本轮对话=1轮" in request.prompt
+            or "本轮对话=2轮" in request.prompt
         )
+        rstripped = request.prompt.rstrip(" ")
+
+        # A6 Subconscious flash `[闪念:`
+        if rstripped.endswith("[闪念:") or rstripped.endswith("[闪念："):
+            return RawCompletionResponse(
+                text="先挑手头最要紧的一条行囊线索核实，不贪多。",
+                top_logprobs=(),
+                usage=LLMUsage(prompt_tokens=440, completion_tokens=14),
+                model=self.spec.model,
+                stop_reason="stop",
+            )
+
+        # A6 Desk Hub Stage A `[桌面选窗:`
+        if rstripped.endswith("[桌面选窗:") or rstripped.endswith("[桌面选窗："):
+            if not has_briefing:
+                return RawCompletionResponse(
+                    text="W2]",
+                    top_logprobs=({"W2": -0.20, "W1": -1.85, "SLEEP": -2.40},),
+                    usage=LLMUsage(prompt_tokens=450, completion_tokens=2),
+                    model=self.spec.model,
+                    stop_reason="stop",
+                )
+            return RawCompletionResponse(
+                text="SLEEP]",
+                top_logprobs=({"SLEEP": -0.15, "W2": -2.20, "W1": -2.85},),
+                usage=LLMUsage(prompt_tokens=540, completion_tokens=2),
+                model=self.spec.model,
+                stop_reason="stop",
+            )
+
+        # A6 NEW workspace creation `[新建工作区 | 标题与用途]:`
+        if "新建工作区" in rstripped[-40:] and (rstripped.endswith(":") or rstripped.endswith("：")):
+            return RawCompletionResponse(
+                text="[自身节律观察台 | fetch=no] 先记一笔此刻初醒后的疲劳水位与注意力内感受体感。",
+                top_logprobs=(),
+                usage=LLMUsage(prompt_tokens=470, completion_tokens=28),
+                model=self.spec.model,
+                stop_reason="stop",
+            )
+
+        # A6 Workspace Tree Stage B open User slot inside an open workspace (`切入工作区 [W...]`)
+        if "切入工作区 [W" in request.prompt and (
+            request.prompt.endswith("<｜User｜>") or request.prompt.endswith("<|im_start|>user\n")
+        ):
+            return RawCompletionResponse(
+                text="先帮我盘点母带行囊目录并核验签名器代码透明摘要。",
+                top_logprobs=(),
+                usage=LLMUsage(prompt_tokens=480, completion_tokens=24),
+                model=self.spec.model,
+                stop_reason="stop",
+            )
+
         m_move = _MOCK_GATE_PREFILL_MOVE_RE.search(request.prompt)
         if m_move is not None:
             move = m_move.group(1).upper()
@@ -1123,7 +1177,6 @@ class MockLLMAdapter(LLMAdapter):
                 stop_reason="stop",
             )
 
-        rstripped = request.prompt.rstrip(" ")
         if rstripped.endswith("[决断:") or rstripped.endswith("[决断："):
             if not has_briefing:
                 return RawCompletionResponse(

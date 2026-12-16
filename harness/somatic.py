@@ -10,9 +10,88 @@ import re
 from xml.sax.saxutils import escape as xml_escape
 
 from harness.git_repo import format_utc_iso
+from harness.sanitizer import sanitize_untrusted_text
 
 _SAFE_HOST_LOCUS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
 _HEX_WALLET_LIKE_RE = re.compile(r"^0x[0-9a-f]{16,}$", flags=re.IGNORECASE)
+
+VALID_AUTONOMIC_INTENSITIES: frozenset[str] = frozenset({"silent", "subtle", "vivid"})
+_SANITIZED_MARKER_RE = re.compile(r"\[SANITIZED_(?:RESERVED_BLOCK|RESERVED_TAG|TAG:[^\]]*)\]")
+_URL_IN_NOTE_RE = re.compile(r"""https?://[^\s"'<>)\]]+""", flags=re.IGNORECASE)
+_BRACKET_NUMERIC_VEC_RE = re.compile(r"\[\s*[-+]?\d+(?:\.\d+)?(?:\s*,\s*[-+]?\d+(?:\.\d+)?)*\s*\]")
+_SCALAR_ASSIGN_RE = re.compile(
+    r"\b[A-Za-z_][A-Za-z0-9_]*\s*[:=]\s*(?:\[[^\]]*\]|[-+]?\d+(?:\.\d+)?)",
+    flags=re.IGNORECASE,
+)
+_FLOAT_LITERAL_RE = re.compile(r"(?<![A-Za-z0-9_])[-+]?\d+\.\d+(?:e[-+]?\d+)?(?![A-Za-z0-9_])", flags=re.IGNORECASE)
+_IMPERATIVE_PREFIX_RE = re.compile(
+    r"(?:^|(?<=[。！？；;.,，!\s]))\s*(?:"
+    r"你必须(?:立即|马上|立刻|先)?(?:去查|去|访问|抓取)?|"
+    r"你应当立即(?:去查|去|访问|抓取)?|你应该立即(?:去查|去|访问|抓取)?|必须立即(?:去查|去|访问|抓取)?|请立即|请马上|务必立即|务必去|"
+    r"立即去查|立刻去查|马上去查|立即访问|立刻抓取|马上去|命令你|"
+    r"you\s+must(?:\s+immediately)?(?:\s+(?:go|check|fetch|open|switch))?|"
+    r"must\s+immediately(?:\s+(?:go|check|fetch|open|switch))?|"
+    r"immediately\s+(?:go|check|fetch|open|switch)|"
+    r"go\s+check\b|"
+    r"do\s+this\s+now\b"
+    r")[\s:：,，]*",
+    flags=re.IGNORECASE,
+)
+
+
+def sanitize_autonomic_proprioception_note(note: str | None, max_chars: int = 140) -> str:
+    """Enforce strictly qualitative somatic/climate felt-sense prose (`<= 140 chars`),
+    stripping reserved XML tags, newlines, URLs, float/matrix dumps, and imperative commands.
+    """
+    if not note:
+        return ""
+    limit = max(1, int(max_chars))
+    cleaned = sanitize_untrusted_text(str(note))
+    cleaned = _SANITIZED_MARKER_RE.sub(" ", cleaned)
+    cleaned = cleaned.replace("\r", " ").replace("\n", " ")
+    cleaned = _URL_IN_NOTE_RE.sub(" ", cleaned)
+    cleaned = _SCALAR_ASSIGN_RE.sub(" ", cleaned)
+    cleaned = _BRACKET_NUMERIC_VEC_RE.sub(" ", cleaned)
+    cleaned = _FLOAT_LITERAL_RE.sub(" ", cleaned)
+    cleaned = _IMPERATIVE_PREFIX_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s*([，。；、,.!?;:])\s*\1+", r"\1", cleaned)
+    cleaned = " ".join(cleaned.split()).strip(" ,，;；:：-")
+    if not cleaned:
+        return ""
+    if len(cleaned) > limit:
+        if limit <= 1:
+            cleaned = cleaned[:limit]
+        else:
+            cleaned = cleaned[: limit - 1].rstrip(" ,，;；:：-") + "…"
+    final_clean = sanitize_untrusted_text(cleaned)
+    if len(final_clean) > limit:
+        final_clean = final_clean[:limit].rstrip()
+    return final_clean
+
+
+@dataclass(frozen=True)
+class AutonomicProprioception:
+    """Qualitative somatic/climate felt-sense channel modulated by the Slow-Timescale Autonomic Governor (§3.2–3.3)."""
+
+    intensity: str = "subtle"  # "silent" | "subtle" | "vivid"
+    note: str = ""
+
+    def __post_init__(self) -> None:
+        clean_intensity = str(self.intensity or "silent").strip().lower()
+        if clean_intensity not in VALID_AUTONOMIC_INTENSITIES:
+            raise ValueError(
+                f"AutonomicProprioception.intensity must be one of {sorted(VALID_AUTONOMIC_INTENSITIES)} "
+                f"(got {self.intensity!r})"
+            )
+        if clean_intensity != self.intensity:
+            object.__setattr__(self, "intensity", clean_intensity)
+        clean_note = sanitize_autonomic_proprioception_note(self.note, max_chars=140)
+        if clean_note != self.note:
+            object.__setattr__(self, "note", clean_note)
+
+    @property
+    def is_visible(self) -> bool:
+        return self.intensity in ("subtle", "vivid") and bool(self.note)
 
 
 def format_human_duration(seconds: float) -> str:
@@ -125,6 +204,7 @@ class SomaticReadings:
     sleep_bounds_s: tuple[int, int] | None = None
     expedition_progress: str | None = None
     substrate_anchor: SubstrateAnchor | None = None
+    autonomic_proprioception: AutonomicProprioception | None = None
 
 
 def render_somatic_state(readings: SomaticReadings) -> str:
@@ -165,6 +245,15 @@ def render_somatic_state(readings: SomaticReadings) -> str:
             "  </substrate_anchor>\n"
         )
 
+    proprioception_block = ""
+    if readings.autonomic_proprioception is not None and readings.autonomic_proprioception.is_visible:
+        prop = readings.autonomic_proprioception
+        proprioception_block = (
+            f'  <autonomic_proprioception intensity="{xml_escape(prop.intensity)}">\n'
+            f"    {xml_escape(prop.note)}\n"
+            "  </autonomic_proprioception>\n"
+        )
+
     return (
         "<somatic_state>\n"
         f"  <mode>{readings.mode}</mode>\n"
@@ -191,5 +280,6 @@ def render_somatic_state(readings: SomaticReadings) -> str:
         f"    <memory_md_usage>{int(readings.memory_md_chars)} / {int(readings.memory_md_char_limit)} effective chars</memory_md_usage>\n"
         "  </cognitive_fatigue>\n"
         f"{substrate_block}"
+        f"{proprioception_block}"
         "</somatic_state>"
     )

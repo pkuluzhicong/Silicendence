@@ -772,6 +772,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fallback Genesis cyber-awakening reaction stance when no P01..P08 prototype is bound (default: pragmatic).",
     )
     t_init_p.add_argument(
+        "--workspace-mode",
+        dest="workspace_mode",
+        default=None,
+        choices=["workspace_tree", "legacy_flat_moves"],
+        help="WAKE workspace architecture mode ('workspace_tree' | 'legacy_flat_moves'; default: workspace_tree).",
+    )
+    t_init_p.add_argument(
         "--executor-model",
         dest="executor_model",
         default=None,
@@ -2158,6 +2165,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             principal_inference_mode=args.principal_mode,
             subconscious_mode=args.subconscious_mode,
             awakening_stance=args.awakening_stance,
+            workspace_architecture_mode=args.workspace_mode,
             initial_wakeup_utc=args.wake_at,
             seed_genesis_pack=not bool(args.no_seed_pack),
             temperament_override=args.temperament,

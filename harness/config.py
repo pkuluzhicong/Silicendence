@@ -425,6 +425,8 @@ VALID_PRINCIPAL_INFERENCE_MODES = frozenset({"auto", "native_user_slot", "chat_f
 VALID_SUBCONSCIOUS_MODES = frozenset({"off", "gated_uncertainty", "always"})
 VALID_AWAKENING_STANCES = frozenset({"pragmatic", "skeptical", "curious", "calm"})
 VALID_PAYMENT_RAILS = frozenset({"waystation", "x402", "dual"})
+VALID_WORKSPACE_ARCHITECTURE_MODES = frozenset({"workspace_tree", "legacy_flat_moves"})
+MIN_PASSIVE_STREAM_EPSILON_FLOOR = 0.35
 
 
 _KNOWN_X402_PRICING_USD_PER_1M: dict[str, tuple[float, float, float | None]] = {
@@ -576,9 +578,20 @@ class HarnessConfig:
     executor_max_turns_per_dispatch: int = 6
     executor_max_fetches_per_dispatch: int = 8
     executor_max_dispatches_per_cycle: int = 8
-    executor_max_briefing_chars: int = 1800
+    executor_max_briefing_chars: int = 3200
     pi_binary: str = "pi"
     pi_timeout_s: float = 90.0
+
+    # Iteration A6: Open Shared-Prefix Workspace Tree, Neuromodulatory Gate, Flat Passive Feed Stream & Governor
+    workspace_architecture_mode: str = "workspace_tree"
+    max_active_workspaces: int = 6
+    max_turns_per_workspace_context: int = 6
+    neuromod_semantic_beta: float = 1.0
+    passive_stream_feeds_per_cycle: int = 4
+    passive_stream_epsilon_floor: float = 0.40
+    passive_stream_max_chars: int = 2000
+    governor_enabled: bool = True
+    governor_cadence_cycles: int = 1
 
     # Metabolic ledger defaults
     initial_balance_usd: float = 5.00
@@ -641,6 +654,12 @@ class HarnessConfig:
         clean_stance = str(self.awakening_stance or "pragmatic").strip().lower()
         if clean_stance != self.awakening_stance:
             object.__setattr__(self, "awakening_stance", clean_stance)
+        clean_ws_arch = str(self.workspace_architecture_mode or "workspace_tree").strip().lower()
+        if clean_ws_arch != self.workspace_architecture_mode:
+            object.__setattr__(self, "workspace_architecture_mode", clean_ws_arch)
+        clamped_eps = max(MIN_PASSIVE_STREAM_EPSILON_FLOOR, min(1.0, float(self.passive_stream_epsilon_floor)))
+        if clamped_eps != self.passive_stream_epsilon_floor:
+            object.__setattr__(self, "passive_stream_epsilon_floor", clamped_eps)
         clean_ws_url = str(self.waystation_url).strip() if self.waystation_url is not None else ""
         norm_ws_url = clean_ws_url or None
         if norm_ws_url != self.waystation_url:
@@ -719,6 +738,28 @@ class HarnessConfig:
             raise ValueError("executor_max_dispatches_per_cycle must be positive")
         if self.executor_max_briefing_chars <= 0:
             raise ValueError("executor_max_briefing_chars must be positive")
+        if self.workspace_architecture_mode not in VALID_WORKSPACE_ARCHITECTURE_MODES:
+            raise ValueError(
+                f"workspace_architecture_mode must be one of {sorted(VALID_WORKSPACE_ARCHITECTURE_MODES)} "
+                f"(got {self.workspace_architecture_mode!r})"
+            )
+        if int(self.max_active_workspaces) < 1:
+            raise ValueError("max_active_workspaces must be >= 1")
+        if int(self.max_turns_per_workspace_context) < 2:
+            raise ValueError("max_turns_per_workspace_context must be >= 2")
+        if float(self.neuromod_semantic_beta) < 0.0:
+            raise ValueError("neuromod_semantic_beta must be >= 0.0")
+        if int(self.passive_stream_feeds_per_cycle) < 0:
+            raise ValueError("passive_stream_feeds_per_cycle must be >= 0")
+        if not (MIN_PASSIVE_STREAM_EPSILON_FLOOR <= float(self.passive_stream_epsilon_floor) <= 1.0):
+            raise ValueError(
+                f"passive_stream_epsilon_floor must lie within [{MIN_PASSIVE_STREAM_EPSILON_FLOOR}, 1.0] "
+                f"(got {self.passive_stream_epsilon_floor!r})"
+            )
+        if int(self.passive_stream_max_chars) < 128:
+            raise ValueError("passive_stream_max_chars must be >= 128")
+        if int(self.governor_cadence_cycles) < 1:
+            raise ValueError("governor_cadence_cycles must be >= 1")
         if not str(self.pi_binary).strip():
             raise ValueError("pi_binary cannot be empty")
         if self.pi_timeout_s <= 0:
@@ -829,9 +870,23 @@ class HarnessConfig:
             executor_max_turns_per_dispatch=int(data.get("executor_max_turns_per_dispatch", 6)),
             executor_max_fetches_per_dispatch=int(data.get("executor_max_fetches_per_dispatch", 8)),
             executor_max_dispatches_per_cycle=int(data.get("executor_max_dispatches_per_cycle", 8)),
-            executor_max_briefing_chars=int(data.get("executor_max_briefing_chars", 1800)),
+            executor_max_briefing_chars=int(data.get("executor_max_briefing_chars", 3200)),
             pi_binary=str(data.get("pi_binary", "pi")).strip() or "pi",
             pi_timeout_s=float(data.get("pi_timeout_s", 90.0)),
+            workspace_architecture_mode=(
+                str(data.get("workspace_architecture_mode", "workspace_tree")).strip().lower() or "workspace_tree"
+            ),
+            max_active_workspaces=int(data.get("max_active_workspaces", 6)),
+            max_turns_per_workspace_context=int(data.get("max_turns_per_workspace_context", 6)),
+            neuromod_semantic_beta=float(data.get("neuromod_semantic_beta", 1.0)),
+            passive_stream_feeds_per_cycle=int(data.get("passive_stream_feeds_per_cycle", 4)),
+            passive_stream_epsilon_floor=max(
+                MIN_PASSIVE_STREAM_EPSILON_FLOOR,
+                min(1.0, float(data.get("passive_stream_epsilon_floor", 0.40))),
+            ),
+            passive_stream_max_chars=int(data.get("passive_stream_max_chars", 2000)),
+            governor_enabled=bool(data.get("governor_enabled", True)),
+            governor_cadence_cycles=int(data.get("governor_cadence_cycles", 1)),
             initial_balance_usd=float(data.get("initial_balance_usd", 5.00)),
             daily_allowance_usd=float(data.get("daily_allowance_usd", 1.50)),
             max_buffer_usd=float(data.get("max_buffer_usd", 15.00)),
