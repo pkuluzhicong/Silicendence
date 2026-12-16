@@ -151,7 +151,7 @@ $SILICENDENCE_DATA_DIR/
 3. **形状无关 `56` 参数神经调质先验网络 $\pi_\theta(w \mid s_t)$、贝叶斯融合与慢尺度生理监护引擎**：
    * 保持 `10` 维传感器 $\to 4$ 具名潜驱力 $\to$ 任意动态工作区双线性打分的 `56` 参数网络（含疲劳/盘缠紧迫度通往 `rest` 的硬单调安全钳位），与桌面 `1-Token` 语义似然按 $P(w) \propto \pi_\theta(w \mid s_t) \cdot L_{\text{Avatar}}(w)^\beta$ 融合（前两名概率差 `< 0.25` 时触发阅后即焚 `[闪念: ...]`）；`AutonomicWorldGovernor` 在 `WAKE` 期严格 **`0` 次调用**，仅于 `init` 与睡后稳态微调 $|\Delta\theta| \le 0.25$、维护源池权重及 `<autonomic_proprioception>` 呈现强度（`silent | subtle | vivid`）。
 4. **现代网民级主动刷流、皮层下多模态预测编码转导（`<sensory_projection>`）、本地 `SDR` 物理收音与现实社交网关**：
-   * **主动刷流与调谐工具（`surf_feed` & `tune_media`）**：下室提供面向消遣与冲浪的主动拉流/翻页/看评论串与广播电视调谐能力——支持刷社交热帖、娱乐影视游戏八卦、用 `Radio-Browser` 搜索全球 4 万+ 网络广播电台、调谐宿主挂载的本地 `SDRplay` 物理无线电接收器（`medium="local_rf"`，公开日志严格脱敏频点/台标地理位置）、查 `TVmaze` 当日电视流媒体排期，以及浏览 `V2EX`、`Bluesky`、`Mastodon`、`Slickdeals`、`Product Hunt` 等社区与带货市集，并保留真实价格与商业促销信号。
+   * **主动刷流与调谐工具（`surf_feed` & `tune_media`）**：下室提供面向消遣与冲浪的主动拉流/翻页/看评论串与广播电视调谐能力——支持刷社交热帖、娱乐影视游戏八卦、用 `Radio-Browser` 搜索全球 4 万+ 网络广播电台、调谐宿主挂载的本地 `SDRplay` 物理无线电接收器（`medium="local_rf"`，先盲听音频帧再展示真实频点与可选 RDS 报幕）、查 `TVmaze` 当日电视流媒体排期，以及浏览 `V2EX`、`Bluesky`、`Mastodon`、`Slickdeals`、`Product Hunt` 等社区与带货市集，并保留真实价格与商业促销信号。
    * **皮层下分帧预测编码感官转导（`SensoryTransducer` + 局域网 `Pi RPC` 多模态补贴，严守认识论诚实与不变量 3/6）**：针对订阅多模态服务不暴露裸 `/completions` 且纯文本本体不应靠读歌名字符串假装“亲耳听见声波”的症结，将“初级感官皮层逐拍预测”与“表层意识叙事”解耦：
      1. *时间盲分帧与双表征声学帧卡*：对网络电台或本地 `SDR` 实收音频先隐去 `ICY StreamTitle` 报幕，切为 `2~3` 段连续 `5s` 音频切片并渲染**时频声学帧卡（Mel 频谱 + 12 音高 Chromagram 和声条 + 鼓点切分包络）**；对多图社交帖/长帖按顺序拆帧；
      2. *皮层下逐帧预期与误差截断*：通过低延迟局域网/本机窄沙箱 `Pi RPC Bridge`（`--mode rpc --no-tools --no-session`，支持内联 `images`，优先调用母港 `google-ai-ultra` 等多模态订阅额度）在同一短期感官会话内按 `F_1 -> 隐式下一帧预期 -> F_2 -> 计算预测落差` 顺序推进——零变化平庸套路或纯杂音在第 2 帧自动提前截断划走，出现切分留白、和声转折或画面反转的甜点帧则追完第 3 帧后再揭晓曲目报幕；

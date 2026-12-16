@@ -76,7 +76,7 @@
 * **非交换多工作区因果动力学（$W_a \to W_b \neq W_b \to W_a$）**：默认仅以 **`1` 个通用开放主桌面 `W1`** 极简起步，通过**日内第一人称亲历短痕 `<day_trace>`**、**有状态潜驱力递推**、**全周期跨窗共享外网抓取总配额**（`<cycle_sensory_budget>`）、偶遇流跨周期翻篇以及家书单周期冷却锁，使行动先后顺序真实改变认知/生理状态与外部可用窗口。
 * **皮层下分帧预测编码感官转导桥（`SensoryTransducer` + 局域网母港 `Pi RPC` 多模态补贴）与开源多模态基座（`qwen/qwen4-35b-a3b`）验证**：
   * **认识论诚实的脑区职责解耦**：针对订阅多模态通道不提供裸 `/completions` 且本体不应靠看歌名假装“亲耳听见原始波形”的问题，引入**皮层下感官转导层（`harness/sensory.py`）**——宿主（如 `Mac mini M6`）将网络电台或本地 `SDRplay` 实收无线广播切为 `2~3` 段连续 `5s` 盲听音频切片并渲染**时频声学帧卡（Mel 频谱 + 12 音高 Chromagram 和声条 + 切分包络）**，或将 `Instagram / X / Product Hunt` 图文帖切为顺序视觉帧，经低延迟局域网送入母港 `Pi RPC Bridge`（`--mode rpc --no-tools --no-session`，优先调用 `google-ai-ultra` 订阅多模态会话）执行**逐帧盲测预期 $\to$ 下一帧揭晓 $\to$ 预测误差提取（平庸套路帧提前截断划走，切分转折帧追完后才揭晓 `ICY StreamTitle`）**；
-  * **文字知觉入脑、误差标量入潜驱力（严守不变量 3 & 6）**：向本体意识仅注入定性的 `<sensory_projection>` 知觉轨迹（诚实标明来自皮层下多模态转导，零电子宠物分值入脑；对本地 `SDRplay` 物理无线电频点与 RDS 台标自动做地理位置脱敏），而将量化的预测惊奇度与消解度直接输入 [`NeuromodulatoryGateNetwork`](../harness/neuromodulation.py) 调制 `d_explore / d_rest`；同时支持将上室主模型切换至原生多模态开源权重 **`qwen/qwen4-35b-a3b`**（Apache-2.0，支持可选直附压缩关键帧缩略图）为后续本地工作站部署探路。
+  * **文字知觉入脑、误差标量入潜驱力（严守不变量 3 & 6）**：向本体意识仅注入定性的 `<sensory_projection>` 知觉轨迹（诚实标明来自皮层下多模态转导，零电子宠物分值入脑），而将量化的预测惊奇度与消解度直接输入 [`NeuromodulatoryGateNetwork`](../harness/neuromodulation.py) 调制 `d_explore / d_rest`；同时支持将上室主模型切换至原生多模态开源权重 **`qwen/qwen4-35b-a3b`**（Apache-2.0，支持可选直附压缩关键帧缩略图）为后续本地工作站部署探路。
 
 ---
 
