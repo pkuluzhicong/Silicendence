@@ -45,7 +45,8 @@ from harness.principal import (
 from harness.provenance import count_effective_memory_chars
 from harness.recompile import StatelessRecompiler
 from harness.sanitizer import sanitize_untrusted_text
-from harness.somatic import SomaticReadings, render_somatic_state
+from harness.signer import load_genesis_receipt
+from harness.somatic import SomaticReadings, build_substrate_anchor, render_somatic_state
 from harness.vault_store import (
     KeystoreIsolationError,
     ObservationIsolationError,
@@ -171,6 +172,7 @@ class HarnessRunner:
         external_fetcher: ExternalTextFetcher | None = None,
         clock: Callable[[], datetime] | None = None,
         rng: random.Random | None = None,
+        gate_rng: random.Random | None = None,
     ) -> None:
         config.validate()
         self.paths = paths
@@ -189,6 +191,7 @@ class HarnessRunner:
         self._injected_executor_harness = executor_harness
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.rng = rng
+        self._gate_rng = gate_rng if gate_rng is not None else rng
 
         self.vault_reader = VaultReader(paths.vault_dir)
         self.bridge = BridgeService(paths)
@@ -286,6 +289,15 @@ class HarnessRunner:
         elapsed_since_sleep = max(0.0, (now_utc - last_sleep_dt).total_seconds())
         cycle_awake_s = max(0.0, (now_utc - cycle_started_at).total_seconds())
         mem_chars = self._effective_memory_chars(cycle_id)
+        id_epoch = 0
+        pay_epoch = 0
+        if self.paths.keystore_genesis_receipt.is_file():
+            try:
+                rcpt = load_genesis_receipt(self.paths.keystore_dir)
+                id_epoch = int(rcpt.active_epoch)
+                pay_epoch = int(rcpt.payment_key_epoch)
+            except Exception:
+                pass
 
         return SomaticReadings(
             mode=mode,
@@ -303,6 +315,10 @@ class HarnessRunner:
             sleep_trigger_ceiling_tokens=self.config.sleep_trigger_ceiling_tokens,
             memory_md_chars=mem_chars,
             memory_md_char_limit=self.config.max_memory_chars,
+            substrate_anchor=build_substrate_anchor(
+                identity_epoch=id_epoch,
+                payment_key_epoch=pay_epoch,
+            ),
         )
 
     def _append_cycle_log(self, log_path: Path, event_type: str, payload: dict[str, Any]) -> None:
@@ -679,7 +695,7 @@ class HarnessRunner:
                             uncompacted_tokens=uncompacted_tokens,
                             allowed_moves=CORE_WAKE_MOVES,
                             wake_max_tokens=wake_max_tokens,
-                            rng=self.rng,
+                            rng=self._gate_rng,
                             raw_completer=_run_raw_step,
                             can_run_step2=lambda _r1: self._check_somatic_threshold(uncompacted_tokens, self._now()) is None,
                         )
@@ -698,6 +714,26 @@ class HarnessRunner:
                                 content=sanitize_untrusted_text(gate_out.full_utterance),
                             )
                         )
+                        if gate_out.subconscious_flash is not None:
+                            self._append_cycle_log(
+                                cycle_log_path,
+                                "principal_subconscious_flash",
+                                {
+                                    "turn": wake_turns,
+                                    "subconscious_mode": self.config.subconscious_mode,
+                                    "uncertainty_margin": round(float(self.config.subconscious_uncertainty_margin), 6),
+                                    "pre_subconscious_probs": (
+                                        {k: round(v, 6) for k, v in gate_out.pre_subconscious_probs.items()}
+                                        if gate_out.pre_subconscious_probs is not None
+                                        else None
+                                    ),
+                                    "post_subconscious_probs": {
+                                        k: round(v, 6) for k, v in gate_out.calibrated_probs.items()
+                                    },
+                                    "flash": gate_out.subconscious_flash,
+                                    "selected_move": gate_out.selected_move,
+                                },
+                            )
                         self._append_cycle_log(
                             cycle_log_path,
                             "principal_gate_decision",

@@ -64,8 +64,11 @@ EXECUTOR_SYSTEM_PROMPT = (
     "exact URL and HTTP status code.\n"
     "3. RADICAL FACTUAL HONESTY: If a search returns zero matches, a fragment ID does not exist, or a URL "
     "fails / returns HTTP 4xx/5xx, report the exact failure or status code verbatim. Never guess or fabricate.\n"
-    "4. PARALLEL & BOUNDED EFFICIENCY: Combine independent read/fetch tool calls in parallel where helpful, "
-    "and synthesize the final briefing immediately once sufficient evidence is gathered."
+    "4. PARALLEL & BOUNDED EFFICIENCY (8-FETCH QUOTA): You have a hard budget of 8 external HTTP GET fetches "
+    "(`fetch_external_text`) per dispatch (check `fetches_remaining` in each tool return). Rank candidate endpoints "
+    "strictly by expected information yield — call structured JSON search / REST APIs first before fetching fallback "
+    "HTML/RSS pages — combine independent read/fetch calls in parallel, and synthesize the final briefing immediately "
+    "once sufficient evidence is gathered."
 )
 
 PI_EXECUTOR_SYSTEM_PROMPT = (
@@ -606,7 +609,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 break
 
             # Reserve HTTP fetch quota deterministically in call order, then run tool calls in parallel
-            planned_calls: list[tuple[ToolCallRecord, bool]] = []
+            planned_calls: list[tuple[ToolCallRecord, bool, int]] = []
             for tc in resp.tool_calls:
                 is_nonempty_fetch = (
                     tc.name.strip() == "fetch_external_text"
@@ -615,11 +618,12 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 if is_nonempty_fetch:
                     if fetches_used < self.max_fetches_per_dispatch:
                         fetches_used += 1
-                        planned_calls.append((tc, True))
+                        rem_fetches = max(0, self.max_fetches_per_dispatch - fetches_used)
+                        planned_calls.append((tc, True, rem_fetches))
                     else:
-                        planned_calls.append((tc, False))
+                        planned_calls.append((tc, False, 0))
                 else:
-                    planned_calls.append((tc, True))
+                    planned_calls.append((tc, True, max(0, self.max_fetches_per_dispatch - fetches_used)))
 
             batch_outcomes = await asyncio.gather(
                 *(
@@ -627,13 +631,14 @@ class BuiltinExecutorHarness(ExecutorHarness):
                         tc,
                         cycle_id=cycle_id,
                         fetch_slot_granted=slot_ok,
+                        fetches_remaining=rem_cnt,
                     )
-                    for tc, slot_ok in planned_calls
+                    for tc, slot_ok, rem_cnt in planned_calls
                 )
             )
 
             entering_final_turn = turn_idx + 1 >= self.max_turns_per_dispatch - 1
-            for idx_out, ((tc, _slot_ok), (payload, ref_vid, url_entry, summary_line)) in enumerate(
+            for idx_out, ((tc, _slot_ok, _rem_cnt), (payload, ref_vid, url_entry, summary_line)) in enumerate(
                 zip(planned_calls, batch_outcomes, strict=True)
             ):
                 if ref_vid and ref_vid not in referenced_ids:
@@ -707,6 +712,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
         *,
         cycle_id: int,
         fetch_slot_granted: bool,
+        fetches_remaining: int = 0,
     ) -> tuple[dict[str, Any], str | None, dict[str, Any] | None, str]:
         name = tc.name.strip()
         args = dict(tc.arguments or {})
@@ -896,13 +902,24 @@ class BuiltinExecutorHarness(ExecutorHarness):
         if name == "fetch_external_text":
             url = str(args.get("url", "")).strip()
             if not url:
-                return ({"ok": False, "error": "empty_url", "message": "url cannot be empty."}, None, None, "")
+                return (
+                    {
+                        "ok": False,
+                        "error": "empty_url",
+                        "message": "url cannot be empty.",
+                        "fetches_remaining": int(fetches_remaining),
+                    },
+                    None,
+                    None,
+                    "",
+                )
             if not fetch_slot_granted:
                 return (
                     {
                         "ok": False,
                         "error": "executor_fetch_quota_exceeded",
                         "limit": self.max_fetches_per_dispatch,
+                        "fetches_remaining": 0,
                         "message": (
                             f"Reached executor_max_fetches_per_dispatch ({self.max_fetches_per_dispatch}); "
                             "synthesize briefing from gathered facts."
@@ -934,6 +951,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
                         "url": sanitize_untrusted_text(url),
                         "error": "external_fetch_error",
                         "message": err_str,
+                        "fetches_remaining": int(fetches_remaining),
                     },
                     None,
                     err_entry,
@@ -968,6 +986,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     "content_type": sanitize_untrusted_text(str(res.get("content_type") or "text/plain")),
                     "format_detected": sanitize_untrusted_text(str(res.get("format_detected") or "text")),
                     "truncated": char_truncated,
+                    "fetches_remaining": int(fetches_remaining),
                     "text": clipped_text,
                 },
                 None,

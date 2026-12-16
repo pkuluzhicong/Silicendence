@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
+import concurrent.futures
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import json
@@ -30,6 +31,7 @@ from harness.config import (
     VALID_EXECUTOR_REASONING_MODES,
     VALID_PAYMENT_RAILS,
     VALID_PRINCIPAL_INFERENCE_MODES,
+    VALID_SUBCONSCIOUS_MODES,
     DataPaths,
     HarnessConfig,
     build_waystation_model_spec,
@@ -104,7 +106,7 @@ from harness.signer import (
     rotate_payment_key_only,
     sign_detached_payload,
 )
-from harness.somatic import SomaticReadings, format_human_duration, render_somatic_state
+from harness.somatic import SomaticReadings, build_substrate_anchor, format_human_duration, render_somatic_state
 from harness.x402 import (
     USDC_ATOMIC_PER_UNIT,
     USDCRefundVoucherBundle,
@@ -138,7 +140,12 @@ from harness.vault_store import (
     resolve_strict_vault_child,
 )
 from traveler.beacon import DEFAULT_CLOUDFLARE_DOH_URL, BeaconPollOutcome, BeaconPoller
-from traveler.genesis import roll_genesis_temperament, seed_traveler_genesis_pack
+from traveler.genesis import (
+    OPEN_WORLD_COMPASS_V2_SUPPLEMENT_TITLE,
+    render_open_world_feed_compass,
+    roll_genesis_temperament,
+    seed_traveler_genesis_pack,
+)
 from traveler.home import (
     COLD_SEED_RECOVERY_VERSION,
     HomePortError,
@@ -489,10 +496,11 @@ class TravelerRuntimeState:
     archived_at_utc: str | None = None
     working_memory: PrincipalWorkingMemory = field(default_factory=PrincipalWorkingMemory)
 
-    # Iteration A4: Port-of-call multi-leg bounds & degraded expedition health tracking
+    # Iteration A4/A5: Port-of-call multi-leg bounds, Safe refund target override & degraded health tracking
     voyage_leg: int = 1
     active_max_cycles: int | None = None
     active_return_deadline_utc: str | None = None
+    active_refund_address: str | None = None
     pending_relaunch_notice: dict[str, Any] | None = None
     consecutive_degraded_cycles: int = 0
     last_degraded_summary: str | None = None
@@ -503,8 +511,12 @@ class TravelerRuntimeState:
         raw_in_prog = raw.get("in_progress_cycle_id")
         raw_act_max = raw.get("active_max_cycles")
         raw_act_dl = raw.get("active_return_deadline_utc")
+        raw_act_ref = raw.get("active_refund_address")
         raw_relaunch_notice = raw.get("pending_relaunch_notice")
         raw_deg_sum = raw.get("last_degraded_summary")
+        clean_act_ref: str | None = None
+        if raw_act_ref is not None and str(raw_act_ref).strip():
+            clean_act_ref = normalize_evm_checksum_address(str(raw_act_ref).strip(), field_label="active_refund_address")
         return cls(
             mode=str(raw.get("mode", "SLEEP")),
             cycle_id=int(raw.get("cycle_id", 0)),
@@ -538,6 +550,7 @@ class TravelerRuntimeState:
             active_return_deadline_utc=(
                 str(raw_act_dl).strip() if (raw_act_dl is not None and str(raw_act_dl).strip()) else None
             ),
+            active_refund_address=clean_act_ref,
             pending_relaunch_notice=dict(raw_relaunch_notice) if isinstance(raw_relaunch_notice, dict) else None,
             consecutive_degraded_cycles=max(0, int(raw.get("consecutive_degraded_cycles", 0) or 0)),
             last_degraded_summary=(
@@ -1756,6 +1769,15 @@ class TravelerToolGateway:
         )
 
 
+def _run_coro_sync(coro: Any) -> Any:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
 def initialize_traveler_data_dir(
     paths: DataPaths,
     *,
@@ -1770,6 +1792,9 @@ def initialize_traveler_data_dir(
     parent_refund_address: str | None = None,
     deadman_grace_s: int = 1800,
     home_dir: Path | str | None = None,
+    auto_fund_usdc: float | None = None,
+    auto_fund_rpc_url: str | None = None,
+    auto_fund_rpc_transport: httpx.AsyncBaseTransport | None = None,
     min_sleep_duration_s: int | None = None,
     max_sleep_duration_s: int | None = None,
     beacon_watch_interval_s: int | None = None,
@@ -1789,6 +1814,7 @@ def initialize_traveler_data_dir(
     executor_backend: str | None = None,
     executor_reasoning_mode: str | None = None,
     principal_inference_mode: str | None = None,
+    subconscious_mode: str | None = None,
     awakening_stance: str | None = None,
     initial_wakeup_utc: str | None = None,
     seed_genesis_pack: bool = True,
@@ -1805,14 +1831,23 @@ def initialize_traveler_data_dir(
     subprocess_runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
 ) -> tuple[TravelerCharter, GenesisReceipt, dict[str, str]]:
     """Initialize Traveler `$SILICENDENCE_DATA_DIR`, mint dual-entropy genesis keypair in `keystore/`, and lock Charter."""
+    resolved_home_dir: Path | None = None
     if home_dir is not None and str(home_dir).strip():
-        _ = resolve_home_dir(home_dir, data_dir=paths.root)
+        resolved_home_dir = resolve_home_dir(home_dir, data_dir=paths.root)
+    if auto_fund_usdc is not None and float(auto_fund_usdc) > 0.0 and resolved_home_dir is None:
+        raise ValueError("`--auto-fund-usdc` requires `--home-dir` so Mother-Port can verify the deadman capsule first.")
 
-    clean_refund_addr = (
-        normalize_evm_checksum_address(parent_refund_address, field_label="parent_refund_address")
-        if (parent_refund_address is not None and str(parent_refund_address).strip())
-        else ""
-    )
+    if parent_refund_address is not None and str(parent_refund_address).strip():
+        clean_refund_addr = normalize_evm_checksum_address(parent_refund_address, field_label="parent_refund_address")
+    elif resolved_home_dir is not None:
+        treasury_refund = HomePortManager(resolved_home_dir, data_dir=paths.root).default_refund_target_address()
+        clean_refund_addr = (
+            normalize_evm_checksum_address(treasury_refund, field_label="parent_refund_address")
+            if treasury_refund
+            else ""
+        )
+    else:
+        clean_refund_addr = ""
     if int(deadman_grace_s) < 60:
         raise ValueError(f"deadman_grace_s must be >= 60 seconds (got {deadman_grace_s})")
 
@@ -2059,6 +2094,17 @@ def initialize_traveler_data_dir(
             )
         if base_cfg.principal_inference_mode != clean_p_mode:
             base_cfg = replace(base_cfg, principal_inference_mode=clean_p_mode)
+            if paths.config_file.is_file():
+                update_preplaced_config_creed = True
+
+    if subconscious_mode and subconscious_mode.strip():
+        clean_sub_mode = subconscious_mode.strip().lower()
+        if clean_sub_mode not in VALID_SUBCONSCIOUS_MODES:
+            raise ValueError(
+                f"subconscious_mode must be one of {sorted(VALID_SUBCONSCIOUS_MODES)} (got {subconscious_mode!r})"
+            )
+        if base_cfg.subconscious_mode != clean_sub_mode:
+            base_cfg = replace(base_cfg, subconscious_mode=clean_sub_mode)
             if paths.config_file.is_file():
                 update_preplaced_config_creed = True
 
@@ -2329,14 +2375,28 @@ def initialize_traveler_data_dir(
     init_info["cold_seed_path"] = str(cold_seed_path)
     init_info["cold_seed_recovery_path"] = str(rec_target)
 
-    if home_dir is not None and str(home_dir).strip():
-        home_mgr = HomePortManager(home_dir, data_dir=paths.root)
+    if resolved_home_dir is not None:
+        home_mgr = HomePortManager(resolved_home_dir, data_dir=paths.root)
         home_rec_path = home_mgr.archive_traveler_recovery_capsule(
             traveler_id=charter.traveler_id,
             genesis_pubkey=charter.genesis_pubkey,
             recovery_capsule=recovery_capsule,
         )
         init_info["home_recovery_path"] = str(home_rec_path)
+        if auto_fund_usdc is not None and float(auto_fund_usdc) > 0.0:
+            fund_res = _run_coro_sync(
+                home_mgr.fund_traveler(
+                    traveler_id=charter.traveler_id,
+                    amount_usdc=float(auto_fund_usdc),
+                    expected_wallet_address=genesis_receipt.payment_wallet_address,
+                    expected_voyage_leg=1,
+                    rpc_url=auto_fund_rpc_url,
+                    broadcast=True,
+                    now_unix=int(now_dt.timestamp()),
+                    rpc_transport=auto_fund_rpc_transport,
+                )
+            )
+            init_info["auto_fund"] = fund_res.to_dict()  # type: ignore[assignment]
 
     return charter, genesis_receipt, init_info
 
@@ -2406,6 +2466,12 @@ def _format_relaunch_interrupt_detail(notice: dict[str, Any], *, next_cycle_id: 
             f"- Mother-Port Shore Refit Note in read-only `vault/`: `[v:{shore_id}]` "
             f"(source_type='voyage_log', tags=['shore_note', 'leg_{new_leg}'])."
         )
+    compass_supp_id = str(notice.get("compass_supplement_fragment_id") or "").strip()
+    if compass_supp_id:
+        lines.append(
+            f"- Open-World Feed Compass v2 (Section E JSON Search Supplement) sealed in read-only `vault/`: "
+            f"`[v:{compass_supp_id}]` (`source_type='doc'`, tags=['compass', 'feeds', 'json_search'])."
+        )
     if upgrade_sum:
         lines.append(f"- Shore Refit & Upgrade Summary: {upgrade_sum}")
     lines.append(
@@ -2421,9 +2487,14 @@ def relaunch_traveler(
     from_bundle: Path | str | None = None,
     expected_genesis_pubkey: str | None = None,
     home_dir: Path | str | None = None,
+    parent_refund_address: str | None = None,
+    auto_fund_usdc: float | None = None,
+    auto_fund_rpc_url: str | None = None,
+    auto_fund_rpc_transport: httpx.AsyncBaseTransport | None = None,
     shore_note: str | None = None,
     shore_note_file: Path | str | None = None,
     upgrade_summary: str | None = None,
+    upgrade_compass: bool = False,
     add_cycles: int | None = 10,
     max_cycles: int | None = None,
     return_deadline_utc: str | None = None,
@@ -2432,6 +2503,7 @@ def relaunch_traveler(
     min_sleep_duration_s: int | None = None,
     max_sleep_duration_s: int | None = None,
     executor_reasoning_mode: str | None = None,
+    subconscious_mode: str | None = None,
     external_fetch_max_bytes: int | None = None,
     beacon_watch_interval_s: int | None = None,
     max_consecutive_degraded_cycles: int | None = None,
@@ -2466,6 +2538,8 @@ def relaunch_traveler(
     resolved_home_dir: Path | None = None
     if home_dir is not None and str(home_dir).strip():
         resolved_home_dir = resolve_home_dir(home_dir, data_dir=paths.root)
+    if auto_fund_usdc is not None and float(auto_fund_usdc) > 0.0 and resolved_home_dir is None:
+        raise ValueError("`--auto-fund-usdc` requires `--home-dir` so Mother-Port can verify the deadman capsule first.")
 
     if shore_note and shore_note_file:
         raise ValueError("Specify at most one of `shore_note` (`--shore-note`) or `shore_note_file` (`--shore-note-file`).")
@@ -2627,12 +2701,24 @@ def relaunch_traveler(
             )
         cfg = replace(cfg, executor_reasoning_mode=clean_exec_r)
         cfg_changed = True
+    if subconscious_mode is not None and str(subconscious_mode).strip():
+        clean_sub_m = str(subconscious_mode).strip().lower()
+        if clean_sub_m not in VALID_SUBCONSCIOUS_MODES:
+            raise ValueError(
+                f"subconscious_mode must be one of {sorted(VALID_SUBCONSCIOUS_MODES)} (got {subconscious_mode!r})"
+            )
+        cfg = replace(cfg, subconscious_mode=clean_sub_m)
+        cfg_changed = True
     if external_fetch_max_bytes is not None:
         cfg = replace(cfg, external_fetch_max_bytes=int(external_fetch_max_bytes))
         cfg_changed = True
     elif cfg.external_fetch_max_bytes == 65536:
         # Auto-upgrade pre-A3 legacy 64 KiB stream cap to A3 384 KiB retinal stream cap upon port-of-call refit
         cfg = replace(cfg, external_fetch_max_bytes=393216)
+        cfg_changed = True
+    if cfg.executor_max_fetches_per_dispatch == 6:
+        # Auto-upgrade pre-A5 legacy 6-fetch dispatch quota to A5 8-fetch quota upon port-of-call refit
+        cfg = replace(cfg, executor_max_fetches_per_dispatch=8)
         cfg_changed = True
     if cfg.primary_model.provider == "waystation_openai" and cfg.primary_model.max_output_tokens < 4096:
         # Auto-upgrade pre-PR#30 legacy 2048 primary output cap to 4096 for Waystation post-paid SLEEP/HOMING
@@ -2737,6 +2823,32 @@ def relaunch_traveler(
             now=now_dt,
         )
 
+    compass_supp_meta: VaultFragmentMeta | None = None
+    compass_supp_created = False
+    if upgrade_compass:
+        has_section_e = False
+        for existing_entry in vault_reader.list_index():
+            low_tags = {t.strip().lower() for t in (existing_entry.tags or [])}
+            if "compass" in low_tags or "feeds" in low_tags or "信源罗盘" in existing_entry.title or "compass" in existing_entry.title.lower():
+                existing_frag = vault_reader.read_fragment(existing_entry.id)
+                if "## E." in existing_frag.body or "api.openalex.org/works" in existing_frag.body:
+                    has_section_e = True
+                    if existing_entry.title == OPEN_WORLD_COMPASS_V2_SUPPLEMENT_TITLE:
+                        compass_supp_meta = existing_entry
+                    break
+        if not has_section_e:
+            compass_v2_md = render_open_world_feed_compass()
+            if not compass_v2_md.endswith("\n"):
+                compass_v2_md += "\n"
+            compass_supp_meta, compass_supp_created = ingester.ingest_text(
+                compass_v2_md,
+                title=OPEN_WORLD_COMPASS_V2_SUPPLEMENT_TITLE,
+                source_type="doc",
+                tags=["compass", "feeds", "json_search"],
+                authored_at=now_iso,
+                now=now_dt,
+            )
+
     after_vault_ids = [e.id for e in vault_reader.list_index()]
     if after_vault_ids[: len(prior_vault_ids)] != prior_vault_ids:
         raise VaultError("Vault immutability violation: prior vault fragment IDs changed during relaunch.")
@@ -2769,15 +2881,29 @@ def relaunch_traveler(
     if not eff_upgrade_summary and raw_shore_text.strip():
         eff_upgrade_summary = _clean_verbose_inline(raw_shore_text, max_len=260)
 
+    if parent_refund_address is not None and str(parent_refund_address).strip():
+        eff_refund_address = normalize_evm_checksum_address(parent_refund_address, field_label="parent_refund_address")
+    elif resolved_home_dir is not None:
+        treasury_refund = HomePortManager(resolved_home_dir, data_dir=paths.root).default_refund_target_address()
+        eff_refund_address = (
+            normalize_evm_checksum_address(treasury_refund, field_label="parent_refund_address")
+            if treasury_refund
+            else (state.active_refund_address or charter.parent_refund_address)
+        )
+    else:
+        eff_refund_address = state.active_refund_address or charter.parent_refund_address
+
     relaunch_notice: dict[str, Any] = {
         "voyage_leg": new_leg,
         "previous_leg": old_leg,
         "resumed_from_cycle_id": state.cycle_id,
         "homecoming_fragment_id": homecoming_frag_meta.id if homecoming_frag_meta is not None else None,
         "shore_note_fragment_id": shore_frag_meta.id if shore_frag_meta is not None else None,
+        "compass_supplement_fragment_id": compass_supp_meta.id if compass_supp_meta is not None else None,
         "upgrade_summary": eff_upgrade_summary or f"Port-of-call refit completed for Voyage Leg {new_leg}.",
         "active_max_cycles": eff_max_cycles,
         "active_return_deadline_utc": eff_deadline_utc,
+        "active_refund_address": eff_refund_address or None,
         "previous_payment_wallet_address": previous_wallet,
         "payment_wallet_address": updated_receipt.payment_wallet_address,
         "payment_key_epoch": updated_receipt.payment_key_epoch,
@@ -2789,6 +2915,7 @@ def relaunch_traveler(
     state.voyage_leg = new_leg
     state.active_max_cycles = eff_max_cycles
     state.active_return_deadline_utc = eff_deadline_utc
+    state.active_refund_address = eff_refund_address if eff_refund_address else None
     state.pending_relaunch_notice = relaunch_notice
     state.homing_reason = None
     state.archived_at_utc = None
@@ -2861,12 +2988,12 @@ def relaunch_traveler(
         )
 
     deadman_bundle: USDCRefundVoucherBundle | None = None
-    if charter.parent_refund_address:
+    if eff_refund_address:
         deadline_unix = int(parse_utc_iso(eff_deadline_utc).timestamp())
         _, chain_id = normalize_x402_network(cfg.x402_network)
         deadman_bundle = build_usdc_refund_voucher_bundle(
             paths.keystore_dir,
-            parent_refund_address=charter.parent_refund_address,
+            parent_refund_address=eff_refund_address,
             mode="deadman_timelock",
             deadline_unix=deadline_unix,
             deadman_grace_s=charter.deadman_grace_s,
@@ -2906,6 +3033,7 @@ def relaunch_traveler(
     rec_tmp.replace(rec_target)
 
     home_recovery_path_str: str | None = None
+    auto_fund_dict: dict[str, Any] | None = None
     if resolved_home_dir is not None:
         home_mgr = HomePortManager(resolved_home_dir, data_dir=paths.root)
         home_rec_path = home_mgr.archive_traveler_recovery_capsule(
@@ -2914,6 +3042,20 @@ def relaunch_traveler(
             recovery_capsule=recovery_capsule,
         )
         home_recovery_path_str = str(home_rec_path)
+        if auto_fund_usdc is not None and float(auto_fund_usdc) > 0.0:
+            fund_res = _run_coro_sync(
+                home_mgr.fund_traveler(
+                    traveler_id=charter.traveler_id,
+                    amount_usdc=float(auto_fund_usdc),
+                    expected_wallet_address=updated_receipt.payment_wallet_address,
+                    expected_voyage_leg=new_leg,
+                    rpc_url=auto_fund_rpc_url,
+                    broadcast=True,
+                    now_unix=int(now_dt.timestamp()),
+                    rpc_transport=auto_fund_rpc_transport,
+                )
+            )
+            auto_fund_dict = fund_res.to_dict()
 
     # Hard Invariant: `traveler_charter.json` must remain 100% byte-identical
     if paths.traveler_charter_json.read_bytes() != charter_bytes_before:
@@ -2928,6 +3070,7 @@ def relaunch_traveler(
         "resumed_from_cycle_id": state.cycle_id,
         "active_max_cycles": eff_max_cycles,
         "active_return_deadline_utc": eff_deadline_utc,
+        "active_refund_address": eff_refund_address or None,
         "next_wakeup_at": wake_iso,
         "beacon_watch_interval_s": rt_cfg.beacon_watch_interval_s,
         "genesis_pubkey": updated_receipt.genesis_pubkey,
@@ -2944,6 +3087,8 @@ def relaunch_traveler(
         "homecoming_fragment_created": homecoming_frag_created,
         "shore_note_fragment_id": shore_frag_meta.id if shore_frag_meta is not None else None,
         "shore_note_fragment_created": shore_frag_created,
+        "compass_supplement_fragment_id": compass_supp_meta.id if compass_supp_meta is not None else None,
+        "compass_supplement_fragment_created": compass_supp_created,
         "prior_vault_fragment_ids": prior_vault_ids,
         "total_vault_fragments": len(vault_entries),
         "cold_seed_id": seed_id,
@@ -2951,6 +3096,7 @@ def relaunch_traveler(
         "cold_seed_recovery_path": str(rec_target),
         "home_recovery_path": home_recovery_path_str,
         "deadman_voucher_count": len(deadman_bundle.binary_vouchers) if deadman_bundle is not None else 0,
+        "auto_fund": auto_fund_dict,
         "head_commit": head_sha,
         "genesis_receipt": updated_receipt.to_sanitized_dict(),
     }
@@ -3058,6 +3204,7 @@ class TravelerRunner:
         clock: Callable[[], datetime] | None = None,
         sleep_hook: Callable[[float], Awaitable[None]] | None = None,
         rng: random.Random | None = None,
+        gate_rng: random.Random | None = None,
         verbose: bool = False,
         verbose_stream: Any | None = None,
         event_callback: Callable[[str, str, dict[str, Any]], None] | None = None,
@@ -3089,6 +3236,7 @@ class TravelerRunner:
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.sleep_hook = sleep_hook
         self.rng = rng
+        self._gate_rng = gate_rng if gate_rng is not None else rng
         self.dropoff_transport = dropoff_transport
         self.rpc_transport = rpc_transport
         self._active_cycle_id: int = 0
@@ -3412,6 +3560,14 @@ class TravelerRunner:
             return str(state.active_return_deadline_utc).strip()
         return self.charter.return_deadline_utc
 
+    def _effective_refund_address(self, state: TravelerRuntimeState) -> str:
+        if state.active_refund_address and str(state.active_refund_address).strip():
+            return normalize_evm_checksum_address(
+                str(state.active_refund_address).strip(),
+                field_label="active_refund_address",
+            )
+        return self.charter.parent_refund_address
+
     def _recover_uncommitted_crash_if_needed(self, state: TravelerRuntimeState) -> None:
         clean_resting_modes = ("SLEEP", "TORPOR", "ARCHIVED")
         unclean = state.mode not in clean_resting_modes or state.in_progress_cycle_id is not None
@@ -3452,6 +3608,13 @@ class TravelerRunner:
             if "active_return_deadline_utc" in head_raw:
                 raw_dl = head_raw.get("active_return_deadline_utc")
                 state.active_return_deadline_utc = str(raw_dl).strip() if raw_dl else None
+            if "active_refund_address" in head_raw:
+                raw_ref = head_raw.get("active_refund_address")
+                state.active_refund_address = (
+                    normalize_evm_checksum_address(str(raw_ref).strip(), field_label="active_refund_address")
+                    if raw_ref and str(raw_ref).strip()
+                    else None
+                )
             if "pending_relaunch_notice" in head_raw:
                 raw_rn = head_raw.get("pending_relaunch_notice")
                 state.pending_relaunch_notice = dict(raw_rn) if isinstance(raw_rn, dict) else None
@@ -3490,6 +3653,15 @@ class TravelerRunner:
         eff_max_cycles = self._effective_max_cycles(state)
         eff_deadline = self._effective_return_deadline_utc(state)
         leg_no = max(1, int(state.voyage_leg))
+        id_epoch = 0
+        pay_epoch = 0
+        if self.paths.keystore_genesis_receipt.is_file():
+            try:
+                rcpt = load_genesis_receipt(self.paths.keystore_dir)
+                id_epoch = int(rcpt.active_epoch)
+                pay_epoch = int(rcpt.payment_key_epoch)
+            except Exception:
+                pass
         return SomaticReadings(
             mode=mode,
             now_utc=now_utc,
@@ -3509,6 +3681,10 @@ class TravelerRunner:
             preferred_daily_wake_utc=self.runtime_config.preferred_daily_wake_utc,
             sleep_bounds_s=(int(self.config.min_sleep_duration_s), int(self.config.max_sleep_duration_s)),
             expedition_progress=f"leg {leg_no} | cycle {int(cycle_id)}/{eff_max_cycles} | deadline {eff_deadline}",
+            substrate_anchor=build_substrate_anchor(
+                identity_epoch=id_epoch,
+                payment_key_epoch=pay_epoch,
+            ),
         )
 
     @staticmethod
@@ -4337,7 +4513,7 @@ class TravelerRunner:
                             uncompacted_tokens=uncompacted_tokens,
                             allowed_moves=TRAVELER_WAKE_MOVES,
                             wake_max_tokens=wake_max_tokens,
-                            rng=self.rng,
+                            rng=self._gate_rng,
                             raw_completer=_run_traveler_raw_step,
                             can_run_step2=_can_run_traveler_step2,
                         )
@@ -4368,6 +4544,39 @@ class TravelerRunner:
                                 content=sanitize_untrusted_text(gate_out.full_utterance),
                             )
                         )
+                        if gate_out.subconscious_flash is not None:
+                            pre_probs_log = (
+                                {k: round(v, 6) for k, v in gate_out.pre_subconscious_probs.items()}
+                                if gate_out.pre_subconscious_probs is not None
+                                else None
+                            )
+                            post_probs_log = {k: round(v, 6) for k, v in gate_out.calibrated_probs.items()}
+                            self._append_cycle_log(
+                                cycle_log_path,
+                                "principal_subconscious_flash",
+                                {
+                                    "turn": wake_turns,
+                                    "subconscious_mode": self.config.subconscious_mode,
+                                    "uncertainty_margin": round(float(self.config.subconscious_uncertainty_margin), 6),
+                                    "pre_subconscious_probs": pre_probs_log,
+                                    "post_subconscious_probs": post_probs_log,
+                                    "flash": gate_out.subconscious_flash,
+                                    "selected_move": gate_out.selected_move,
+                                },
+                            )
+                            self._emit_verbose(
+                                "SUBCONSCIOUS",
+                                (
+                                    f"turn={wake_turns} mode={self.config.subconscious_mode} "
+                                    f"pre_probs={pre_probs_log} -> flash={gate_out.subconscious_flash!r} "
+                                    f"-> post_probs={post_probs_log} selected_move={gate_out.selected_move}"
+                                ),
+                                {
+                                    "turn": wake_turns,
+                                    "flash": gate_out.subconscious_flash,
+                                    "selected_move": gate_out.selected_move,
+                                },
+                            )
                         self._append_cycle_log(
                             cycle_log_path,
                             "principal_gate_decision",
@@ -5900,7 +6109,8 @@ class TravelerRunner:
 
         usdc_refund_bundle_dict: dict[str, Any] | None = None
         refund_verbose_summary = "disabled (no parent_refund_address)"
-        if self.charter.parent_refund_address:
+        eff_refund_target = self._effective_refund_address(state)
+        if eff_refund_target:
             local_remaining_atomic = max(
                 0,
                 int(round(max(0.0, float(self.ledger.state.balance_usd)) * USDC_ATOMIC_PER_UNIT)),
@@ -5927,7 +6137,7 @@ class TravelerRunner:
             _, chain_id = normalize_x402_network(self.config.x402_network)
             immediate_refund_bundle = build_usdc_refund_voucher_bundle(
                 self.paths.keystore_dir,
-                parent_refund_address=self.charter.parent_refund_address,
+                parent_refund_address=eff_refund_target,
                 mode="immediate_homecoming",
                 exact_atomic_amount=remaining_atomic,
                 now_unix=int(archive_dt.timestamp()),
@@ -5942,7 +6152,7 @@ class TravelerRunner:
                 f"mode=immediate_homecoming valid_after=0 exact=${exact_usdc:.6f} ({remaining_atomic} atomic) "
                 f"+ {len(immediate_refund_bundle.binary_vouchers)} binary_tiers "
                 f"(cover=${immediate_refund_bundle.binary_max_cover_atomic / float(USDC_ATOMIC_PER_UNIT):.4f}) "
-                f"-> to={self.charter.parent_refund_address}"
+                f"-> to={eff_refund_target}"
             )
 
         core_bundle = build_unsigned_homecoming_core(
@@ -6541,7 +6751,8 @@ def collect_traveler_status(paths: DataPaths) -> dict[str, Any]:
             "homing_reason": state.homing_reason,
             "homecoming_bundle_path": state.homecoming_bundle_path,
             "archived_at_utc": state.archived_at_utc,
-            "parent_refund_address": charter.parent_refund_address,
+            "parent_refund_address": state.active_refund_address or charter.parent_refund_address,
+            "charter_parent_refund_address": charter.parent_refund_address,
             "deadman_grace_s": charter.deadman_grace_s,
             "cold_seed_recovery_exists": paths.cold_seed_recovery_json.is_file(),
         },

@@ -34,6 +34,11 @@ RESERVED_CHILD_TAGS: tuple[str, ...] = (
     "preferred_daily_wake_utc",
     "sleep_duration_bounds_s",
     "expedition_progress",
+    "substrate_anchor",
+    "host_locus",
+    "identity_epoch",
+    "payment_key_epoch",
+    "ephemeral_disk",
 )
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")

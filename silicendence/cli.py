@@ -56,6 +56,14 @@ from traveler.home import (
     assert_no_forbidden_secret_keys,
     verify_homecoming_bundle,
 )
+from traveler.treasury import (
+    DEFAULT_MAX_DAILY_TOTAL_USDC,
+    DEFAULT_MAX_PER_GRANT_USDC,
+    DEFAULT_SAFE_DAILY_CAP_USDC,
+    DEFAULT_SAFE_RESET_MINUTES,
+    TreasuryError,
+    VALID_TREASURY_MODES,
+)
 from traveler.mail import VALID_MAIL_DRIVERS, MailConfig, MailError
 from traveler.runner import (
     TravelerCharter,
@@ -443,6 +451,134 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit refund plan / broadcast receipt as JSON.",
     )
 
+    h_tr_init_p = home_sub.add_parser(
+        "init-treasury",
+        parents=[home_dir_parent],
+        help=(
+            "Initialize Mother-Port daily-capped treasury (`home_operator_evm.key` 0o600, "
+            "`home_treasury.json`, and `home_treasury_policy.json`)."
+        ),
+    )
+    h_tr_init_p.add_argument(
+        "--chain",
+        default="polygon",
+        choices=["polygon", "base"],
+        help="Official native USDC chain ('polygon' [137] or 'base' [8453]; default: polygon).",
+    )
+    h_tr_init_p.add_argument(
+        "--mode",
+        default="safe_allowance",
+        choices=sorted(VALID_TREASURY_MODES),
+        help="Treasury payout driver mode (default: safe_allowance).",
+    )
+    h_tr_init_p.add_argument("--rpc-url", default=None, help="Optional JSON-RPC endpoint URL override.")
+    h_tr_init_p.add_argument("--safe-address", default=None, help="Optional Safe contract address (`0x...`).")
+    h_tr_init_p.add_argument("--funding-source-address", default=None, help="Optional funding source address (`0x...`).")
+    h_tr_init_p.add_argument("--refund-target-address", default=None, help="Optional default refund target address (`0x...`).")
+    h_tr_init_p.add_argument(
+        "--max-per-grant-usdc",
+        type=float,
+        default=DEFAULT_MAX_PER_GRANT_USDC,
+        help=f"Local max per-grant cap in USDC (default: {DEFAULT_MAX_PER_GRANT_USDC:.2f}).",
+    )
+    h_tr_init_p.add_argument(
+        "--max-daily-total-usdc",
+        type=float,
+        default=DEFAULT_MAX_DAILY_TOTAL_USDC,
+        help=f"Local rolling 24h payout cap in USDC (default: {DEFAULT_MAX_DAILY_TOTAL_USDC:.2f}).",
+    )
+    h_tr_init_p.add_argument(
+        "--rotate-operator-key",
+        action="store_true",
+        help="Rotate `home_operator_evm.key` (archiving old key under `<home-dir>/retired/` with 0o600).",
+    )
+    h_tr_init_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    h_safe_p = home_sub.add_parser(
+        "setup-safe",
+        parents=[home_dir_parent],
+        help=(
+            "Bind or CREATE2-deploy a `1-of-1` Safe v1.4.1 (`SafeL2`) and atomically activate "
+            "`AllowanceModule` v0.1.1 daily USDC cap via `MultiSendCallOnly`."
+        ),
+    )
+    h_safe_p.add_argument("--safe-address", default=None, help="Existing Safe v1.4.1 address (`0x...`) to bind.")
+    h_safe_p.add_argument("--owner-address", default=None, help="Safe Owner EOA address (`0x...`) for CREATE2 deployment/check.")
+    h_safe_p.add_argument("--salt-nonce", type=int, default=0, help="CREATE2 `saltNonce` for new Safe proxy (default: 0).")
+    h_safe_p.add_argument(
+        "--daily-cap-usdc",
+        type=float,
+        default=DEFAULT_SAFE_DAILY_CAP_USDC,
+        help=f"On-chain `AllowanceModule` USDC cap per reset window (default: {DEFAULT_SAFE_DAILY_CAP_USDC:.2f}).",
+    )
+    h_safe_p.add_argument(
+        "--reset-minutes",
+        type=int,
+        default=DEFAULT_SAFE_RESET_MINUTES,
+        help=f"On-chain `AllowanceModule` reset period in minutes (default: {DEFAULT_SAFE_RESET_MINUTES}).",
+    )
+    h_safe_p.add_argument(
+        "--owner-key-env",
+        default=None,
+        help="Temporary env var holding Safe Owner private key for offline EIP-712 SafeTx signing (zero disk residue).",
+    )
+    h_safe_p.add_argument(
+        "--owner-signature",
+        default=None,
+        help="Optional pre-computed 65-byte EIP-712 SafeTx signature hex (`0x...`).",
+    )
+    h_safe_p.add_argument(
+        "--serve-browser-signer",
+        action="store_true",
+        help="Serve ephemeral `127.0.0.1:0` loopback MetaMask / Rabby EIP-712 SafeTx signer page.",
+    )
+    h_safe_p.add_argument("--no-open-browser", action="store_true", help="Do not auto-open browser tab for `--serve-browser-signer`.")
+    h_safe_p.add_argument(
+        "--seed-safe-usdc",
+        type=float,
+        default=0.0,
+        help="Optional initial native USDC amount to transfer from Owner (`--owner-key-env`) into Safe.",
+    )
+    h_safe_p.add_argument(
+        "--seed-operator-gas",
+        type=float,
+        default=0.0,
+        help="Optional initial native POL/ETH Gas amount to transfer from Owner (`--owner-key-env`) to `home_operator_evm`.",
+    )
+    h_safe_p.add_argument("--rpc-url", default=None, help="Optional JSON-RPC endpoint URL override.")
+    h_safe_p.add_argument("--broadcast", action="store_true", help="Broadcast deployment / Safe.execTransaction on-chain.")
+    h_safe_p.add_argument("--dry-run", action="store_true", help="Preview Safe CREATE2 address & MultiSend steps without broadcasting.")
+    h_safe_p.add_argument("--now-unix", type=int, default=None, help="Optional UNIX timestamp override.")
+    h_safe_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    h_tr_stat_p = home_sub.add_parser(
+        "treasury-status",
+        parents=[home_dir_parent],
+        help="Query on-chain Safe USDC balance, `getTokenAllowance` remaining cap, operator Gas, and 24h local spend.",
+    )
+    h_tr_stat_p.add_argument("--rpc-url", default=None, help="Optional JSON-RPC endpoint URL override.")
+    h_tr_stat_p.add_argument("--now-unix", type=int, default=None, help="Optional UNIX timestamp override.")
+    h_tr_stat_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    h_fund_p = home_sub.add_parser(
+        "fund-traveler",
+        parents=[home_dir_parent],
+        help=(
+            "Enforce 4 deterministic Mother-Port payout gates (18 EIP-3009 deadman vouchers -> Safe, "
+            "per-grant/24h quota, write-ahead idempotent ledger, zero-gas `eth_call` preflight) and grant USDC."
+        ),
+    )
+    h_fund_p.add_argument("--traveler-id", required=True, help="Registered Traveler ID under `<home-dir>/travelers/<id>`.")
+    h_fund_p.add_argument("--amount-usdc", type=float, required=True, help="Native USDC grant amount (e.g. 1.50).")
+    h_fund_p.add_argument("--grant-round", type=int, default=1, help="Grant round number within the voyage leg (default: 1).")
+    h_fund_p.add_argument("--expected-wallet", default=None, help="Optional expected Traveler EVM wallet address (`0x...`).")
+    h_fund_p.add_argument("--expected-leg", type=int, default=None, help="Optional expected `voyage_leg` integer.")
+    h_fund_p.add_argument("--rpc-url", default=None, help="Optional JSON-RPC endpoint URL override.")
+    h_fund_p.add_argument("--broadcast", action="store_true", help="Sign with `home_operator_evm.key` and broadcast payout on-chain.")
+    h_fund_p.add_argument("--dry-run", action="store_true", help="Run all 4 deterministic gates & `eth_call` simulation without broadcasting.")
+    h_fund_p.add_argument("--now-unix", type=int, default=None, help="Optional UNIX timestamp override.")
+    h_fund_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
     # 11. silicendence traveler {test-entropy,init,run,rotate-key,status}
     data_dir_parent = argparse.ArgumentParser(add_help=False)
     data_dir_parent.add_argument(
@@ -619,6 +755,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     t_init_p.add_argument(
+        "--subconscious-mode",
+        dest="subconscious_mode",
+        default=None,
+        choices=["off", "gated_uncertainty", "always"],
+        help=(
+            "Ephemeral native User-slot subconscious flash `[闪念]` mode "
+            "('off' | 'gated_uncertainty' | 'always'; default: gated_uncertainty)."
+        ),
+    )
+    t_init_p.add_argument(
         "--awakening-stance",
         dest="awakening_stance",
         default=None,
@@ -681,6 +827,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional Mother-Port directory to auto-register `pk_0` and archive zero-secret `cold_seed_recovery.json`.",
     )
     t_init_p.add_argument(
+        "--auto-fund-usdc",
+        dest="auto_fund_usdc",
+        type=float,
+        default=None,
+        help="Optional native USDC grant automatically disbursed via Mother-Port treasury (`--home-dir` required).",
+    )
+    t_init_p.add_argument(
         "--min-sleep-s",
         dest="min_sleep_s",
         type=int,
@@ -734,6 +887,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional Mother-Port directory to archive regenerated Leg-N `cold_seed_recovery.json`.",
     )
+    t_rel_p.add_argument(
+        "--refund-address",
+        dest="refund_address",
+        default=None,
+        help="Optional updated Mother-Port / Safe treasury EIP-55 refund target (`0x...`) for the new leg (zero charter edits).",
+    )
+    t_rel_p.add_argument(
+        "--auto-fund-usdc",
+        dest="auto_fund_usdc",
+        type=float,
+        default=None,
+        help="Optional native USDC grant automatically disbursed via Mother-Port treasury (`--home-dir` required).",
+    )
+    t_rel_p.add_argument(
+        "--upgrade-compass",
+        action="store_true",
+        help="Seal `Open-World Feed Compass v2 (JSON Search Supplement)` into read-only `vault/` if Section E is absent.",
+    )
     shore_grp = t_rel_p.add_mutually_exclusive_group(required=False)
     shore_grp.add_argument("--shore-note", default=None, help="Optional Mother-Port shore refit note sealed into `vault/`.")
     shore_grp.add_argument("--shore-note-file", default=None, help="Optional path to markdown/text shore refit note.")
@@ -777,6 +948,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         choices=["disabled", "low", "auto"],
         help="Optional lower-chamber Executor System-1 reasoning mode override.",
+    )
+    t_rel_p.add_argument(
+        "--subconscious-mode",
+        dest="subconscious_mode",
+        default=None,
+        choices=["off", "gated_uncertainty", "always"],
+        help="Optional ephemeral subconscious `[闪念]` mode override ('off' | 'gated_uncertainty' | 'always').",
     )
     t_rel_p.add_argument(
         "--beacon-watch-interval-s",
@@ -1762,6 +1940,149 @@ def _cmd_home(args: argparse.Namespace) -> int:
                     )
         return 0
 
+    if args.home_cmd == "init-treasury":
+        out = mgr.init_treasury(
+            chain=args.chain,
+            mode=args.mode,
+            rpc_url=args.rpc_url,
+            safe_address=args.safe_address,
+            funding_source_address=args.funding_source_address,
+            refund_target_address=args.refund_target_address,
+            max_per_grant_usdc=args.max_per_grant_usdc,
+            max_daily_total_usdc=args.max_daily_total_usdc,
+            rotate_operator_key=bool(args.rotate_operator_key),
+        )
+        if args.as_json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            tr = out["treasury"]
+            pol = out["policy"]
+            print(f"Initialized Mother-Port Treasury ({out['home_dir']})")
+            print(f"  Mode / Network    : {tr['mode']} | {tr['network']} (chainId={tr['chain_id']})")
+            print(f"  Native USDC       : {tr['asset_address']}")
+            print(f"  Operator Delegate : {tr['operator_address']} (created={out['operator_key_created']})")
+            if tr.get("safe_address"):
+                print(f"  Safe Treasury     : {tr['safe_address']}")
+            if tr.get("refund_target_address"):
+                print(f"  Refund Target     : {tr['refund_target_address']}")
+            print(
+                f"  Local Policy      : max_per_grant={pol['max_per_grant_usdc']:.2f} USDC | "
+                f"max_daily_total={pol['max_daily_total_usdc']:.2f} USDC | "
+                f"require_deadman={pol['require_verified_deadman_capsule']}"
+            )
+        return 0
+
+    if args.home_cmd == "setup-safe":
+        do_broadcast = bool(args.broadcast) and not bool(args.dry_run)
+        outcome_safe = _run_async(
+            mgr.setup_safe(
+                safe_address=args.safe_address,
+                owner_address=args.owner_address,
+                salt_nonce=args.salt_nonce,
+                daily_cap_usdc=args.daily_cap_usdc,
+                reset_minutes=args.reset_minutes,
+                owner_key_env=args.owner_key_env,
+                owner_signature=args.owner_signature,
+                serve_browser_signer=bool(args.serve_browser_signer),
+                open_browser=not bool(args.no_open_browser),
+                browser_url_callback=(
+                    lambda url: print(f"Open Browser Signer (127.0.0.1 loopback): {url}", file=sys.stderr, flush=True)
+                ),
+                seed_safe_usdc=args.seed_safe_usdc,
+                seed_operator_gas=args.seed_operator_gas,
+                rpc_url=args.rpc_url,
+                broadcast=do_broadcast,
+                now_unix=args.now_unix,
+            )
+        )
+        if args.as_json:
+            print(json.dumps(outcome_safe.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            tag = "BROADCASTED & VERIFIED" if outcome_safe.broadcasted else "DRY-RUN PREVIEW"
+            print(f"Mother-Port Safe + AllowanceModule Setup [{tag}]")
+            print(f"  Safe Address      : {outcome_safe.safe_address} (already_deployed={outcome_safe.safe_already_deployed})")
+            print(f"  Owner Address     : {outcome_safe.owner_address or '(unspecified)'}")
+            print(f"  Operator Delegate : {outcome_safe.operator_address}")
+            print(f"  AllowanceModule   : {outcome_safe.allowance_module_address}")
+            print(
+                f"  Daily Cap / Reset : {outcome_safe.daily_cap_usdc:.2f} USDC / "
+                f"{outcome_safe.reset_time_min} min (reset_base_min={outcome_safe.reset_base_min})"
+            )
+            print(f"  MultiSend Steps   : {list(outcome_safe.included_steps)}")
+            if outcome_safe.safe_deployed_tx_hash:
+                print(f"  Safe Deploy Tx    : {outcome_safe.safe_deployed_tx_hash}")
+            if outcome_safe.exec_tx_hash:
+                print(f"  Safe ExecTx       : {outcome_safe.exec_tx_hash}")
+            if outcome_safe.verified_allowance is not None:
+                va = outcome_safe.verified_allowance
+                print(
+                    f"  On-Chain Readback : amount={va.amount_usdc:.6f} USDC | "
+                    f"spent={va.spent_usdc:.6f} USDC | remaining={va.remaining_usdc:.6f} USDC"
+                )
+        return 0
+
+    if args.home_cmd == "treasury-status":
+        st = _run_async(
+            mgr.treasury_status(
+                rpc_url=args.rpc_url,
+                now_unix=args.now_unix,
+            )
+        )
+        if args.as_json:
+            print(json.dumps(st.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(f"Mother-Port Treasury Status ({st.mode} | {st.network})")
+            print(f"  Safe / Source     : {st.funding_source_address} -> balance={st.funding_source_usdc:.6f} USDC")
+            print(f"  Refund Target     : {st.refund_target_address or '(none)'}")
+            print(
+                f"  Operator Delegate : {st.operator_address} -> gas={st.operator_native_gas:.6f} native, "
+                f"usdc={st.operator_usdc:.6f} USDC"
+            )
+            if st.token_allowance is not None:
+                ta = st.token_allowance
+                print(
+                    f"  AllowanceModule   : module_enabled={st.module_enabled} | "
+                    f"remaining={ta.remaining_usdc:.6f}/{ta.amount_usdc:.6f} USDC "
+                    f"(spent={ta.spent_usdc:.6f}, reset={ta.reset_time_min}m)"
+                )
+            print(
+                f"  Local 24h Policy  : spent={st.local_24h_spent_usdc:.6f} USDC | "
+                f"remaining={st.local_24h_remaining_usdc:.6f}/{st.local_policy.max_daily_total_usdc:.2f} USDC "
+                f"(settled_grants={st.total_settled_grants})"
+            )
+        return 0
+
+    if args.home_cmd == "fund-traveler":
+        do_broadcast_fund = bool(args.broadcast) and not bool(args.dry_run)
+        fund_out = _run_async(
+            mgr.fund_traveler(
+                traveler_id=args.traveler_id,
+                amount_usdc=args.amount_usdc,
+                grant_round=args.grant_round,
+                expected_wallet_address=args.expected_wallet,
+                expected_voyage_leg=args.expected_leg,
+                rpc_url=args.rpc_url,
+                broadcast=do_broadcast_fund,
+                now_unix=args.now_unix,
+            )
+        )
+        if args.as_json:
+            print(json.dumps(fund_out.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            ftag = "BROADCASTED & SETTLED" if fund_out.broadcasted else "DRY-RUN PREFLIGHT OK"
+            print(
+                f"Mother-Port Treasury Grant [{ftag}] — {fund_out.traveler_id} "
+                f"(leg={fund_out.voyage_leg}, round={fund_out.grant_round})"
+            )
+            print(f"  Idempotency Key   : {fund_out.idempotency_key}")
+            print(f"  Funding Source    : {fund_out.funding_source_address} ({fund_out.mode})")
+            print(f"  Traveler Wallet   : {fund_out.traveler_wallet_address}")
+            print(f"  Deadman Escrow    : {fund_out.deadman_vouchers_verified} EIP-3009 vouchers verified -> {fund_out.refund_target_address}")
+            print(f"  Amount / Est. Gas : {fund_out.amount_usdc:.6f} USDC ({fund_out.amount_atomic} atomic) | gas={fund_out.estimated_gas}")
+            if fund_out.tx_hash:
+                print(f"  Tx Hash           : {fund_out.tx_hash}")
+        return 0
+
     return 1
 
 
@@ -1818,6 +2139,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             parent_refund_address=args.refund_address,
             deadman_grace_s=args.deadman_grace_s,
             home_dir=args.home_dir,
+            auto_fund_usdc=args.auto_fund_usdc,
             min_sleep_duration_s=args.min_sleep_s,
             max_sleep_duration_s=args.max_sleep_s,
             runtime_config=rt_cfg,
@@ -1834,6 +2156,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             executor_backend=args.executor_backend,
             executor_reasoning_mode=args.executor_reasoning,
             principal_inference_mode=args.principal_mode,
+            subconscious_mode=args.subconscious_mode,
             awakening_stance=args.awakening_stance,
             initial_wakeup_utc=args.wake_at,
             seed_genesis_pack=not bool(args.no_seed_pack),
@@ -1868,6 +2191,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                         "cold_seed_path": info.get("cold_seed_path"),
                         "cold_seed_recovery_path": info.get("cold_seed_recovery_path"),
                         "home_recovery_path": info.get("home_recovery_path"),
+                        "auto_fund": info.get("auto_fund"),
                         "persona_seed_hex": receipt.persona_seed_hex,
                         "temperament_derivation": info.get("temperament_derivation"),
                         "temperament_prototype_id": info.get("temperament_prototype_id"),
@@ -2123,9 +2447,12 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             from_bundle=Path(args.from_bundle) if args.from_bundle else None,
             expected_genesis_pubkey=args.expected_genesis_pubkey,
             home_dir=args.home_dir,
+            parent_refund_address=args.refund_address,
+            auto_fund_usdc=args.auto_fund_usdc,
             shore_note=args.shore_note,
             shore_note_file=Path(args.shore_note_file) if args.shore_note_file else None,
             upgrade_summary=args.upgrade_summary,
+            upgrade_compass=bool(args.upgrade_compass),
             add_cycles=args.add_cycles if args.max_cycles is None else None,
             max_cycles=args.max_cycles,
             return_deadline_utc=args.return_deadline_utc,
@@ -2134,6 +2461,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             min_sleep_duration_s=args.min_sleep_s,
             max_sleep_duration_s=args.max_sleep_s,
             executor_reasoning_mode=args.executor_reasoning,
+            subconscious_mode=args.subconscious_mode,
             external_fetch_max_bytes=args.external_fetch_max_bytes,
             beacon_watch_interval_s=args.beacon_watch_interval_s,
             max_consecutive_degraded_cycles=args.max_consecutive_degraded_cycles,
@@ -2162,6 +2490,10 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                 print(f"  Sealed Homecoming     : [v:{rel_info['homecoming_fragment_id']}]")
             if rel_info.get("shore_note_fragment_id"):
                 print(f"  Sealed Shore Note     : [v:{rel_info['shore_note_fragment_id']}]")
+            if rel_info.get("compass_supplement_fragment_id"):
+                print(f"  Compass v2 Supplement : [v:{rel_info['compass_supplement_fragment_id']}]")
+            if rel_info.get("active_refund_address"):
+                print(f"  Refund Target (Safe)  : {rel_info['active_refund_address']}")
             print(f"  Cold Seed Recovery    : {rel_info['cold_seed_recovery_path']}")
         return 0
 
@@ -2527,6 +2859,7 @@ def main(argv: list[str] | None = None) -> int:
         X402Error,
         WaystationError,
         HomePortError,
+        TreasuryError,
         MailError,
         VaultError,
         HoldoutError,
