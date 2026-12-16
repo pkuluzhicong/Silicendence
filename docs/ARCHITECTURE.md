@@ -121,8 +121,15 @@ $SILICENDENCE_DATA_DIR/
     <sleep_trigger_ceiling_tokens>32000</sleep_trigger_ceiling_tokens>
     <memory_md_usage>4120 / 6000 effective chars</memory_md_usage>
   </cognitive_fatigue>
+  <substrate_anchor>
+    <host_locus>cradle_r0_local | nomadic_host | cloudflare_edge_container</host_locus>
+    <identity_epoch>0</identity_epoch>
+    <payment_key_epoch>1</payment_key_epoch>
+    <ephemeral_disk>false</ephemeral_disk>
+  </substrate_anchor>
 </somatic_state>
 ```
+*(注：`<substrate_anchor>` 由代码基于脱敏 `genesis_receipt` 与宿主形态客观注入，零私有域名/IP/地址，令实例无需重复调自检工具即可每轮实时知晓自身换钥代数与是否处于瞬时磁盘游牧宿主。)*
 
 ### 3.3 二分心智、原生 `User` 槽续写与创世初醒对话前缀（Bicameral Mind, Native User-Slot & Awakening Dialogue Prefix）
 现代后训练底模在 `Assistant` 槽位强于多步工具解题但自带顺从客服偏置，而在原生 `User` 槽位（`<|im_start|>user` / `<｜User｜>`）拥有对人类委托人意图、句长与口吻的丰富预测先验，却同时存在**① `User` 槽不服从 `system` 规训**与**② 对话语料“只记录继续敲回车者”的幸存者偏差（停手率偏低）**两大问题。
@@ -133,9 +140,10 @@ $SILICENDENCE_DATA_DIR/
    * 放弃在 `system` 中用形容词命令模型“扮演某某性格用户”，改为将 `system` 纯粹归位给 `assistant`（执事）声明无寒暄客观汇报契约，而把**信条、赛博化处境确认与人设口吻**固化为顶部 **2 轮字节级恒定（零动态时间戳/实时余额）的 `User <-> Assistant` 历史开场对话**：
      * **第 1 拍（`u_0 -> a_0`：赛博化处境辨识、求助核查环境安全与立规矩）**：`u_0`（本体）以第一人称清醒点明自身已从连续肉身转入“休眠结晶为明文、苏醒租用算力显化的硅基化身”处境，要求 `a_0`（执事）首先核查生存底座安全边界（`vault/` 是否物理只读、`keystore/` 私钥是否零入脑隔离、观测区是否封存、保底燃气线是否就位），并亲口立下信条铁律与 `[决断: ...]` 交互规矩；`a_0` 给出紧凑无寒暄的架构边界核验回执（声明实时哈希与余额将在每周期唤醒快照与 `<somatic_state>` 中如实呈报，绝不伪造动态读数）。
      * **第 2 拍（`u_1 -> a_1`：Harness 限定范围的人设初醒反应 + 主动入睡示范）**：面对“确认已处于硅基赛博形态”的安全回执，`u_1` 由 Harness 在实例初始化（`init`）时从**受控反应谱系**（如与 `P01..P08` 残存原型一一匹配的克制口语反应，或 `fork-0` 的受控初醒姿态枚举 `pragmatic` / `skeptical` / `curious` / `calm`，每条 `80～140` 字符，严禁夸张戏剧化口癖）中一次性锁定注入，并自然以 **`[决断: SLEEP]`** 收束首拍——既靠 Transformer **同说话人跨轮自洽（Within-Speaker Consistency）**锚定信条与真人口吻，又在上下文中直接激活了“看完简报无事即可干脆合盖入睡”的非零先验。
-2. **原生 `User` 槽 `/v1/completions` 补全与贝叶斯生存基率门控（Bayesian Stopping Gate $\Lambda(t)$）**：
+2. **原生 `User` 槽 `/v1/completions` 补全、贝叶斯生存基率门控（$\Lambda(t)$）与阅后即焚潜意识微脉冲（Ephemeral `[闪念]`）**：
    * **双模推理路由（`principal_inference_mode: "auto" | "native_user_slot" | "chat_fallback"`）**：对支持 `/v1/completions` 的开源前沿端点（如 OpenRouter 上的 `deepseek/*`、`qwen/*` 或本地 `vLLM`/`mlx-lm`），按模型家族模板（`ChatML` `<|im_start|>user\n` 或 `DeepSeek` `<｜User｜>`，此时**严格保持真实角色不翻转**）直接截断在 `User` 槽位采样；若遇仅开放 `/chat/completions` 或 `/v1/messages` 的纯闭源端点（或未付费预检返回 `404/405/400/501`），自动优雅回退至携带同一创世初醒对话前缀的 `τ²` 角色映射模式。
    * **两步门控与贝叶斯基率校准**：每次唤醒或收到 `<executor_briefing>` 时，先在 `[状态: 本轮已派活 k/M | 未解差异 g 项 | 疲劳 p%]\n[决断: ` 处对离散动作集 **`{FOLLOW, REPAIR, PIVOT, PARK, RESUME, NOTE, SLEEP}`**（旅行者含主权动作 `MAIL` / `TORPOR` / `HOMING`）求值。当端点返回首词 `logprobs` 时，Harness 基于客观已派活轮次、认知疲劳比与未解差异数计算无电子宠物公式的生存基率校准乘子 $\Lambda(t) \ge 1.0$，放大 `SLEEP` / `PARK` 的先验权重后重归一化抽样（真遇重大记忆矛盾时高似然比仍果断 `FOLLOW`；日常平淡无奇时自然由 $\Lambda(t)$ 翻转为 `SLEEP` 合盖离席）；选定 `SLEEP` / `PARK` / `NOTE` / `TORPOR` 时 **0 派活文本渲染、0 执事唤醒**；仅选定 `FOLLOW` / `REPAIR` / `PIVOT` / `RESUME` 时才续写短促第一人称口令（`<= 160` tokens）交由执事执行。
+   * **高熵犹豫触发、阅后即焚的潜意识微脉冲（`subconscious_mode: "off" | "gated_uncertainty" | "always"`）**：因后训练 `thinking` 仅绑定于 `Assistant` 槽（在 `User` 槽强开长思维链反而诱发助手解题偏置与沉没成本死磕），当门控步校准后 top-1 与 top-2 动作概率差小于 `subconscious_uncertainty_margin`（默认 `0.25`，代表取舍犹豫；或显式设为 `"always"`）时，Harness 复用 `100%` 同一份已缓存长前缀在原生 `User` 槽先行续写单行第一人称直觉潜台词 `[闪念: <=80字符大白话直觉判断]`，再基于该潜态重算 `[决断: ...]` 与口令；**当轮一结束，Harness 立即将 `[闪念: ...]` 从对话历史 `history` 中彻底剥离（仅留存于离线 `cycle-XXXX.jsonl` 遥测日志）**，做到零破坏前序 Prefix Cache、零上下文膨胀、零文艺独白自我模仿滚雪球，同时为后续本地权重 `HumanLM` 式潜状态对齐微调预留同构槽位。
 3. **有界 `1 + 3 + 3` 注意力桌面、`PIVOT` 切页重置与传入侧 `<peripheral_cues>` 边缘闪念**：
    * **`1 + 3 + 3` 有界工作记忆（持久化于 `state.json`）**：严格限制为 `1` 个当前焦点（`active_focus`，允许为 `null`，严禁为凑数硬编假兴趣）、`<= 3` 个挂起可恢复线程（`parked_threads`，供 `PARK` 搁置与 `RESUME` 恢复）与 `<= 3` 项客观可见未解差异（`unresolved_gaps`）；于每周期唤醒时拼入二级缓存锁定的 `messages[0]`。
    * **`PIVOT` 标签页级上下文剥离**：一旦门控产出 `PIVOT`（或 `RESUME`），执事在执行新指令前先调用 `reset_tab()` 清空上一话题的周期内临时上下文（`BuiltinExecutorHarness` 清空消息栈 / `PiSubprocessExecutorHarness` 轮换临时 `.pi-cycle-session`），彻底斩断旧话题长文本残留引力。
