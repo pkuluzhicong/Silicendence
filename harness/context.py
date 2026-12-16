@@ -299,6 +299,44 @@ class ContextAssembler:
         lines.append("</peripheral_cues>")
         return "\n".join(lines)
 
+    @staticmethod
+    def format_day_trace_entry(raw_entry: str, *, max_chars: int = 140) -> str:
+        """Flatten, double-pass sanitize, and clamp a single intra-day lived trace line (`<= 140 chars`)."""
+        if not raw_entry:
+            return ""
+        limit = max(16, int(max_chars))
+        cleaned = sanitize_untrusted_text(str(raw_entry))
+        collapsed = " ".join(cleaned.replace("\r", " ").replace("\n", " ").split()).strip()
+        if not collapsed:
+            return ""
+        if len(collapsed) > limit:
+            collapsed = collapsed[: limit - 1].rstrip() + "…"
+        return sanitize_untrusted_text(collapsed)[:limit]
+
+    @classmethod
+    def build_trusted_day_trace_xml(
+        cls,
+        entries: Sequence[str],
+        *,
+        max_entries: int = 8,
+        max_line_chars: int = 140,
+    ) -> str:
+        """Render up to `8` recent sanitized single-line `<= 140 chars` intra-day trace items into `<day_trace>`.
+
+        Injected exclusively in the dynamic tail right before `<somatic_state>` so `P_shared` stays 100% byte-locked.
+        """
+        if not entries:
+            return ""
+        cap = max(1, int(max_entries))
+        formatted: list[str] = []
+        for raw in list(entries)[-cap:]:
+            line = cls.format_day_trace_entry(raw, max_chars=max_line_chars)
+            if line:
+                formatted.append(f"  {xml_escape(line)}")
+        if not formatted:
+            return ""
+        return "<day_trace>\n" + "\n".join(formatted) + "\n</day_trace>"
+
     def assemble_from_bootstrap(
         self,
         *,

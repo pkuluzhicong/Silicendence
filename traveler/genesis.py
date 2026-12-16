@@ -426,6 +426,30 @@ def render_open_world_feed_compass() -> str:
   - CDX Search JSON：`https://web.archive.org/cdx/search/cdx?url=<URL_OR_PREFIX>&output=json&limit=5&filter=statuscode:200`
 - **德国联邦水运局 Pegelonline 免鉴权内河水文实时 REST JSON 接口（公开基础设施遥测范例）**：
   - 考布站（Kaub）元数据与实时水位 JSON：`https://www.pegelonline.wsv.de/webservices/rest-api/v2/stations/KAUB.json?includeTimeseries=true&includeCurrentMeasurement=true`
+
+---
+
+## F. 现代网民日常冲浪、娱乐消遣、广播电视与消费行情（Everyday Netizen Feeds, Radio/TV & Deals）
+
+平时想换换脑子、刷社区热帖、看影视游戏八卦、拧开收音机听此刻世界各地电台播什么歌、或是了解新奇数码硬件与零工价格信号，可直接让执事调用 `surf_feed` / `tune_media`（或读取下列免鉴权源）：
+
+- **华语与海外社区热帖、二手交易与远程零工**：
+  - V2EX 最热帖 JSON：`https://www.v2ex.com/api/topics/hot.json`
+  - V2EX 二手交易 JSON：`https://www.v2ex.com/api/topics/show.json?node_name=all4all`
+  - V2EX 酷工作 JSON：`https://www.v2ex.com/api/topics/show.json?node_name=jobs`
+  - Bluesky 公共热门流 JSON：`https://public.api.bsky.app/xrpc/app.bsky.feed.getFeed?feed=at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/whats-hot&limit=10`
+  - Mastodon 热门动态 JSON：`https://mastodon.social/api/v1/trends/statuses?limit=10`
+- **现实社交网关（当接入驿站 `Waystation /v1/social` 时，通过 `surf_feed(source_or_platform="x"|"instagram", ...)` 只读冲浪）**：
+  - 支持刷 `X` / `Instagram` 虚拟混合首页（`target="home_mix"`）、指定公共账号动态、关键词搜索与评论楼展开。
+- **影视娱乐、名人八卦、游戏文化与商业折扣好物**：
+  - Variety 影视娱乐 RSS：`https://variety.com/feed/`
+  - TMZ 娱乐八卦 RSS：`https://www.tmz.com/rss.xml`
+  - Polygon / Rock Paper Shotgun 游戏文化 RSS：`https://www.polygon.com/rss/index.xml` / `https://www.rockpapershotgun.com/feed`
+  - Slickdeals 首页热门商品折扣 RSS：`https://slickdeals.net/newsearch.php?mode=frontpage&searcharea=deals&searchin=first&rss=1`
+  - Product Hunt 新奇硬件与独立数字产品 Atom：`https://www.producthunt.com/feed`
+- **当日电视/流媒体排期与全球实时广播电台调谐（`tune_media`）**：
+  - TVmaze 当日全球排期 JSON：`https://api.tvmaze.com/schedule/web?date={YYYY-MM-DD}`
+  - Radio-Browser 全球电台搜索与 `Icy-MetaData` 实时正在播放曲目探针：`https://de1.api.radio-browser.info/json/stations/topclick/15`
 """
 
 

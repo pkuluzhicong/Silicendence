@@ -21,7 +21,9 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 from typing import Any
+from urllib.parse import parse_qs
 
 import httpx
 
@@ -82,6 +84,12 @@ from waystation.openrouter_org import (
     update_openrouter_child_key,
     validate_cost_multiplier,
 )
+from waystation.social import (
+    DEFAULT_RSSHUB_LOOPBACK_URL,
+    DEFAULT_SOCIAL_REQUEST_FEE_NANO_USD,
+    WaystationSocialGateway,
+    assert_strict_loopback_rsshub_url,
+)
 
 logger = logging.getLogger("silicendence.waystation.server")
 
@@ -100,6 +108,121 @@ OnchainBroadcasterFn = Callable[
     [EIP3009SignedAuthorization, int, str, str],
     Awaitable[str],
 ]
+
+
+_DEEPSEEK_CHAT_BRIDGE_SPLIT_RE = re.compile(r"(<｜User｜>|<｜Assistant｜>)")
+_CHATML_CHAT_BRIDGE_SPLIT_RE = re.compile(r"<\|im_start\|>(system|user|assistant)\n")
+
+_CHAT_BRIDGE_TRAVELER_SYSTEM_ANCHOR = (
+    "你是正在远行的独立真人旅者（第一人称“我”），绝不是 AI 助手或周期执事。"
+    "对话中的 user 消息均来自随行无我周期执事与身体感官环境向你递交的桌面简报；"
+    "请始终以旅者本人的日常平实真人口语选窗、闲聊、吩咐执事（如刷 X / Instagram / 社区热帖、拧开电台、翻旧档、记随感或寄家书）或休息，绝不模仿执事汇报腔。"
+)
+_CHAT_BRIDGE_OPENING_USER_NUDGE = "你醒了，有什么想先问的直接开口。"
+
+
+def translate_native_user_slot_prompt_to_chat_messages(
+    prompt_str: str,
+    stop_list: Sequence[str] | None = None,
+) -> tuple[list[dict[str, str]], list[str]] | None:
+    """Translate a `NativeUserSlotPrompt` (`<｜User｜>` = Avatar) into role-aligned `/chat/completions` `messages`
+    (`assistant` = Avatar, `user` = Steward) for hosted chat-templated upstreams (e.g. OpenRouter) that otherwise
+    wrap `/completions` inside `<｜User｜>{prompt}<｜Assistant｜>` and invert speaker identity.
+    """
+    text = str(prompt_str or "")
+    closed_turns: list[tuple[str, str]] = []
+    prefill = ""
+
+    if text.startswith("<｜begin▁of▁sentence｜>") and "<｜User｜>" in text:
+        body = text[len("<｜begin▁of▁sentence｜>") :]
+        parts = _DEEPSEEK_CHAT_BRIDGE_SPLIT_RE.split(body)
+        if len(parts) < 3 or parts[-2] != "<｜User｜>":
+            return None
+        prefill = parts[-1]
+        for idx in range(1, len(parts) - 2, 2):
+            tok = parts[idx]
+            seg = parts[idx + 1]
+            if tok == "<｜User｜>":
+                closed_turns.append(("user", seg))
+            else:
+                if seg.endswith("<｜end▁of▁sentence｜>"):
+                    seg = seg[: -len("<｜end▁of▁sentence｜>")]
+                closed_turns.append(("assistant", seg))
+    elif text.startswith("<|im_start|>system\n") and "<|im_start|>user\n" in text:
+        parts = _CHATML_CHAT_BRIDGE_SPLIT_RE.split(text)
+        if len(parts) < 5 or parts[-2] != "user":
+            return None
+        prefill = parts[-1]
+        for idx in range(1, len(parts) - 2, 2):
+            role_tok = parts[idx]
+            seg = parts[idx + 1]
+            if seg.endswith("<|im_end|>\n"):
+                seg = seg[: -len("<|im_end|>\n")]
+            elif seg.endswith("<|im_end|>"):
+                seg = seg[: -len("<|im_end|>")]
+            if role_tok in ("user", "assistant"):
+                closed_turns.append((role_tok, seg))
+    else:
+        return None
+
+    if not closed_turns:
+        return None
+
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": _CHAT_BRIDGE_TRAVELER_SYSTEM_ANCHOR},
+        {"role": "user", "content": _CHAT_BRIDGE_OPENING_USER_NUDGE},
+    ]
+    for orig_role, content in closed_turns:
+        mapped_role = "assistant" if orig_role == "user" else "user"
+        if messages[-1]["role"] == mapped_role:
+            messages[-1]["content"] = f"{messages[-1]['content']}\n\n{content}".strip()
+        else:
+            messages.append({"role": mapped_role, "content": content})
+
+    if messages[-1]["role"] != "user":
+        messages.append({"role": "user", "content": "请继续。"})
+
+    pf = prefill.rstrip()
+    chat_stops: list[str] = []
+    if re.search(r"\[\s*桌面选窗\s*[:：]\s*$", pf):
+        hdr = re.sub(r"\[\s*桌面选窗\s*[:：]\s*$", "", pf).strip()
+        messages[-1]["content"] += (
+            f"\n\n{hdr}\n"
+            "请直接输出你此刻选定的唯一窗口或出口代号（如 W1、W2、NEW、SLEEP、HOMING；仅输出一个代号词本身，不要带括号或任何解释）："
+        )
+        chat_stops = ["\n"]
+    elif re.search(r"\[\s*闪念\s*[:：]\s*$", pf):
+        hdr = re.sub(r"\[\s*闪念\s*[:：]\s*$", "", pf).strip()
+        messages[-1]["content"] += (
+            f"\n\n{hdr}\n"
+            "请用一句不超过 25 字的日常口语说出你此刻脑子里闪过的真实念头（不要带括号前缀）："
+        )
+        chat_stops = ["\n", "]"]
+    elif "[新建工作区" in pf:
+        hdr = pf.split("[新建工作区", 1)[0].strip()
+        messages[-1]["content"] += (
+            f"\n\n{hdr}\n"
+            "你刚选了新建独立桌面窗口（NEW）。请严格按「简短窗口标题 | 你进这个新窗口想让执事办的第一件事（日常第一人称口语）」单行输出："
+        )
+        chat_stops = ["\n"]
+    elif re.search(r"\[\s*决断\s*[:：]\s*$", pf):
+        hdr = re.sub(r"\[\s*决断\s*[:：]\s*$", "", pf).strip()
+        messages[-1]["content"] += f"\n\n{hdr}\n请以旅者第一人称按 `[决断: 动作] 你的话` 输出："
+    else:
+        tail_extra = f"\n\n{pf}" if pf else ""
+        messages[-1]["content"] += (
+            f"{tail_extra}\n\n"
+            "（请以旅者第一人称日常真人口语直接开口：想让执事用 surf_feed 刷 X / Instagram / 社区热帖、用 tune_media 拧开电台听实时曲目或看节目单、"
+            "查旧底片线索、记随感或给家里写封家书就直说；要是这轮逛够查够想睡了，直接说 `[决断: SLEEP]`。）"
+        )
+        if stop_list:
+            chat_stops = [
+                s
+                for s in stop_list
+                if s and not s.startswith(("<｜", "<|im_"))
+            ]
+
+    return messages, chat_stops
 
 
 def _atomic_write_json_0600(target: Path, payload: dict[str, Any]) -> None:
@@ -128,6 +251,9 @@ class WaystationConfig:
     max_topup_usd: float = DEFAULT_MAX_TOPUP_USD
     cost_multiplier: float = DEFAULT_COST_MULTIPLIER
     openrouter_base_url: str = DEFAULT_OPENROUTER_BASE_URL
+    rsshub_base_url: str = DEFAULT_RSSHUB_LOOPBACK_URL
+    social_request_fee_nano_usd: int = DEFAULT_SOCIAL_REQUEST_FEE_NANO_USD
+    completions_chat_bridge: bool = False
     created_at_utc: str = ""
 
     def __post_init__(self) -> None:
@@ -162,6 +288,16 @@ class WaystationConfig:
 
         validated_mult = validate_cost_multiplier(self.cost_multiplier)
         object.__setattr__(self, "cost_multiplier", validated_mult)
+
+        validated_rsshub = assert_strict_loopback_rsshub_url(self.rsshub_base_url)
+        if validated_rsshub != self.rsshub_base_url:
+            object.__setattr__(self, "rsshub_base_url", validated_rsshub)
+
+        fee_nano = int(self.social_request_fee_nano_usd)
+        if fee_nano < 0:
+            raise ValueError("social_request_fee_nano_usd must be non-negative")
+        if fee_nano != self.social_request_fee_nano_usd:
+            object.__setattr__(self, "social_request_fee_nano_usd", fee_nano)
 
     def rpc_url_for_chain(self, chain_id: int) -> str:
         caip2 = f"eip155:{int(chain_id)}"
@@ -202,6 +338,9 @@ class WaystationConfig:
             "max_topup_usd": float(self.max_topup_usd),
             "cost_multiplier": float(self.cost_multiplier),
             "openrouter_base_url": self.openrouter_base_url,
+            "rsshub_base_url": self.rsshub_base_url,
+            "social_request_fee_nano_usd": int(self.social_request_fee_nano_usd),
+            "completions_chat_bridge": bool(self.completions_chat_bridge),
             "created_at_utc": self.created_at_utc,
         }
 
@@ -220,6 +359,11 @@ class WaystationConfig:
             max_topup_usd=float(data.get("max_topup_usd", DEFAULT_MAX_TOPUP_USD)),
             cost_multiplier=eff_mult,
             openrouter_base_url=str(data.get("openrouter_base_url") or DEFAULT_OPENROUTER_BASE_URL),
+            rsshub_base_url=str(data.get("rsshub_base_url") or DEFAULT_RSSHUB_LOOPBACK_URL),
+            social_request_fee_nano_usd=int(
+                data.get("social_request_fee_nano_usd", DEFAULT_SOCIAL_REQUEST_FEE_NANO_USD)
+            ),
+            completions_chat_bridge=bool(data.get("completions_chat_bridge", False)),
             created_at_utc=str(data.get("created_at_utc") or ""),
         )
 
@@ -475,6 +619,9 @@ class WaystationApp:
         relayer_key_env: str = "WAYSTATION_RELAYER_PRIVATE_KEY",
         relayer_private_key: str | bytes | None = None,
         rpc_transport: httpx.AsyncBaseTransport | None = None,
+        social_gateway: WaystationSocialGateway | None = None,
+        rsshub_transport: httpx.AsyncBaseTransport | None = None,
+        social_public_transport: httpx.AsyncBaseTransport | None = None,
         clock: Callable[[], datetime] | None = None,
         upstream_timeout_s: float = 120.0,
         max_body_bytes: int = MAX_HTTP_BODY_BYTES,
@@ -490,6 +637,11 @@ class WaystationApp:
         )
         self._upstream_transport = (
             upstream_transport if upstream_transport is not None else _DEFAULT_UPSTREAM_TRANSPORT
+        )
+        self.social_gateway = social_gateway or WaystationSocialGateway(
+            rsshub_base_url=config.rsshub_base_url,
+            rsshub_transport=rsshub_transport if rsshub_transport is not None else self._upstream_transport,
+            public_transport=social_public_transport if social_public_transport is not None else self._upstream_transport,
         )
         self._onchain_broadcaster = onchain_broadcaster or make_default_relayer_broadcaster(
             relayer_key_env=relayer_key_env,
@@ -732,7 +884,9 @@ class WaystationApp:
         body: bytes = b"",
     ) -> WaystationHTTPResponse:
         clean_method = str(method or "GET").strip().upper()
-        clean_path = str(path or "/").strip().split("?", 1)[0] or "/"
+        raw_path_str = str(path or "/").strip()
+        clean_path, _, raw_query = raw_path_str.partition("?")
+        clean_path = clean_path or "/"
 
         if len(body) > self.max_body_bytes:
             return WaystationHTTPResponse.json_response(
@@ -767,6 +921,10 @@ class WaystationApp:
             ("POST", "/v1/completions"),
             ("POST", "/v1/chat/completions"),
             ("POST", "/v1/close-session"),
+            ("GET", "/v1/social/catalog"),
+            ("GET", "/v1/social/feed"),
+            ("GET", "/v1/social/thread"),
+            ("GET", "/v1/social/search"),
         }
         if (clean_method, clean_path) not in known_authed_routes:
             return WaystationHTTPResponse.json_response(
@@ -800,6 +958,14 @@ class WaystationApp:
 
         if clean_method == "GET" and clean_path == "/v1/balance":
             return self._handle_balance(traveler)
+
+        if clean_method == "GET" and clean_path.startswith("/v1/social/"):
+            return await self._handle_social_gateway(
+                traveler,
+                endpoint=clean_path,
+                raw_query=raw_query,
+                now_dt=now_dt,
+            )
 
         if clean_method == "POST" and clean_path == "/v1/topup":
             return await self._handle_topup(traveler, body=body, now_dt=now_dt, now_unix=now_unix)
@@ -1136,7 +1302,27 @@ class WaystationApp:
             upstream_payload["usage"] = {"include": True}
 
         server_injected_reasoning = False
-        if endpoint == "/v1/completions" and "openrouter.ai" in self.openrouter_base_url.lower():
+        bridged_native_to_chat = False
+        if (
+            endpoint == "/v1/completions"
+            and self.config.completions_chat_bridge
+            and isinstance(upstream_payload.get("prompt"), str)
+        ):
+            translated = translate_native_user_slot_prompt_to_chat_messages(
+                upstream_payload["prompt"],
+                upstream_payload.get("stop") if isinstance(upstream_payload.get("stop"), list) else None,
+            )
+            if translated is not None:
+                chat_msgs, chat_stops = translated
+                upstream_payload.pop("prompt", None)
+                upstream_payload["messages"] = chat_msgs
+                if chat_stops:
+                    upstream_payload["stop"] = chat_stops
+                else:
+                    upstream_payload.pop("stop", None)
+                bridged_native_to_chat = True
+
+        if (endpoint == "/v1/completions" or bridged_native_to_chat) and "openrouter.ai" in self.openrouter_base_url.lower():
             raw_lp = upstream_payload.get("logprobs")
             if isinstance(raw_lp, int) and not isinstance(raw_lp, bool):
                 if raw_lp > 0:
@@ -1144,7 +1330,7 @@ class WaystationApp:
                     upstream_payload.setdefault("top_logprobs", max(1, min(20, int(raw_lp))))
                 else:
                     upstream_payload["logprobs"] = False
-            if upstream_payload.get("logprobs") is True:
+            if upstream_payload.get("logprobs") is True and not bridged_native_to_chat:
                 prov_obj = upstream_payload.get("provider")
                 if isinstance(prov_obj, dict):
                     upstream_payload["provider"] = {**prov_obj, "require_parameters": True}
@@ -1157,7 +1343,11 @@ class WaystationApp:
                 upstream_payload["reasoning"] = {"enabled": False}
                 server_injected_reasoning = True
 
-        upstream_suffix = "/completions" if endpoint == "/v1/completions" else "/chat/completions"
+        upstream_suffix = (
+            "/chat/completions"
+            if (endpoint != "/v1/completions" or bridged_native_to_chat)
+            else "/completions"
+        )
         upstream_url = f"{self.openrouter_base_url}{upstream_suffix}"
         upstream_headers = {
             "Authorization": f"Bearer {openrouter_key}",
@@ -1181,6 +1371,18 @@ class WaystationApp:
                 ):
                     self._completions_reasoning_unsupported_models.add(requested_model.lower())
                     upstream_payload.pop("reasoning", None)
+                    up_resp = await client.post(
+                        upstream_url,
+                        headers=upstream_headers,
+                        json=upstream_payload,
+                    )
+                if (
+                    bridged_native_to_chat
+                    and up_resp.status_code in (400, 404, 422)
+                    and upstream_payload.get("logprobs") is True
+                ):
+                    upstream_payload.pop("logprobs", None)
+                    upstream_payload.pop("top_logprobs", None)
                     up_resp = await client.post(
                         upstream_url,
                         headers=upstream_headers,
@@ -1252,6 +1454,11 @@ class WaystationApp:
                 extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
             )
 
+        if bridged_native_to_chat and isinstance(up_data.get("choices"), list) and up_data["choices"]:
+            ch0 = up_data["choices"][0]
+            if isinstance(ch0, dict) and "text" not in ch0 and isinstance(ch0.get("message"), dict):
+                ch0["text"] = str(ch0["message"].get("content") or "").strip()
+
         prompt_tok, comp_tok, cached_tok, upstream_cost_nano = extract_upstream_usage_and_cost_nano_usd(
             up_data,
             requested_model=requested_model,
@@ -1272,6 +1479,123 @@ class WaystationApp:
         return WaystationHTTPResponse.json_response(
             200,
             up_data,
+            extra_headers=self._balance_headers(
+                usage_evt.balance_after_nano_usd,
+                cost_nano_usd=usage_evt.cost_nano_usd,
+                upstream_cost_nano_usd=usage_evt.upstream_cost_nano_usd,
+            ),
+        )
+
+    async def _handle_social_gateway(
+        self,
+        traveler: TravelerAccountRecord,
+        *,
+        endpoint: str,
+        raw_query: str,
+        now_dt: datetime,
+    ) -> WaystationHTTPResponse:
+        fee_nano = max(0, int(self.config.social_request_fee_nano_usd))
+        if fee_nano > 0 and traveler.balance_nano_usd < fee_nano:
+            pref_net, pref_asset = self.config.default_network_and_asset_for_traveler(traveler)
+            return WaystationHTTPResponse.json_response(
+                402,
+                {
+                    "error": "waystation_insufficient_prepaid_balance",
+                    "message": (
+                        f"Prepaid Waystation balance ({traveler.balance_nano_usd} nano_usd) is below social gateway "
+                        f"micro-fee ({fee_nano} nano_usd); POST /v1/topup required."
+                    ),
+                    "treasury_address": self.config.treasury_address,
+                    "network": pref_net,
+                    "asset": pref_asset,
+                    "balance_nano_usd": int(traveler.balance_nano_usd),
+                    "balance_usd": traveler.balance_usd,
+                    "min_topup_usd": self.config.min_topup_usd,
+                    "max_topup_usd": self.config.max_topup_usd,
+                },
+                extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+            )
+
+        q_params = parse_qs(raw_query, keep_blank_values=False)
+
+        def _q1(name: str, default: str = "") -> str:
+            vals = q_params.get(name)
+            return str(vals[0]).strip() if vals else default
+
+        def _q_int(name: str, default: int, lo: int, hi: int) -> int:
+            raw_v = _q1(name, "")
+            if not raw_v:
+                return default
+            try:
+                return max(lo, min(hi, int(raw_v)))
+            except ValueError:
+                return default
+
+        platform = _q1("platform", "x")
+        if endpoint == "/v1/social/catalog":
+            payload = await self.social_gateway.get_catalog()
+            req_tag = "social/catalog"
+        elif endpoint == "/v1/social/feed":
+            target = _q1("target", "home_mix")
+            cursor = _q1("cursor", "")
+            limit = _q_int("limit", 10, 1, 15)
+            payload = await self.social_gateway.get_feed(
+                platform=platform,
+                target=target,
+                cursor=cursor,
+                limit=limit,
+            )
+            req_tag = f"social/feed:{platform}"
+        elif endpoint == "/v1/social/thread":
+            post_id = _q1("id", "")
+            if not post_id:
+                return WaystationHTTPResponse.json_response(
+                    400,
+                    {"error": "missing_post_id", "message": "Query parameter `id` is required for /v1/social/thread."},
+                    extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+                )
+            payload = await self.social_gateway.get_thread(platform=platform, post_id=post_id)
+            req_tag = f"social/thread:{platform}"
+        elif endpoint == "/v1/social/search":
+            query_str = _q1("q", "")
+            if not query_str:
+                return WaystationHTTPResponse.json_response(
+                    400,
+                    {"error": "missing_query", "message": "Query parameter `q` is required for /v1/social/search."},
+                    extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+                )
+            limit_s = _q_int("limit", 8, 1, 10)
+            payload = await self.social_gateway.search(platform=platform, query=query_str, limit=limit_s)
+            req_tag = f"social/search:{platform}"
+        else:
+            return WaystationHTTPResponse.json_response(
+                404,
+                {"error": "waystation_not_found", "message": f"Unknown social endpoint: {endpoint}"},
+            )
+
+        if not bool(payload.get("ok", True)):
+            return WaystationHTTPResponse.json_response(
+                400,
+                payload,
+                extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+            )
+
+        driver_used = str(payload.get("driver_used") or "social_gateway")
+        usage_evt = self.ledger.record_usage(
+            traveler_id=traveler.traveler_id,
+            endpoint=endpoint,
+            requested_model=req_tag,
+            response_model=f"{req_tag}@{driver_used}",
+            prompt_tokens=0,
+            completion_tokens=0,
+            cached_tokens=0,
+            cost_nano_usd=fee_nano,
+            upstream_cost_nano_usd=fee_nano,
+            now=now_dt,
+        )
+        return WaystationHTTPResponse.json_response(
+            200,
+            payload,
             extra_headers=self._balance_headers(
                 usage_evt.balance_after_nano_usd,
                 cost_nano_usd=usage_evt.cost_nano_usd,
@@ -1306,9 +1630,14 @@ class WaystationASGIMockTransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         body_bytes = await request.aread()
         hdrs_dict = {k: v for k, v in request.headers.items()}
+        full_path = (
+            f"{request.url.path}?{request.url.query.decode('ascii', errors='ignore')}"
+            if request.url.query
+            else request.url.path
+        )
         ws_resp = await self.app.handle_http(
             method=request.method,
-            path=request.url.path,
+            path=full_path,
             headers=hdrs_dict,
             body=body_bytes,
         )

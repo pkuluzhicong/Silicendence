@@ -534,6 +534,77 @@ def apply_bounded_theta_delta(
 
 
 @dataclass(frozen=True)
+class StepDriveOutcome:
+    """Objective summary of step `t-1` used to compute stateful drive impulse `Delta d(outcome_{t-1})`."""
+
+    activity: str = "general"  # "explore" | "focus" | "reflect" | "mail" | "leisure" | "general"
+    yield_score: float = 0.5
+    satisfied_closure: bool = False  # substantive note written, key gap resolved, mail sent, or fulfilling leisure
+    hit_hard_wall: bool = False  # quota exhausted, source unreachable/HTTP error, or empty dead-end
+    high_load_focus: bool = False  # intensive multi-tool verification / archival digging
+    cognitive_fatigue: float = 0.1
+    sensory_quota_ratio: float = 1.0  # remaining_external_fetches / max_external_fetches_per_cycle
+
+
+def compute_drive_outcome_impulse(
+    outcome: StepDriveOutcome,
+    *,
+    consecutive_focus_steps: int = 0,
+    consecutive_wall_hits: int = 0,
+) -> tuple[float, float, float, float]:
+    """Compute `(Delta_explore, Delta_focus, Delta_reflect, Delta_rest)` for intra-cycle recurrence `d_t`.
+
+    1. High-yield closure (`satisfied_closure=True` or `yield_score >= 0.78` on mail/note/leisure/resolved gap):
+       directly boosts `rest` (`Delta d_rest > 0`) and releases spent `focus` / `explore` so the Avatar can
+       naturally go to sleep after 1–2 meaningful activities instead of polling every tab on the desk.
+    2. Hard-wall collision (`hit_hard_wall=True`, e.g. sensory quota exhausted or unreachable source):
+       boosts `reflect` and `rest` while depressing `explore` / `focus`.
+    3. Monotonous high-load verification (`consecutive_focus_steps >= 2` with low fatigue & ample sensory quota):
+       lifts `explore` (`Delta d_explore > 0`) and releases `focus`, inducing a casual break (social feed / radio).
+    """
+    act = str(outcome.activity or "general").strip().lower()
+    y_score = _clamp(float(outcome.yield_score), 0.0, 1.0)
+    fatigue = _clamp(float(outcome.cognitive_fatigue), 0.0, 1.0)
+    quota_ratio = _clamp(float(outcome.sensory_quota_ratio), 0.0, 1.0)
+
+    if outcome.hit_hard_wall:
+        wall_mult = min(2, max(0, int(consecutive_wall_hits) - 1))
+        d_explore = -0.30 if quota_ratio <= 0.01 else -0.22
+        d_focus = -0.22
+        d_reflect = 0.24 + 0.08 * wall_mult
+        d_rest = 0.30 + 0.12 * wall_mult
+        return (d_explore, d_focus, d_reflect, d_rest)
+
+    # Monotonous heavy verification at low fatigue & ample sensory quota -> refresh mind via casual exploration!
+    if (
+        outcome.high_load_focus
+        and int(consecutive_focus_steps) >= 2
+        and not outcome.satisfied_closure
+        and fatigue < 0.45
+        and quota_ratio >= 0.40
+    ):
+        mono_bonus = 0.07 * min(2, max(0, int(consecutive_focus_steps) - 2))
+        return (0.30 + mono_bonus, -0.25, 0.04, -0.04)
+
+    if outcome.satisfied_closure or (y_score >= 0.80 and act in ("mail", "reflect", "leisure")):
+        if act in ("explore", "leisure"):
+            return (-0.28, -0.10, 0.10, 0.35)
+        if act == "mail":
+            return (-0.16, -0.16, 0.08, 0.38)
+        if act == "reflect":
+            return (-0.12, -0.14, -0.18, 0.36)
+        # Focus / general verification closure
+        return (-0.14, -0.26, 0.12, 0.34)
+
+    # Ordinary non-closing step: mild momentum or slight release
+    if outcome.high_load_focus or act == "focus":
+        return (-0.04, 0.06 if y_score >= 0.45 else -0.08, 0.02, 0.05)
+    if act in ("explore", "leisure"):
+        return (-0.08, 0.02, 0.05, 0.08)
+    return (0.0, 0.0, 0.04, 0.06)
+
+
+@dataclass(frozen=True)
 class NeuromodulatoryForwardResult:
     """Output of evaluating the 2-layer Neuromodulatory Prior Network at state `s_t`."""
 
@@ -544,18 +615,90 @@ class NeuromodulatoryForwardResult:
 
 
 class NeuromodulatoryGateNetwork:
-    """Shape-agnostic 56-parameter 2-layer bilinear Neuromodulatory Prior Network."""
+    """Shape-agnostic 56-parameter 2-layer bilinear Neuromodulatory Prior Network with intra-cycle `d_t` recurrence."""
 
-    def __init__(self, params: NeuromodulatoryParams | None = None) -> None:
+    def __init__(
+        self,
+        params: NeuromodulatoryParams | None = None,
+        *,
+        drive_alpha: float = 0.45,
+    ) -> None:
         self.params = clamp_neuromodulatory_params(params) if params is not None else default_neuromodulatory_params()
+        self.drive_alpha: float = _clamp(float(drive_alpha), 0.35, 0.55)
+        self._committed_drive_state: tuple[float, float, float, float] | None = None
+        self._last_evaluated_drives: tuple[float, float, float, float] | None = None
+        self._pending_delta: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+        self._consecutive_focus_steps: int = 0
+        self._consecutive_wall_hits: int = 0
 
-    def compute_drives(self, sensors: SomaticSensorVector) -> tuple[float, float, float, float]:
+    @property
+    def current_drive_state(self) -> tuple[float, float, float, float] | None:
+        return self._last_evaluated_drives or self._committed_drive_state
+
+    def reset_cycle_drives(self) -> None:
+        """Reset intra-cycle latent drive recurrence state at cycle boundary (`d_0 = sigma(U phi(s_0) + b_d)`)."""
+        self._committed_drive_state = None
+        self._last_evaluated_drives = None
+        self._pending_delta = (0.0, 0.0, 0.0, 0.0)
+        self._consecutive_focus_steps = 0
+        self._consecutive_wall_hits = 0
+
+    def compute_instantaneous_drives(self, sensors: SomaticSensorVector) -> tuple[float, float, float, float]:
+        """Stateless instantaneous projection `sigma(U phi(s_t) + b_d)`."""
         phi = sensors.values
         d_vals: list[float] = []
         for i in range(NUM_DRIVES):
             pre_act = sum(self.params.U[i][j] * phi[j] for j in range(NUM_SENSORS)) + self.params.b_d[i]
             d_vals.append(_sigmoid(pre_act))
         return (d_vals[0], d_vals[1], d_vals[2], d_vals[3])
+
+    def compute_drives(self, sensors: SomaticSensorVector) -> tuple[float, float, float, float]:
+        """Evaluate `d_t`: `sigma(U phi(s_0) + b_d)` at `t=0`, or stateful recurrence after `record_step_outcome`."""
+        inst = self.compute_instantaneous_drives(sensors)
+        if self._committed_drive_state is None:
+            d_vec = inst
+        else:
+            alpha = self.drive_alpha
+            d_vec = (
+                _clamp((1.0 - alpha) * self._committed_drive_state[0] + alpha * inst[0] + self._pending_delta[0], 0.0, 1.0),
+                _clamp((1.0 - alpha) * self._committed_drive_state[1] + alpha * inst[1] + self._pending_delta[1], 0.0, 1.0),
+                _clamp((1.0 - alpha) * self._committed_drive_state[2] + alpha * inst[2] + self._pending_delta[2], 0.0, 1.0),
+                _clamp((1.0 - alpha) * self._committed_drive_state[3] + alpha * inst[3] + self._pending_delta[3], 0.0, 1.0),
+            )
+        self._last_evaluated_drives = d_vec
+        return d_vec
+
+    def record_step_outcome(
+        self,
+        outcome: StepDriveOutcome,
+        *,
+        prev_sensors: SomaticSensorVector | None = None,
+    ) -> tuple[float, float, float, float]:
+        """Commit `d_{t-1}` from the completed step and queue `Delta d(outcome_{t-1})` for turn `t`."""
+        if self._last_evaluated_drives is not None:
+            self._committed_drive_state = self._last_evaluated_drives
+        elif self._committed_drive_state is None:
+            if prev_sensors is not None:
+                self._committed_drive_state = self.compute_instantaneous_drives(prev_sensors)
+            else:
+                self._committed_drive_state = (0.50, 0.50, 0.35, 0.20)
+
+        if outcome.hit_hard_wall:
+            self._consecutive_wall_hits += 1
+        else:
+            self._consecutive_wall_hits = 0
+
+        if outcome.high_load_focus and not outcome.hit_hard_wall:
+            self._consecutive_focus_steps += 1
+        else:
+            self._consecutive_focus_steps = 0
+
+        self._pending_delta = compute_drive_outcome_impulse(
+            outcome,
+            consecutive_focus_steps=self._consecutive_focus_steps,
+            consecutive_wall_hits=self._consecutive_wall_hits,
+        )
+        return self._pending_delta
 
     def forward(
         self,
@@ -660,10 +803,12 @@ __all__ = [
     "ROLE_BIAS_NAMES",
     "SENSOR_NAMES",
     "SomaticSensorVector",
+    "StepDriveOutcome",
     "WorkspaceCandidateFeatures",
     "apply_bounded_theta_delta",
     "clamp_drive_affinity",
     "clamp_neuromodulatory_params",
+    "compute_drive_outcome_impulse",
     "compute_somatic_sensor_vector",
     "default_neuromodulatory_params",
     "fuse_prior_and_semantic_likelihood",

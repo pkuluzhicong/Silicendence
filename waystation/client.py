@@ -12,6 +12,7 @@ import json
 import logging
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 import httpx
 
@@ -761,6 +762,92 @@ class WaystationPaymentClient:
         self.settlement_seq += 1
         return data, receipt
 
+    async def get_social(
+        self,
+        *,
+        endpoint: str,
+        params: Mapping[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], WaystationSettlementReceipt]:
+        """Call an Ed25519-authenticated `GET /v1/social/{catalog,feed,thread,search}` endpoint with auto-topup."""
+        clean_ep = endpoint if endpoint.startswith("/") else f"/{endpoint}"
+        clean_params = {
+            str(k): str(v)
+            for k, v in (params or {}).items()
+            if v is not None and str(v) != ""
+        }
+        full_path = f"{clean_ep}?{urlencode(clean_params)}" if clean_params else clean_ep
+        topup_outcome = await self.ensure_prepaid_balance(force_on_402=False)
+
+        resp = await self._signed_request(method="GET", path=full_path, json_payload=None)
+        if resp.status_code == 402:
+            self.known_balance_nano_usd = 0
+            try:
+                challenge_obj = resp.json()
+            except Exception:
+                challenge_obj = None
+            topup_outcome = await self.ensure_prepaid_balance(
+                force_on_402=True,
+                challenge_402=challenge_obj if isinstance(challenge_obj, dict) else None,
+            )
+            resp = await self._signed_request(method="GET", path=full_path, json_payload=None)
+
+        if resp.status_code >= 400:
+            err_text = resp.text[:1000]
+            raise WaystationHTTPStatusError(
+                f"Waystation {clean_ep} HTTP {resp.status_code}: {err_text[:500]}",
+                status_code=resp.status_code,
+                billed=False,
+                response_text=err_text,
+            )
+
+        data = resp.json()
+        if not isinstance(data, dict):
+            raise WaystationClientError(f"Waystation {clean_ep} returned non-object JSON payload")
+
+        cost_nano = self._parse_cost_nano_from_headers(resp.headers) or 0
+        upstream_nano = self._parse_upstream_cost_nano_from_headers(resp.headers)
+        if upstream_nano is None:
+            upstream_nano = int(cost_nano)
+        bal_nano = int(self.known_balance_nano_usd if self.known_balance_nano_usd is not None else 0)
+        cost_usd = nano_usd_to_usd_float(cost_nano)
+        upstream_usd = nano_usd_to_usd_float(upstream_nano)
+        bal_usd = nano_usd_to_usd_float(bal_nano)
+
+        self._append_sanitized_receipt(
+            {
+                "event": "social",
+                "endpoint": clean_ep,
+                "platform": str(clean_params.get("platform") or "catalog"),
+                "driver_used": str(data.get("driver_used") or ""),
+                "upstream_cost_usd": round(upstream_usd, 9),
+                "upstream_cost_nano_usd": int(upstream_nano),
+                "cost_multiplier": round(float(self.cost_multiplier), 6),
+                "cost_usd": round(cost_usd, 9),
+                "cost_nano_usd": int(cost_nano),
+                "balance_usd": round(bal_usd, 9),
+                "balance_nano_usd": bal_nano,
+            }
+        )
+
+        receipt = WaystationSettlementReceipt(
+            paid=cost_nano > 0,
+            settled_cost_usd=cost_usd,
+            cost_nano_usd=int(cost_nano),
+            balance_after_usd=bal_usd,
+            balance_after_nano_usd=bal_nano,
+            quoted_cost_usd=cost_usd,
+            endpoint=clean_ep,
+            topup_triggered=topup_outcome is not None,
+            topup_amount_usdc=topup_outcome.amount_usdc if topup_outcome is not None else 0.0,
+            tx_hash=topup_outcome.tx_hash if topup_outcome is not None else "",
+            upstream_cost_usd=upstream_usd,
+            upstream_cost_nano_usd=int(upstream_nano),
+            cost_multiplier=float(self.cost_multiplier),
+        )
+        self.last_settlement = receipt
+        self.settlement_seq += 1
+        return data, receipt
+
     async def close_session(self) -> dict[str, Any]:
         """Call `POST /v1/close-session` prior to homecoming bundle signing and return `waystation_settlement_summary`."""
         resp = await self._signed_request(method="POST", path="/v1/close-session", json_payload={})
@@ -792,6 +879,7 @@ def summarize_waystation_receipts(
     topup_count = 0
     total_topped_up_nano = 0
     inference_call_count = 0
+    social_call_count = 0
     total_spent_nano = 0
     total_upstream_nano = 0
     last_balance_nano = 0
@@ -847,6 +935,13 @@ def summarize_waystation_receipts(
                 total_cached_tokens += int(rec.get("cached_tokens", 0))
                 if rec.get("balance_nano_usd") is not None:
                     last_balance_nano = int(rec["balance_nano_usd"])
+            elif ev == "social":
+                social_call_count += 1
+                billed_s = int(rec.get("cost_nano_usd", 0))
+                total_spent_nano += billed_s
+                total_upstream_nano += int(rec.get("upstream_cost_nano_usd", billed_s))
+                if rec.get("balance_nano_usd") is not None:
+                    last_balance_nano = int(rec["balance_nano_usd"])
 
     recent_tx = tx_hashes[-max(1, int(recent_tx_limit)) :] if tx_hashes else []
     summary: dict[str, Any] = {
@@ -855,6 +950,7 @@ def summarize_waystation_receipts(
         "total_topped_up_nano_usd": total_topped_up_nano,
         "total_topped_up_usd": round(nano_usd_to_usd_float(total_topped_up_nano), 9),
         "inference_call_count": inference_call_count,
+        "social_call_count": social_call_count,
         "total_upstream_cost_nano_usd": total_upstream_nano,
         "total_upstream_cost_usd": round(nano_usd_to_usd_float(total_upstream_nano), 9),
         "total_spent_nano_usd": total_spent_nano,

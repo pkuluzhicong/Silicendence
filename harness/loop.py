@@ -12,6 +12,7 @@ from pathlib import Path
 import random
 import signal
 from typing import Any
+from urllib.parse import urlparse
 
 from bridge.service import BridgeService
 from harness.ambient import (
@@ -47,6 +48,7 @@ from harness.mirror import CrossModelMirror
 from harness.neuromodulation import (
     NeuromodulatoryGateNetwork,
     NeuromodulatoryParams,
+    StepDriveOutcome,
     compute_somatic_sensor_vector,
     default_neuromodulatory_params,
 )
@@ -67,7 +69,13 @@ from harness.provenance import count_effective_memory_chars
 from harness.recompile import StatelessRecompiler
 from harness.sanitizer import sanitize_untrusted_text
 from harness.signer import load_genesis_receipt
-from harness.somatic import SomaticReadings, build_substrate_anchor, render_somatic_state
+from harness.somatic import (
+    CycleExternalFetchQuotaTracker,
+    CycleSensoryBudget,
+    SomaticReadings,
+    build_substrate_anchor,
+    render_somatic_state,
+)
 from harness.vault_store import (
     KeystoreIsolationError,
     ObservationIsolationError,
@@ -122,6 +130,7 @@ class InstanceRuntimeState:
     passive_feed_pool: PassiveFeedPool = field(default_factory=create_default_passive_feed_pool)
     visibility_policy: AutonomicVisibilityPolicy = field(default_factory=AutonomicVisibilityPolicy)
     consecutive_healthy_flow_cycles: int = 0
+    recent_ambient_fingerprints: list[str] = field(default_factory=list)
 
     @classmethod
     def load(cls, path: Path) -> InstanceRuntimeState:
@@ -151,6 +160,9 @@ class InstanceRuntimeState:
             passive_feed_pool=PassiveFeedPool.from_dict(raw.get("passive_feed_pool")),
             visibility_policy=AutonomicVisibilityPolicy.from_dict(raw.get("visibility_policy")),
             consecutive_healthy_flow_cycles=max(0, int(raw.get("consecutive_healthy_flow_cycles", 0) or 0)),
+            recent_ambient_fingerprints=[
+                str(fp).strip() for fp in (raw.get("recent_ambient_fingerprints") or []) if str(fp).strip()
+            ][-32:],
         )
 
     def save(self, path: Path, *, vault_dir: Path | None = None) -> None:
@@ -179,6 +191,7 @@ class InstanceRuntimeState:
             "passive_feed_pool": self.passive_feed_pool.to_dict(),
             "visibility_policy": self.visibility_policy.to_dict(),
             "consecutive_healthy_flow_cycles": int(self.consecutive_healthy_flow_cycles),
+            "recent_ambient_fingerprints": [str(fp) for fp in self.recent_ambient_fingerprints[-32:]],
         }
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -347,6 +360,7 @@ class HarnessRunner:
         cycle_started_at: datetime,
         uncompacted_tokens: int,
         now_utc: datetime,
+        cycle_sensory_budget: CycleSensoryBudget | None = None,
     ) -> SomaticReadings:
         last_sleep_dt = parse_utc_iso(state.last_sleep_at)
         elapsed_since_sleep = max(0.0, (now_utc - last_sleep_dt).total_seconds())
@@ -387,6 +401,7 @@ class HarnessRunner:
                 if self.config.governor_enabled
                 else None
             ),
+            cycle_sensory_budget=cycle_sensory_budget,
         )
 
     def _append_cycle_log(self, log_path: Path, event_type: str, payload: dict[str, Any]) -> None:
@@ -624,6 +639,7 @@ class HarnessRunner:
         )
         ambient_xml = ""
         ambient_live_items = 0
+        live_ambient_fingerprints = list(state.recent_ambient_fingerprints[-32:])
         if use_workspace_tree_cycle and workspace.mode == "WAKE":
             skip_net = is_offline_mocked_llm_adapter(self.primary_adapter) and self.external_fetcher.transport is None
             ambient_res = await sample_and_fetch_ambient_pulse(
@@ -631,6 +647,7 @@ class HarnessRunner:
                 external_fetcher=self.external_fetcher,
                 vault_reader=self.vault_reader,
                 referenced_vault_ids=workspace.referenced_vault_ids,
+                seen_item_fingerprints=live_ambient_fingerprints,
                 feeds_per_cycle=self.config.passive_stream_feeds_per_cycle,
                 epsilon_floor=self.config.passive_stream_epsilon_floor,
                 max_chars=self.config.passive_stream_max_chars,
@@ -640,6 +657,10 @@ class HarnessRunner:
             )
             ambient_xml = ambient_res.xml_block
             ambient_live_items = ambient_res.live_item_count
+            for fp in ambient_res.shown_item_fingerprints:
+                if fp and fp not in live_ambient_fingerprints:
+                    live_ambient_fingerprints.append(fp)
+            live_ambient_fingerprints = live_ambient_fingerprints[-32:]
             for ok_u in ambient_res.succeeded_urls:
                 workspace.record_action(f"ambient_pulse_fetch(url={ok_u!r}, status=200)")
             if ambient_xml:
@@ -676,6 +697,23 @@ class HarnessRunner:
         # ==========================
         # Phase 1: WAKE Mode Loop
         # ==========================
+        cycle_fetch_quota = CycleExternalFetchQuotaTracker(
+            limit=max(1, int(self.config.max_external_fetches_per_cycle))
+        )
+        day_trace_entries: list[str] = []
+
+        def _append_day_trace(ws_handle: str, ws_title: str, detail: str) -> None:
+            step_no = len(day_trace_entries) + 1
+            raw_line = (
+                f"[今日第{step_no}步 @ {ws_handle}·{ws_title[:12]}] {detail}"
+                f"（余外网额度 {cycle_fetch_quota.remaining}/{cycle_fetch_quota.limit}）"
+            )
+            formatted = ContextAssembler.format_day_trace_entry(raw_line, max_chars=140)
+            if formatted:
+                day_trace_entries.append(formatted)
+                if len(day_trace_entries) > 8:
+                    del day_trace_entries[:-8]
+
         def _make_single_executor() -> ExecutorHarness:
             return build_executor_harness(
                 paths=self.paths,
@@ -697,9 +735,12 @@ class HarnessRunner:
                 ],
                 cycle_notes_getter=lambda: list(workspace.cycle_notes),
                 on_vault_reference=workspace.record_vault_reference,
+                cycle_fetch_quota=cycle_fetch_quota,
                 clock=self._now,
             )
 
+        if self._injected_executor_harness is not None:
+            self._injected_executor_harness.bind_cycle_fetch_quota(cycle_fetch_quota)
         executor: ExecutorHarness = (
             self._injected_executor_harness
             if self._injected_executor_harness is not None
@@ -722,7 +763,10 @@ class HarnessRunner:
                 executor_tabs[ws_id] = _make_single_executor()
             return executor_tabs[ws_id]
 
-        gate_net = NeuromodulatoryGateNetwork(state.neuromod_params)
+        gate_net = NeuromodulatoryGateNetwork(
+            state.neuromod_params,
+            drive_alpha=self.config.neuromod_drive_alpha,
+        )
         wake_turns = 0
         executor_dispatches = 0
         consecutive_idle_wake_ticks = 0
@@ -757,6 +801,11 @@ class HarnessRunner:
                     cycle_started_at=cycle_start_dt,
                     uncompacted_tokens=uncompacted_tokens,
                     now_utc=now_turn,
+                    cycle_sensory_budget=CycleSensoryBudget(
+                        external_fetches_remaining=cycle_fetch_quota.remaining,
+                        external_fetches_limit=cycle_fetch_quota.limit,
+                        outbound_mail_status="disabled",
+                    ),
                 )
 
                 turn_envelopes: list[str] = []
@@ -799,9 +848,9 @@ class HarnessRunner:
 
                 if use_native and effective_arch_mode == "workspace_tree":
                     somatic_xml = render_somatic_state(somatic)
-                    trailing_assistant_payload = (
-                        f"{base_turn_envelope}\n\n{somatic_xml}" if base_turn_envelope else somatic_xml
-                    )
+                    day_trace_xml = ContextAssembler.build_trusted_day_trace_xml(day_trace_entries)
+                    tail_segments = [seg for seg in (base_turn_envelope, day_trace_xml, somatic_xml) if seg]
+                    trailing_assistant_payload = "\n\n".join(tail_segments)
 
                     async def _run_tree_raw_step(
                         raw_req: RawCompletionRequest,
@@ -888,6 +937,8 @@ class HarnessRunner:
                             wake_max_tokens=wake_max_tokens,
                             cycle_id=cycle_id,
                             is_traveler=False,
+                            external_fetches_remaining=cycle_fetch_quota.remaining,
+                            outbound_mail_status="disabled",
                             rng=self._gate_rng,
                             raw_completer=_run_tree_raw_step,
                             can_continue_after_call=lambda _r: self._check_somatic_threshold(uncompacted_tokens, self._now()) is None,
@@ -1004,7 +1055,7 @@ class HarnessRunner:
                                 workspace.cycle_notes.append(stored_note)
                                 workspace.record_action(f"workspace_reflection_note[{active_ws.handle}]({stored_note[:80]!r})")
                             quiet_ack = "已原样记入本窗随想札记（未外派检索）。"
-                            active_ws.last_yield_score = 0.55
+                            active_ws.last_yield_score = 0.78
                             active_ws.consecutive_empty_or_error_turns = 0
                             active_ws.append_exchange(
                                 avatar_utterance=utt,
@@ -1012,6 +1063,17 @@ class HarnessRunner:
                                 max_turns=self.config.max_turns_per_workspace_context,
                                 cycle_id=cycle_id,
                                 receipt_line=f"随想札记：{utt[:120]}",
+                            )
+                            _append_day_trace(active_ws.handle, active_ws.title, f"记下随感：{utt[:40]}")
+                            gate_net.record_step_outcome(
+                                StepDriveOutcome(
+                                    activity="reflect",
+                                    yield_score=0.78,
+                                    satisfied_closure=(len(utt) >= 18),
+                                    cognitive_fatigue=sensors["cognitive_fatigue"],
+                                    sensory_quota_ratio=cycle_fetch_quota.remaining / float(max(1, cycle_fetch_quota.limit)),
+                                ),
+                                prev_sensors=sensors,
                             )
                             uncompacted_tokens += _estimate_text_tokens(quiet_ack)
                             continue
@@ -1041,6 +1103,7 @@ class HarnessRunner:
                                 cycle_id=cycle_id,
                                 allow_external_fetch=active_ws.capabilities.allow_external_fetch,
                                 allow_vault_read=active_ws.capabilities.allow_vault_read,
+                                allow_interactive_media=active_ws.capabilities.allow_interactive_media,
                             )
                         except (KeystoreIsolationError, ObservationIsolationError) as exc:
                             err_kind = (
@@ -1175,6 +1238,42 @@ class HarnessRunner:
                             max_turns=self.config.max_turns_per_workspace_context,
                             cycle_id=cycle_id,
                             receipt_line=rcpt_str,
+                        )
+                        utt_short = " ".join(utt.split())[:26]
+                        is_leisure_step = any(t in ("surf_feed", "tune_media") for t in exec_res.tools_used)
+                        hit_wall = bool(
+                            exec_res.hit_sensory_quota_wall
+                            or not exec_res.ok
+                            or (exec_res.visited_urls and not any_http_ok)
+                        )
+                        url_hosts = [
+                            urlparse(str(u.get("final_url") or u.get("url") or "")).hostname or ""
+                            for u in exec_res.visited_urls[:2]
+                        ]
+                        host_hint = ",".join(h for h in url_hosts if h)
+                        if exec_res.hit_sensory_quota_wall:
+                            trace_msg = f"欲查「{utt_short}」，外网眼力额度已耗尽未再外抓"
+                        elif is_leisure_step:
+                            tool_lbl = "+".join(exec_res.tools_used[:2])
+                            trace_msg = f"刷流/调谐({tool_lbl}" + (f"@{host_hint}" if host_hint else "") + f")：{utt_short}"
+                        elif exec_res.referenced_vault_ids:
+                            trace_msg = f"翻阅行囊[{exec_res.referenced_vault_ids[0]}]（{utt_short}）"
+                        elif hit_wall:
+                            trace_msg = f"外派查核受阻或无命中（{utt_short}）"
+                        else:
+                            trace_msg = f"外派查核({host_hint or '本轮简报'})：{utt_short}"
+                        _append_day_trace(active_ws.handle, active_ws.title, trace_msg)
+                        gate_net.record_step_outcome(
+                            StepDriveOutcome(
+                                activity="leisure" if is_leisure_step else ("focus" if exec_res.referenced_vault_ids else "explore"),
+                                yield_score=active_ws.last_yield_score,
+                                satisfied_closure=bool(is_leisure_step and any_http_ok),
+                                hit_hard_wall=hit_wall,
+                                high_load_focus=bool(not is_leisure_step and (exec_res.steps_used >= 2 or exec_res.referenced_vault_ids)),
+                                cognitive_fatigue=sensors["cognitive_fatigue"],
+                                sensory_quota_ratio=cycle_fetch_quota.remaining / float(max(1, cycle_fetch_quota.limit)),
+                            ),
+                            prev_sensors=sensors,
                         )
                         continue
 
@@ -2331,6 +2430,7 @@ class HarnessRunner:
         state.workspace_registry = live_workspace_registry
         state.passive_feed_pool = live_feed_pool
         state.consecutive_healthy_flow_cycles = next_healthy_flow
+        state.recent_ambient_fingerprints = live_ambient_fingerprints[-32:]
 
         state.mode = "SLEEP"
         state.cycle_id = cycle_id

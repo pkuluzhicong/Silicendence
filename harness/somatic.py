@@ -16,6 +16,7 @@ _SAFE_HOST_LOCUS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
 _HEX_WALLET_LIKE_RE = re.compile(r"^0x[0-9a-f]{16,}$", flags=re.IGNORECASE)
 
 VALID_AUTONOMIC_INTENSITIES: frozenset[str] = frozenset({"silent", "subtle", "vivid"})
+VALID_OUTBOUND_MAIL_STATUSES: frozenset[str] = frozenset({"ready", "sent_cooling_down", "disabled"})
 _SANITIZED_MARKER_RE = re.compile(r"\[SANITIZED_(?:RESERVED_BLOCK|RESERVED_TAG|TAG:[^\]]*)\]")
 _URL_IN_NOTE_RE = re.compile(r"""https?://[^\s"'<>)\]]+""", flags=re.IGNORECASE)
 _BRACKET_NUMERIC_VEC_RE = re.compile(r"\[\s*[-+]?\d+(?:\.\d+)?(?:\s*,\s*[-+]?\d+(?:\.\d+)?)*\s*\]")
@@ -92,6 +93,56 @@ class AutonomicProprioception:
     @property
     def is_visible(self) -> bool:
         return self.intensity in ("subtle", "vivid") and bool(self.note)
+
+
+@dataclass(frozen=True)
+class CycleSensoryBudget:
+    """Shared cycle-wide external sensory fetch quota and single-cycle outbound mail lock."""
+
+    external_fetches_remaining: int
+    external_fetches_limit: int
+    outbound_mail_status: str = "ready"  # "ready" | "sent_cooling_down" | "disabled"
+
+    def __post_init__(self) -> None:
+        rem = max(0, int(self.external_fetches_remaining))
+        lim = max(0, int(self.external_fetches_limit))
+        if rem > lim and lim > 0:
+            rem = lim
+        if rem != self.external_fetches_remaining:
+            object.__setattr__(self, "external_fetches_remaining", rem)
+        if lim != self.external_fetches_limit:
+            object.__setattr__(self, "external_fetches_limit", lim)
+        clean_mail = str(self.outbound_mail_status or "ready").strip().lower()
+        if clean_mail not in VALID_OUTBOUND_MAIL_STATUSES:
+            raise ValueError(
+                f"CycleSensoryBudget.outbound_mail_status must be one of {sorted(VALID_OUTBOUND_MAIL_STATUSES)} "
+                f"(got {self.outbound_mail_status!r})"
+            )
+        if clean_mail != self.outbound_mail_status:
+            object.__setattr__(self, "outbound_mail_status", clean_mail)
+
+
+@dataclass
+class CycleExternalFetchQuotaTracker:
+    """Mutable cycle-wide shared counter for external fetches / social feed surfs / media tunes across all workspaces."""
+
+    limit: int = 10
+    used: int = 0
+
+    def __post_init__(self) -> None:
+        self.limit = max(0, int(self.limit))
+        self.used = max(0, int(self.used))
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self.limit - self.used)
+
+    def try_consume(self, count: int = 1) -> bool:
+        need = max(1, int(count))
+        if self.remaining < need:
+            return False
+        self.used += need
+        return True
 
 
 def format_human_duration(seconds: float) -> str:
@@ -205,6 +256,7 @@ class SomaticReadings:
     expedition_progress: str | None = None
     substrate_anchor: SubstrateAnchor | None = None
     autonomic_proprioception: AutonomicProprioception | None = None
+    cycle_sensory_budget: CycleSensoryBudget | None = None
 
 
 def render_somatic_state(readings: SomaticReadings) -> str:
@@ -254,6 +306,16 @@ def render_somatic_state(readings: SomaticReadings) -> str:
             "  </autonomic_proprioception>\n"
         )
 
+    sensory_budget_block = ""
+    if readings.cycle_sensory_budget is not None:
+        csb = readings.cycle_sensory_budget
+        sensory_budget_block = (
+            "  <cycle_sensory_budget>\n"
+            f"    external_fetches_remaining: {int(csb.external_fetches_remaining)}/{int(csb.external_fetches_limit)}\n"
+            f"    outbound_mail_status: {xml_escape(csb.outbound_mail_status)}\n"
+            "  </cycle_sensory_budget>\n"
+        )
+
     return (
         "<somatic_state>\n"
         f"  <mode>{readings.mode}</mode>\n"
@@ -281,5 +343,6 @@ def render_somatic_state(readings: SomaticReadings) -> str:
         "  </cognitive_fatigue>\n"
         f"{substrate_block}"
         f"{proprioception_block}"
+        f"{sensory_budget_block}"
         "</somatic_state>"
     )

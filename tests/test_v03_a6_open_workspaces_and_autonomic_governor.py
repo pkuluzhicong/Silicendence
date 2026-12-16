@@ -87,6 +87,7 @@ from traveler.mail import MaildirDriver
 from traveler.runner import (
     INITIAL_TRAVELER_FRONTIER_TEMPLATE,
     LEGACY_TRAVELER_CHARTER_V1,
+    LEGACY_TRAVELER_CHARTER_V2,
     TRAVELER_CHARTER_VERSION,
     TravelerCharter,
     TravelerRunner,
@@ -684,7 +685,7 @@ async def test_a6_strict_user_assistant_alternation_shared_prefix_lock_and_works
     assert "UNIQUE_W2_VAULT_MARKER_BETA_888" not in seen_branch_prompts["W1"][1]
 
     # 3b. Prove 100% byte-identical `P_shared` prefix across W1 Turn 1, W2 Turn 2, and W1 Turn 3!
-    p_shared_end = seen_branch_prompts["W1"][0].index("<｜User｜>切入工作区 [W1]")
+    p_shared_end = seen_branch_prompts["W1"][0].index("<｜User｜>来，看看「")
     p_shared_ref = seen_branch_prompts["W1"][0][:p_shared_end].encode("utf-8")
     assert seen_branch_prompts["W2"][0].encode("utf-8").startswith(p_shared_ref)
     assert seen_branch_prompts["W1"][1].encode("utf-8").startswith(p_shared_ref)
@@ -881,12 +882,13 @@ async def test_a6_flat_passive_feed_pool_epsilon_floor_probe_compression_and_gov
         parent_email="home@example.org",
         temperament_override="P08",
         max_cycles=3,
+        charter_version=LEGACY_TRAVELER_CHARTER_V2,
         allow_os_entropy_only=True,
         now=clock(),
     )
     assert HarnessConfig.load(t_paths.config_file).workspace_architecture_mode == "workspace_tree"
     v2_charter = TravelerCharter.load(t_paths.traveler_charter_json)
-    assert v2_charter.version == TRAVELER_CHARTER_VERSION
+    assert v2_charter.version == LEGACY_TRAVELER_CHARTER_V2
     v2_prefix = build_traveler_static_prefix(v2_charter)
     assert "托举与生理监护层" in v2_prefix
 
