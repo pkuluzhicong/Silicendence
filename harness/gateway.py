@@ -223,7 +223,7 @@ _SHARED_READ_TOOLS: tuple[ToolSpec, ...] = (
                 "source_type": {
                     "type": "string",
                     "description": (
-                        "Optional source_type filter (essay, note, doc, dialogue, decision_log, bridge_reply, action_trace)."
+                        "Optional source_type filter (essay, note, doc, dialogue, decision_log, bridge_reply, action_trace, voyage_log)."
                     ),
                 },
                 "limit": {"type": "integer", "default": 5},
@@ -659,6 +659,22 @@ class ToolGateway:
                     "error": "permission_denied_in_torpor",
                     "mode": "TORPOR",
                     "message": f"Tool '{name}' is hard-blocked in TORPOR sentinel mode.",
+                },
+            )
+
+        if "_raw" in args and len(args) == 1:
+            self.workspace.record_action(f"[MALFORMED_JSON:{mode}] Truncated tool call JSON for '{name}'")
+            return ToolDispatchResult(
+                ok=False,
+                tool_name=name,
+                payload={
+                    "ok": False,
+                    "error": "truncated_tool_call_json",
+                    "message": (
+                        f"Tool '{name}' arguments JSON was truncated at max_output_tokens (unclosed JSON). "
+                        "Keep internal reasoning brief and issue ONE concise tool call per turn instead of "
+                        "batching multiple large markdown payloads."
+                    ),
                 },
             )
 

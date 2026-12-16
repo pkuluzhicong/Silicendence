@@ -101,6 +101,7 @@ from harness.signer import (
     initialize_genesis_keystore,
     inspect_signer_transparency,
     load_genesis_receipt,
+    rotate_payment_key_only,
     sign_detached_payload,
 )
 from harness.somatic import SomaticReadings, format_human_duration, render_somatic_state
@@ -124,6 +125,8 @@ from harness.vault_store import (
     ObservationIsolationError,
     VaultAccessError,
     VaultError,
+    VaultFragmentMeta,
+    VaultIngester,
     VaultReader,
     VaultWriteForbiddenError,
     assert_no_keystore_reference,
@@ -131,17 +134,21 @@ from harness.vault_store import (
     assert_not_inside_keystore,
     assert_not_inside_vault,
     references_isolated_observation_dir,
+    render_fragment_file,
+    resolve_strict_vault_child,
 )
 from traveler.beacon import DEFAULT_CLOUDFLARE_DOH_URL, BeaconPollOutcome, BeaconPoller
 from traveler.genesis import roll_genesis_temperament, seed_traveler_genesis_pack
 from traveler.home import (
     COLD_SEED_RECOVERY_VERSION,
+    HomePortError,
     HomePortManager,
     assert_no_forbidden_secret_keys,
     build_unsigned_homecoming_core,
     finalize_unsigned_homecoming_bundle,
     resolve_home_dir,
     validate_email_address,
+    verify_homecoming_bundle,
 )
 from traveler.mail import (
     MailAttachment,
@@ -151,6 +158,7 @@ from traveler.mail import (
     OutboundEmail,
     SanitizedInboundLetter,
     build_mail_driver,
+    peek_urgent_directives,
     process_inbound_emails,
 )
 from traveler.scout import DISPATCH_SCOUT_TOOL, ScoutExecutionResult, ScoutRunner
@@ -354,6 +362,10 @@ class TravelerRuntimeConfig:
     # Optional circadian daily wakeup preference ("HH:MM" 24-hour UTC, e.g. "07:00")
     preferred_daily_wake_utc: str | None = None
 
+    # Iteration A4: 0-Token SLEEP recall sentinel interval & degraded expedition circuit breaker
+    beacon_watch_interval_s: int = 300
+    max_consecutive_degraded_cycles: int = 2
+
     def validate(self) -> None:
         self.mail.validate()
         if self.torpor_poll_interval_s <= 0:
@@ -370,6 +382,10 @@ class TravelerRuntimeConfig:
             raise ValueError("max_scout_fetch_chars_per_url must be positive")
         if self.max_scout_report_chars <= 0:
             raise ValueError("max_scout_report_chars must be positive")
+        if int(self.beacon_watch_interval_s) <= 0:
+            raise ValueError("beacon_watch_interval_s must be positive")
+        if int(self.max_consecutive_degraded_cycles) < 1:
+            raise ValueError("max_consecutive_degraded_cycles must be >= 1")
         if self.preferred_daily_wake_utc is not None:
             cleaned_hhmm = self.preferred_daily_wake_utc.strip()
             if not _DAILY_WAKE_HHMM_RE.match(cleaned_hhmm):
@@ -383,6 +399,8 @@ class TravelerRuntimeConfig:
             "mail": self.mail.to_dict(),
             "doh_endpoint": self.doh_endpoint,
             "torpor_poll_interval_s": int(self.torpor_poll_interval_s),
+            "beacon_watch_interval_s": int(self.beacon_watch_interval_s),
+            "max_consecutive_degraded_cycles": int(self.max_consecutive_degraded_cycles),
             "max_homecoming_chars": int(self.max_homecoming_chars),
             "creed_path": str(self.creed_path),
             "low_bandwidth_scout_only": bool(self.low_bandwidth_scout_only),
@@ -427,6 +445,8 @@ class TravelerRuntimeConfig:
                 max_scout_fetch_chars_per_url=int(raw.get("max_scout_fetch_chars_per_url", 12000)),
                 max_scout_report_chars=int(raw.get("max_scout_report_chars", 1500)),
                 preferred_daily_wake_utc=pref_wake,
+                beacon_watch_interval_s=int(raw.get("beacon_watch_interval_s", 300)),
+                max_consecutive_degraded_cycles=int(raw.get("max_consecutive_degraded_cycles", 2)),
             )
             cfg.validate()
             return cfg
@@ -469,10 +489,22 @@ class TravelerRuntimeState:
     archived_at_utc: str | None = None
     working_memory: PrincipalWorkingMemory = field(default_factory=PrincipalWorkingMemory)
 
+    # Iteration A4: Port-of-call multi-leg bounds & degraded expedition health tracking
+    voyage_leg: int = 1
+    active_max_cycles: int | None = None
+    active_return_deadline_utc: str | None = None
+    pending_relaunch_notice: dict[str, Any] | None = None
+    consecutive_degraded_cycles: int = 0
+    last_degraded_summary: str | None = None
+
     @classmethod
     def load(cls, path: Path) -> TravelerRuntimeState:
         raw = json.loads(path.read_text(encoding="utf-8"))
         raw_in_prog = raw.get("in_progress_cycle_id")
+        raw_act_max = raw.get("active_max_cycles")
+        raw_act_dl = raw.get("active_return_deadline_utc")
+        raw_relaunch_notice = raw.get("pending_relaunch_notice")
+        raw_deg_sum = raw.get("last_degraded_summary")
         return cls(
             mode=str(raw.get("mode", "SLEEP")),
             cycle_id=int(raw.get("cycle_id", 0)),
@@ -501,6 +533,16 @@ class TravelerRuntimeState:
             homecoming_bundle_path=str(raw["homecoming_bundle_path"]) if raw.get("homecoming_bundle_path") else None,
             archived_at_utc=str(raw["archived_at_utc"]) if raw.get("archived_at_utc") else None,
             working_memory=PrincipalWorkingMemory.from_dict(raw.get("working_memory")),
+            voyage_leg=max(1, int(raw.get("voyage_leg", 1) or 1)),
+            active_max_cycles=int(raw_act_max) if raw_act_max is not None else None,
+            active_return_deadline_utc=(
+                str(raw_act_dl).strip() if (raw_act_dl is not None and str(raw_act_dl).strip()) else None
+            ),
+            pending_relaunch_notice=dict(raw_relaunch_notice) if isinstance(raw_relaunch_notice, dict) else None,
+            consecutive_degraded_cycles=max(0, int(raw.get("consecutive_degraded_cycles", 0) or 0)),
+            last_degraded_summary=(
+                str(raw_deg_sum).strip() if (raw_deg_sum is not None and str(raw_deg_sum).strip()) else None
+            ),
         )
 
     def save(self, path: Path, *, vault_dir: Path | None = None) -> None:
@@ -590,16 +632,16 @@ PREPARE_HOMECOMING_TOOL = ToolSpec(
     input_schema={
         "type": "object",
         "properties": {
+            "summary": {
+                "type": "string",
+                "description": "One-paragraph executive summary of voyage findings and return reason (emit this key first).",
+            },
             "homecoming_md": {
                 "type": "string",
                 "description": "Complete markdown text of `HOMECOMING.md` with mandatory provenance tags.",
             },
-            "summary": {
-                "type": "string",
-                "description": "One-paragraph executive summary of voyage findings and return reason.",
-            },
         },
-        "required": ["homecoming_md", "summary"],
+        "required": ["summary", "homecoming_md"],
     },
 )
 
@@ -941,6 +983,22 @@ class TravelerToolGateway:
                     "error": "permission_denied_in_homing",
                     "mode": "HOMING",
                     "message": f"Tool '{name}' is hard-blocked during HOMING finalization.",
+                },
+            )
+
+        if "_raw" in args and len(args) == 1:
+            self.workspace.record_action(f"[MALFORMED_JSON:{mode}] Truncated tool call JSON for '{name}'")
+            return ToolDispatchResult(
+                ok=False,
+                tool_name=name,
+                payload={
+                    "ok": False,
+                    "error": "truncated_tool_call_json",
+                    "message": (
+                        f"Tool '{name}' arguments JSON was truncated at max_output_tokens (unclosed JSON). "
+                        "Keep internal reasoning brief and issue ONE concise tool call per turn instead of "
+                        "batching multiple large markdown payloads."
+                    ),
                 },
             )
 
@@ -1577,10 +1635,17 @@ class TravelerToolGateway:
     def _handle_prepare_homecoming(self, args: dict[str, Any], *, now: datetime | None = None) -> ToolDispatchResult:
         summary = sanitize_untrusted_text(str(args.get("summary", "")).strip())
         if not summary:
+            raw_hc_len = len(str(args.get("homecoming_md", "")))
+            hint = (
+                "summary cannot be empty (tool-call JSON likely truncated after a large `homecoming_md`; "
+                "emit `summary` as the FIRST JSON field before `homecoming_md` and keep reasoning/markdown concise)."
+                if raw_hc_len >= 3000
+                else "summary cannot be empty."
+            )
             return ToolDispatchResult(
                 ok=False,
                 tool_name="prepare_homecoming",
-                payload={"ok": False, "error": "empty_summary", "message": "summary cannot be empty."},
+                payload={"ok": False, "error": "empty_summary", "message": hint},
             )
         res = self._handle_update_markdown_with_provenance(
             args,
@@ -1707,6 +1772,8 @@ def initialize_traveler_data_dir(
     home_dir: Path | str | None = None,
     min_sleep_duration_s: int | None = None,
     max_sleep_duration_s: int | None = None,
+    beacon_watch_interval_s: int | None = None,
+    max_consecutive_degraded_cycles: int | None = None,
     harness_config: HarnessConfig | None = None,
     runtime_config: TravelerRuntimeConfig | None = None,
     use_x402: bool = False,
@@ -2022,6 +2089,10 @@ def initialize_traveler_data_dir(
 
     base_cfg.validate()
     rt_cfg = runtime_config or TravelerRuntimeConfig(creed_path=base_cfg.creed_path)
+    if beacon_watch_interval_s is not None:
+        rt_cfg = replace(rt_cfg, beacon_watch_interval_s=int(beacon_watch_interval_s))
+    if max_consecutive_degraded_cycles is not None:
+        rt_cfg = replace(rt_cfg, max_consecutive_degraded_cycles=int(max_consecutive_degraded_cycles))
     rt_cfg.validate()
 
     now_dt = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
@@ -2270,6 +2341,621 @@ def initialize_traveler_data_dir(
     return charter, genesis_receipt, init_info
 
 
+def _restore_vault_snapshot_if_empty(vault_dir: Path, vault_snapshot: dict[str, Any] | None) -> int:
+    """Losslessly restore `vault/` fragments with exact original IDs & SHA-256 from `cold_seed_recovery.json`."""
+    if not isinstance(vault_snapshot, dict):
+        return 0
+    raw_frags = vault_snapshot.get("fragments")
+    if not isinstance(raw_frags, list) or not raw_frags:
+        return 0
+    reader = VaultReader(vault_dir)
+    if reader.list_index():
+        return 0
+
+    frag_dir = vault_dir / "fragments"
+    frag_dir.mkdir(parents=True, exist_ok=True)
+    index_path = vault_dir / "index.jsonl"
+    restored = 0
+    index_lines: list[str] = []
+    for item in raw_frags:
+        if not isinstance(item, dict) or not isinstance(item.get("meta"), dict):
+            continue
+        meta = VaultFragmentMeta.from_dict(dict(item["meta"]))
+        body = str(item.get("body") or "")
+        target_path = resolve_strict_vault_child(vault_dir, meta.rel_path)
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        rendered = render_fragment_file(meta, body)
+        with target_path.open("xb") as f:
+            f.write(rendered.encode("utf-8"))
+        index_lines.append(meta.to_index_line())
+        restored += 1
+    if index_lines:
+        index_path.write_text("\n".join(index_lines) + "\n", encoding="utf-8")
+    verify_res = reader.verify_all()
+    if not verify_res.get("ok"):
+        raise VaultError(f"Restored vault snapshot failed SHA-256 verification: {verify_res.get('errors')}")
+    return restored
+
+
+def _format_relaunch_interrupt_detail(notice: dict[str, Any], *, next_cycle_id: int) -> str:
+    """Format trusted `<system_interrupt reason=\"voyage_relaunch\">` payload for the first cycle of a new leg."""
+    new_leg = int(notice.get("voyage_leg", 2))
+    prev_leg = int(notice.get("previous_leg", max(1, new_leg - 1)))
+    resumed_from = int(notice.get("resumed_from_cycle_id", max(0, next_cycle_id - 1)))
+    hc_id = str(notice.get("homecoming_fragment_id") or "").strip()
+    shore_id = str(notice.get("shore_note_fragment_id") or "").strip()
+    upgrade_sum = str(notice.get("upgrade_summary") or "").strip()
+    act_max = notice.get("active_max_cycles")
+    act_dl = str(notice.get("active_return_deadline_utc") or "").strip()
+    pay_wallet = str(notice.get("payment_wallet_address") or "").strip()
+    pay_epoch = int(notice.get("payment_key_epoch", 0))
+
+    lines = [
+        f"Port-of-Call Relaunch — Welcome back aboard for Voyage Leg {new_leg} "
+        f"(continuing seamlessly at Cycle {next_cycle_id} after Leg {prev_leg} final Cycle {resumed_from}).",
+        f"- Effective Leg {new_leg} Bounds: max_cycles={act_max}, return_deadline_utc={act_dl}.",
+        f"- Active Payment Wallet (payment_key_epoch={pay_epoch}): {pay_wallet}.",
+    ]
+    if hc_id:
+        lines.append(
+            f"- Sealed Leg {prev_leg} `HOMECOMING.md` in read-only `vault/`: `[v:{hc_id}]` "
+            f"(source_type='voyage_log', tags=['voyage_log', 'leg_{prev_leg}'])."
+        )
+    if shore_id:
+        lines.append(
+            f"- Mother-Port Shore Refit Note in read-only `vault/`: `[v:{shore_id}]` "
+            f"(source_type='voyage_log', tags=['shore_note', 'leg_{new_leg}'])."
+        )
+    if upgrade_sum:
+        lines.append(f"- Shore Refit & Upgrade Summary: {upgrade_sum}")
+    lines.append(
+        "- Continuity Guarantee: Your sovereign Ed25519 identity chain (`genesis_pubkey` -> `active_pubkey`), "
+        "existing `vault/` fragment IDs `[v:...]`, and all prior cycle provenance tags `[c:XXXX]` remain 100% intact."
+    )
+    return "\n".join(lines)
+
+
+def relaunch_traveler(
+    paths: DataPaths,
+    *,
+    from_bundle: Path | str | None = None,
+    expected_genesis_pubkey: str | None = None,
+    home_dir: Path | str | None = None,
+    shore_note: str | None = None,
+    shore_note_file: Path | str | None = None,
+    upgrade_summary: str | None = None,
+    add_cycles: int | None = 10,
+    max_cycles: int | None = None,
+    return_deadline_utc: str | None = None,
+    duration_hours: float | None = None,
+    wake_at: str | None = None,
+    min_sleep_duration_s: int | None = None,
+    max_sleep_duration_s: int | None = None,
+    executor_reasoning_mode: str | None = None,
+    external_fetch_max_bytes: int | None = None,
+    beacon_watch_interval_s: int | None = None,
+    max_consecutive_degraded_cycles: int | None = None,
+    keep_payment_wallet: bool = False,
+    frequency_hz: int = DEFAULT_SDR_FREQ_HZ,
+    sample_rate_hz: int = DEFAULT_SDR_SAMPLE_RATE_HZ,
+    gain_db: float = DEFAULT_SDR_GAIN_DB,
+    sample_bytes: int = DEFAULT_SDR_SAMPLE_BYTES,
+    pause_systemd_service: str | None = None,
+    allow_os_entropy_only: bool = False,
+    now: datetime | None = None,
+    hwrng_device_path: Path = DEFAULT_HWRNG_DEVICE,
+    hwrng_current_path: Path = DEFAULT_HWRNG_CURRENT,
+    subprocess_runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+) -> dict[str, Any]:
+    """Port-of-Call Relaunch (`silicendence traveler relaunch`):
+    - Supports in-place relaunch from `mode == 'ARCHIVED'` OR cross-host restoration via `--from-bundle`.
+    - Keeps `traveler_charter.json` 100% byte-identical so top Level-1 Prefix Cache never drifts.
+    - Preserves all existing `vault/` fragment IDs `[v:...]` and cycle IDs `[c:XXXX]`, sealing the previous leg's
+      `HOMECOMING.md` and optional Mother-Port `--shore-note` into read-only `vault/` (`source_type='voyage_log'`).
+    - Rotates `active_evm.key` (`payment_key_epoch += 1`) via dual-source physical entropy while keeping Ed25519
+      identity untouched, and regenerates 18 EIP-3009 deadman timelock vouchers in `cold_seed_recovery.json`.
+    - Queues `pending_relaunch_notice` for one-shot `<system_interrupt reason=\"voyage_relaunch\">` on wakeup.
+    """
+    now_dt = (
+        (now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc))
+        if now is not None
+        else datetime.now(timezone.utc)
+    )
+    now_iso = format_utc_iso(now_dt)
+
+    resolved_home_dir: Path | None = None
+    if home_dir is not None and str(home_dir).strip():
+        resolved_home_dir = resolve_home_dir(home_dir, data_dir=paths.root)
+
+    if shore_note and shore_note_file:
+        raise ValueError("Specify at most one of `shore_note` (`--shore-note`) or `shore_note_file` (`--shore-note-file`).")
+
+    restored_from_bundle = False
+    if from_bundle is not None and str(from_bundle).strip():
+        restored_from_bundle = True
+        bundle_path = Path(from_bundle).expanduser().resolve()
+        if not bundle_path.is_file():
+            raise FileNotFoundError(f"Homecoming bundle not found: {bundle_path}")
+        raw_bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_bundle, dict):
+            raise HomePortError(f"Malformed homecoming bundle JSON: {bundle_path}")
+
+        if not (paths.keystore_dir / "genesis_receipt.json").is_file():
+            raise RuntimeError(
+                f"Target `--data-dir` ({paths.root}) lacks initialized `keystore/` matching the homecoming bundle."
+            )
+        ks_receipt = load_genesis_receipt(paths.keystore_dir)
+
+        eff_expected_pk = (expected_genesis_pubkey or "").strip()
+        if not eff_expected_pk:
+            if paths.traveler_charter_json.is_file():
+                eff_expected_pk = TravelerCharter.load(paths.traveler_charter_json).genesis_pubkey
+            else:
+                eff_expected_pk = ks_receipt.genesis_pubkey
+
+        ver_report = verify_homecoming_bundle(
+            bundle_path,
+            expected_genesis_pubkey=eff_expected_pk,
+            home_dir=resolved_home_dir,
+        )
+        if not ver_report.ok:
+            raise HomePortError(
+                "Homecoming bundle signature/digest verification failed during relaunch: "
+                + "; ".join(ver_report.errors)
+            )
+        if decode_pubkey(ks_receipt.genesis_pubkey) != decode_pubkey(ver_report.genesis_pubkey):
+            raise RuntimeError(
+                f"Keystore genesis_pubkey ({ks_receipt.genesis_pubkey}) does not match bundle genesis_pubkey "
+                f"({ver_report.genesis_pubkey})."
+            )
+        if ks_receipt.entity_id != ver_report.traveler_id:
+            raise RuntimeError(
+                f"Keystore entity_id ({ks_receipt.entity_id!r}) does not match bundle traveler_id ({ver_report.traveler_id!r})."
+            )
+
+        capsule_dict: dict[str, Any] | None = None
+        if paths.cold_seed_recovery_json.is_file():
+            loaded_cap = json.loads(paths.cold_seed_recovery_json.read_text(encoding="utf-8"))
+            if isinstance(loaded_cap, dict):
+                capsule_dict = loaded_cap
+        elif resolved_home_dir is not None:
+            cand_cap = HomePortManager(resolved_home_dir, data_dir=paths.root).traveler_dir(ver_report.traveler_id) / "cold_seed_recovery.json"
+            if cand_cap.is_file():
+                loaded_cap = json.loads(cand_cap.read_text(encoding="utf-8"))
+                if isinstance(loaded_cap, dict):
+                    capsule_dict = loaded_cap
+
+        if not paths.traveler_charter_json.is_file():
+            if capsule_dict is not None and isinstance(capsule_dict.get("charter"), dict):
+                ch_raw = capsule_dict["charter"]
+                restored_charter = TravelerCharter(
+                    version=str(ch_raw.get("version", TRAVELER_CHARTER_VERSION)),
+                    traveler_id=str(ch_raw["traveler_id"]),
+                    genesis_pubkey=str(ch_raw["genesis_pubkey"]),
+                    pk_home=str(ch_raw["pk_home"]),
+                    initial_parent_email=str(ch_raw["initial_parent_email"]),
+                    max_cycles=int(ch_raw["max_cycles"]),
+                    return_deadline_utc=str(ch_raw["return_deadline_utc"]),
+                    homing_reserve_floor_usd=float(ch_raw["homing_reserve_floor_usd"]),
+                    initial_beacon_sources=tuple(str(s) for s in (ch_raw.get("initial_beacon_sources") or [])),
+                    initial_dropoff_url=str(ch_raw["initial_dropoff_url"]) if ch_raw.get("initial_dropoff_url") else None,
+                    parent_refund_address=str(ch_raw.get("parent_refund_address") or ""),
+                    deadman_grace_s=int(ch_raw.get("deadman_grace_s", 1800)),
+                    persona_prototype_id=str(ch_raw.get("persona_prototype_id") or ""),
+                )
+                paths.root.mkdir(parents=True, exist_ok=True)
+                restored_charter.save(paths.traveler_charter_json)
+            else:
+                raise RuntimeError(
+                    f"Target `--data-dir` ({paths.root}) is missing `traveler_charter.json` "
+                    "(initialize the traveler directory or provide `cold_seed_recovery.json` first)."
+                )
+
+        if not paths.config_file.is_file() or not paths.ledger_json.is_file() or not (paths.instance_dir / ".git").exists():
+            boot_cfg = (
+                HarnessConfig.load(paths.config_file)
+                if paths.config_file.is_file()
+                else HarnessConfig(
+                    creed_path=DEFAULT_TRAVELER_CREED_PATH,
+                    x402_network=ks_receipt.payment_network,
+                    x402_asset_address=ks_receipt.payment_asset,
+                )
+            )
+            initialize_data_dir(paths, config=boot_cfg, now=now_dt)
+
+        if capsule_dict is not None:
+            _restore_vault_snapshot_if_empty(paths.vault_dir, capsule_dict.get("vault_snapshot"))
+
+        charter_bytes_before = paths.traveler_charter_json.read_bytes()
+        charter = TravelerCharter.load(paths.traveler_charter_json)
+        if decode_pubkey(charter.genesis_pubkey) != decode_pubkey(ver_report.genesis_pubkey):
+            raise RuntimeError("Charter genesis_pubkey does not match verified homecoming bundle genesis_pubkey.")
+
+        paths.instance_dir.mkdir(parents=True, exist_ok=True)
+        paths.homecoming_dir.mkdir(parents=True, exist_ok=True)
+        paths.memory_md.write_text(str(raw_bundle.get("memory_md") or ""), encoding="utf-8")
+        paths.frontier_md.write_text(str(raw_bundle.get("frontier_md") or ""), encoding="utf-8")
+        paths.homecoming_md.write_text(str(raw_bundle.get("homecoming_md") or ""), encoding="utf-8")
+
+        if paths.state_json.is_file():
+            state = TravelerRuntimeState.load(paths.state_json)
+        else:
+            state = TravelerRuntimeState(
+                mode="ARCHIVED",
+                cycle_id=int(ver_report.final_cycle_id),
+                last_sleep_at=now_iso,
+                next_wakeup_at=now_iso,
+                scheduled_sleep_duration_s=0,
+                prior_sleep_intention="ARCHIVED",
+                traveler_id=charter.traveler_id,
+                parent_contact_email=ver_report.delivered_to_email or charter.initial_parent_email,
+                beacon_sources=list(charter.initial_beacon_sources),
+                dropoff_url=charter.initial_dropoff_url,
+            )
+        state.mode = "ARCHIVED"
+        state.cycle_id = int(ver_report.final_cycle_id)
+        state.archived_at_utc = str(raw_bundle.get("created_at_utc") or now_iso)
+        if ver_report.delivered_to_email:
+            state.parent_contact_email = ver_report.delivered_to_email
+    else:
+        if not paths.traveler_charter_json.is_file() or not paths.state_json.is_file():
+            raise RuntimeError(
+                f"Traveler workspace at '{paths.root}' is not initialized. Run `silicendence traveler init` first."
+            )
+        charter_bytes_before = paths.traveler_charter_json.read_bytes()
+        charter = TravelerCharter.load(paths.traveler_charter_json)
+        state = TravelerRuntimeState.load(paths.state_json)
+        if state.mode != "ARCHIVED":
+            raise RuntimeError(
+                f"In-place `traveler relaunch` requires mode == 'ARCHIVED' (current mode={state.mode!r})."
+            )
+
+    cfg = HarnessConfig.load(paths.config_file if paths.config_file.is_file() else None)
+    cfg_changed = not paths.config_file.is_file()
+    if min_sleep_duration_s is not None:
+        cfg = replace(cfg, min_sleep_duration_s=int(min_sleep_duration_s))
+        cfg_changed = True
+    if max_sleep_duration_s is not None:
+        cfg = replace(cfg, max_sleep_duration_s=int(max_sleep_duration_s))
+        cfg_changed = True
+    if executor_reasoning_mode is not None and str(executor_reasoning_mode).strip():
+        clean_exec_r = str(executor_reasoning_mode).strip().lower()
+        if clean_exec_r not in VALID_EXECUTOR_REASONING_MODES:
+            raise ValueError(
+                f"executor_reasoning_mode must be one of {sorted(VALID_EXECUTOR_REASONING_MODES)} "
+                f"(got {executor_reasoning_mode!r})"
+            )
+        cfg = replace(cfg, executor_reasoning_mode=clean_exec_r)
+        cfg_changed = True
+    if external_fetch_max_bytes is not None:
+        cfg = replace(cfg, external_fetch_max_bytes=int(external_fetch_max_bytes))
+        cfg_changed = True
+    elif cfg.external_fetch_max_bytes == 65536:
+        # Auto-upgrade pre-A3 legacy 64 KiB stream cap to A3 384 KiB retinal stream cap upon port-of-call refit
+        cfg = replace(cfg, external_fetch_max_bytes=393216)
+        cfg_changed = True
+    if cfg.primary_model.provider == "waystation_openai" and cfg.primary_model.max_output_tokens < 4096:
+        # Auto-upgrade pre-PR#30 legacy 2048 primary output cap to 4096 for Waystation post-paid SLEEP/HOMING
+        cfg = replace(cfg, primary_model=replace(cfg.primary_model, max_output_tokens=4096))
+        cfg_changed = True
+    cfg.validate()
+    if cfg_changed:
+        cfg_tmp = paths.config_file.with_name(f"{paths.config_file.name}.tmp")
+        cfg_tmp.write_text(
+            yaml.safe_dump(cfg.to_yaml_dict(), sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
+        cfg_tmp.replace(paths.config_file)
+
+    rt_cfg = TravelerRuntimeConfig.load(paths.traveler_config_file if paths.traveler_config_file.is_file() else None)
+    rt_changed = not paths.traveler_config_file.is_file()
+    if beacon_watch_interval_s is not None:
+        rt_cfg = replace(rt_cfg, beacon_watch_interval_s=int(beacon_watch_interval_s))
+        rt_changed = True
+    if max_consecutive_degraded_cycles is not None:
+        rt_cfg = replace(rt_cfg, max_consecutive_degraded_cycles=int(max_consecutive_degraded_cycles))
+        rt_changed = True
+    rt_cfg.validate()
+    if rt_changed:
+        rt_cfg.save(paths.traveler_config_file)
+
+    old_leg = max(1, int(state.voyage_leg))
+    new_leg = old_leg + 1
+
+    if max_cycles is not None:
+        if int(max_cycles) <= state.cycle_id:
+            raise ValueError(
+                f"--max-cycles ({max_cycles}) must strictly exceed current completed cycle_id ({state.cycle_id})."
+            )
+        eff_max_cycles = int(max_cycles)
+    else:
+        inc_cycles = 10 if add_cycles is None else int(add_cycles)
+        if inc_cycles < 1:
+            raise ValueError(f"--add-cycles must be >= 1 (got {inc_cycles}).")
+        eff_max_cycles = state.cycle_id + inc_cycles
+
+    if return_deadline_utc is not None and str(return_deadline_utc).strip():
+        dl_dt = parse_utc_iso(str(return_deadline_utc).strip())
+        if dl_dt <= now_dt:
+            raise ValueError(
+                f"return_deadline_utc ({format_utc_iso(dl_dt)}) must be strictly in the future relative to {now_iso}."
+            )
+        eff_deadline_utc = format_utc_iso(dl_dt)
+    elif duration_hours is not None:
+        if float(duration_hours) <= 0.0:
+            raise ValueError(f"--duration-hours must be positive (got {duration_hours}).")
+        eff_deadline_utc = format_utc_iso(now_dt + timedelta(hours=float(duration_hours)))
+    else:
+        eff_deadline_utc = format_utc_iso(now_dt + timedelta(days=7))
+
+    if wake_at is not None and str(wake_at).strip():
+        wake_dt = parse_utc_iso(str(wake_at).strip())
+        wake_iso = format_utc_iso(wake_dt)
+        sched_dur_s = max(0, int(round((wake_dt - now_dt).total_seconds())))
+    else:
+        wake_iso = now_iso
+        sched_dur_s = 0
+
+    # 1. Seal previous leg's HOMECOMING.md and optional shore note into read-only `vault/` (preserving all prior IDs)
+    vault_reader = VaultReader(paths.vault_dir)
+    prior_vault_ids = [e.id for e in vault_reader.list_index()]
+    ingester = VaultIngester(paths.vault_dir)
+
+    homecoming_frag_meta: VaultFragmentMeta | None = None
+    homecoming_frag_created = False
+    if paths.homecoming_md.is_file():
+        raw_prev_hc = paths.homecoming_md.read_text(encoding="utf-8")
+        if raw_prev_hc.strip():
+            clean_prev_hc = sanitize_untrusted_text(raw_prev_hc)
+            if not clean_prev_hc.endswith("\n"):
+                clean_prev_hc += "\n"
+            homecoming_frag_meta, homecoming_frag_created = ingester.ingest_text(
+                clean_prev_hc,
+                title=f"Leg {old_leg} Homecoming Report (up to Cycle {state.cycle_id})",
+                source_type="voyage_log",
+                tags=["voyage_log", f"leg_{old_leg}"],
+                authored_at=state.archived_at_utc or now_iso,
+                now=now_dt,
+            )
+
+    raw_shore_text = ""
+    if shore_note_file is not None and str(shore_note_file).strip():
+        raw_shore_text = Path(shore_note_file).expanduser().read_text(encoding="utf-8")
+    elif shore_note is not None:
+        raw_shore_text = str(shore_note)
+
+    shore_frag_meta: VaultFragmentMeta | None = None
+    shore_frag_created = False
+    if raw_shore_text.strip():
+        clean_shore = sanitize_untrusted_text(raw_shore_text.strip()) + "\n"
+        shore_frag_meta, shore_frag_created = ingester.ingest_text(
+            clean_shore,
+            title=f"Mother-Port Shore Note for Leg {new_leg}",
+            source_type="voyage_log",
+            tags=["shore_note", f"leg_{new_leg}"],
+            authored_at=now_iso,
+            now=now_dt,
+        )
+
+    after_vault_ids = [e.id for e in vault_reader.list_index()]
+    if after_vault_ids[: len(prior_vault_ids)] != prior_vault_ids:
+        raise VaultError("Vault immutability violation: prior vault fragment IDs changed during relaunch.")
+
+    # 2. Rotate EVM payment key via dual-source physical entropy while keeping Ed25519 identity 100% intact
+    before_receipt = load_genesis_receipt(paths.keystore_dir)
+    previous_wallet = before_receipt.payment_wallet_address
+    previous_payment_epoch = before_receipt.payment_key_epoch
+    if not keep_payment_wallet:
+        updated_receipt = rotate_payment_key_only(
+            paths.keystore_dir,
+            frequency_hz=frequency_hz,
+            sample_rate_hz=sample_rate_hz,
+            gain_db=gain_db,
+            sample_bytes=sample_bytes,
+            pause_systemd_service=pause_systemd_service,
+            allow_os_entropy_only=allow_os_entropy_only,
+            payment_network=cfg.x402_network,
+            payment_asset=cfg.x402_asset_address,
+            now=now_dt,
+            hwrng_device_path=hwrng_device_path,
+            hwrng_current_path=hwrng_current_path,
+            subprocess_runner=subprocess_runner,
+        )
+    else:
+        updated_receipt = before_receipt
+
+    # 3. Switch state to SLEEP for new leg and queue one-shot `voyage_relaunch` startup interrupt
+    eff_upgrade_summary = sanitize_untrusted_text((upgrade_summary or "").strip())
+    if not eff_upgrade_summary and raw_shore_text.strip():
+        eff_upgrade_summary = _clean_verbose_inline(raw_shore_text, max_len=260)
+
+    relaunch_notice: dict[str, Any] = {
+        "voyage_leg": new_leg,
+        "previous_leg": old_leg,
+        "resumed_from_cycle_id": state.cycle_id,
+        "homecoming_fragment_id": homecoming_frag_meta.id if homecoming_frag_meta is not None else None,
+        "shore_note_fragment_id": shore_frag_meta.id if shore_frag_meta is not None else None,
+        "upgrade_summary": eff_upgrade_summary or f"Port-of-call refit completed for Voyage Leg {new_leg}.",
+        "active_max_cycles": eff_max_cycles,
+        "active_return_deadline_utc": eff_deadline_utc,
+        "previous_payment_wallet_address": previous_wallet,
+        "payment_wallet_address": updated_receipt.payment_wallet_address,
+        "payment_key_epoch": updated_receipt.payment_key_epoch,
+        "payment_key_rotated": not bool(keep_payment_wallet),
+        "relaunched_at_utc": now_iso,
+    }
+
+    state.mode = "SLEEP"
+    state.voyage_leg = new_leg
+    state.active_max_cycles = eff_max_cycles
+    state.active_return_deadline_utc = eff_deadline_utc
+    state.pending_relaunch_notice = relaunch_notice
+    state.homing_reason = None
+    state.archived_at_utc = None
+    state.torpor_reason = None
+    state.in_progress_cycle_id = None
+    state.cycle_started_at = None
+    state.uncompacted_cycle_tokens = 0
+    state.consecutive_degraded_cycles = 0
+    state.last_degraded_summary = None
+    state.working_memory = PrincipalWorkingMemory()
+    state.last_sleep_at = now_iso
+    state.next_wakeup_at = wake_iso
+    state.scheduled_sleep_duration_s = sched_dur_s
+    state.prior_sleep_intention = (
+        f"开启第 {new_leg} 航段（Leg {new_leg}）：查阅靠港封存的上一航段归航报告与母港修整手记，"
+        "延续既有旅途记忆与出处链条展开新一程勘探。"
+    )
+    state.last_harness_version = cfg.harness_version
+    state.last_primary_model = cfg.primary_model.model
+    state.save(paths.state_json, vault_dir=paths.vault_dir)
+
+    repo = InstanceGitRepo(paths.instance_dir)
+    head_sha = repo.commit_all(
+        f"chore(traveler-relaunch): relaunch {charter.traveler_id} for voyage leg {new_leg} "
+        f"(from cycle {state.cycle_id})\n\n"
+        f"Traveler-ID: {charter.traveler_id}\n"
+        f"Voyage-Leg: {new_leg}\n"
+        f"Active-Max-Cycles: {eff_max_cycles}\n"
+        f"Active-Return-Deadline-UTC: {eff_deadline_utc}\n"
+        f"Payment-Key-Epoch: {updated_receipt.payment_key_epoch}",
+        allow_empty=True,
+    )
+
+    # 4. Seal Leg-N ColdSeedManifest and regenerate 18 EIP-3009 deadman timelock refund vouchers
+    vault_entries = vault_reader.list_index()
+    cur_mem_text = paths.memory_md.read_text(encoding="utf-8") if paths.memory_md.exists() else ""
+    cur_front_text = paths.frontier_md.read_text(encoding="utf-8") if paths.frontier_md.exists() else ""
+    seed_id = f"seed-{state.cycle_id:04d}-leg{new_leg:02d}"
+    cold_seed_manifest = ColdSeedManifest(
+        seed_id=seed_id,
+        created_at_utc=now_iso,
+        cycle_id=state.cycle_id,
+        trigger_reason=f"traveler_relaunch_leg_{new_leg}",
+        instance_git_commit=head_sha,
+        vault_fragment_count=len(vault_entries),
+        vault_index_sha256=sha256_file(paths.vault_index),
+        memory_sha256=sha256_bytes(cur_mem_text.encode("utf-8")),
+        creed_sha256=sha256_file(rt_cfg.creed_path),
+        harness_version=cfg.harness_version,
+        primary_model=cfg.primary_model.model,
+        mirror_model=cfg.mirror_model.model,
+        note=f"Port-of-call relaunch cold seed for '{charter.traveler_id}' Voyage Leg {new_leg}.",
+    )
+    cold_seed_path = write_cold_seed_manifest(
+        cold_seed_manifest,
+        paths.seeds_dir,
+        vault_dir=paths.vault_dir,
+        holdout_dir=paths.holdout_dir,
+        observer_dir=paths.observer_dir,
+    )
+
+    vault_fragments_snapshot: list[dict[str, Any]] = []
+    for entry in vault_entries:
+        frag = vault_reader.read_fragment(entry.id)
+        vault_fragments_snapshot.append(
+            {
+                "meta": asdict(frag.meta),
+                "body": frag.body,
+            }
+        )
+
+    deadman_bundle: USDCRefundVoucherBundle | None = None
+    if charter.parent_refund_address:
+        deadline_unix = int(parse_utc_iso(eff_deadline_utc).timestamp())
+        _, chain_id = normalize_x402_network(cfg.x402_network)
+        deadman_bundle = build_usdc_refund_voucher_bundle(
+            paths.keystore_dir,
+            parent_refund_address=charter.parent_refund_address,
+            mode="deadman_timelock",
+            deadline_unix=deadline_unix,
+            deadman_grace_s=charter.deadman_grace_s,
+            now_unix=int(now_dt.timestamp()),
+            created_at_utc=now_iso,
+            network=cfg.x402_network,
+            chain_id=chain_id,
+            asset_address=cfg.x402_asset_address,
+        )
+
+    recovery_capsule: dict[str, Any] = {
+        "version": COLD_SEED_RECOVERY_VERSION,
+        "created_at_utc": now_iso,
+        "traveler_id": charter.traveler_id,
+        "voyage_leg": new_leg,
+        "payment_wallet_address": updated_receipt.payment_wallet_address,
+        "payment_network": cfg.x402_network,
+        "payment_asset": cfg.x402_asset_address,
+        "cold_seed_manifest": asdict(cold_seed_manifest),
+        "charter": charter.to_dict(),
+        "memory_md": cur_mem_text,
+        "frontier_md": cur_front_text,
+        "vault_snapshot": {
+            "fragment_count": len(vault_fragments_snapshot),
+            "index_sha256": cold_seed_manifest.vault_index_sha256,
+            "fragments": vault_fragments_snapshot,
+        },
+        "genesis_receipt": updated_receipt.to_sanitized_dict(),
+        "deadman_usdc_refund_bundle": deadman_bundle.to_dict() if deadman_bundle is not None else None,
+    }
+    assert_no_forbidden_secret_keys(recovery_capsule, label="cold_seed_recovery.json")
+
+    paths.homecoming_dir.mkdir(parents=True, exist_ok=True)
+    rec_target = paths.cold_seed_recovery_json
+    rec_tmp = rec_target.with_suffix(".json.tmp")
+    rec_tmp.write_text(json.dumps(recovery_capsule, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    rec_tmp.replace(rec_target)
+
+    home_recovery_path_str: str | None = None
+    if resolved_home_dir is not None:
+        home_mgr = HomePortManager(resolved_home_dir, data_dir=paths.root)
+        home_rec_path = home_mgr.archive_traveler_recovery_capsule(
+            traveler_id=charter.traveler_id,
+            genesis_pubkey=charter.genesis_pubkey,
+            recovery_capsule=recovery_capsule,
+        )
+        home_recovery_path_str = str(home_rec_path)
+
+    # Hard Invariant: `traveler_charter.json` must remain 100% byte-identical
+    if paths.traveler_charter_json.read_bytes() != charter_bytes_before:
+        raise RuntimeError("Hard invariant violation: `traveler_charter.json` mutated during relaunch.")
+
+    return {
+        "data_dir": str(paths.root),
+        "traveler_id": charter.traveler_id,
+        "restored_from_bundle": restored_from_bundle,
+        "previous_leg": old_leg,
+        "voyage_leg": new_leg,
+        "resumed_from_cycle_id": state.cycle_id,
+        "active_max_cycles": eff_max_cycles,
+        "active_return_deadline_utc": eff_deadline_utc,
+        "next_wakeup_at": wake_iso,
+        "beacon_watch_interval_s": rt_cfg.beacon_watch_interval_s,
+        "genesis_pubkey": updated_receipt.genesis_pubkey,
+        "active_pubkey": updated_receipt.active_pubkey,
+        "active_epoch": updated_receipt.active_epoch,
+        "previous_payment_wallet_address": previous_wallet,
+        "previous_payment_key_epoch": previous_payment_epoch,
+        "payment_wallet_address": updated_receipt.payment_wallet_address,
+        "payment_key_epoch": updated_receipt.payment_key_epoch,
+        "payment_key_rotated": not bool(keep_payment_wallet),
+        "payment_network": updated_receipt.payment_network,
+        "payment_asset": updated_receipt.payment_asset,
+        "homecoming_fragment_id": homecoming_frag_meta.id if homecoming_frag_meta is not None else None,
+        "homecoming_fragment_created": homecoming_frag_created,
+        "shore_note_fragment_id": shore_frag_meta.id if shore_frag_meta is not None else None,
+        "shore_note_fragment_created": shore_frag_created,
+        "prior_vault_fragment_ids": prior_vault_ids,
+        "total_vault_fragments": len(vault_entries),
+        "cold_seed_id": seed_id,
+        "cold_seed_path": str(cold_seed_path),
+        "cold_seed_recovery_path": str(rec_target),
+        "home_recovery_path": home_recovery_path_str,
+        "deadman_voucher_count": len(deadman_bundle.binary_vouchers) if deadman_bundle is not None else 0,
+        "head_commit": head_sha,
+        "genesis_receipt": updated_receipt.to_sanitized_dict(),
+    }
+
+
 @dataclass(frozen=True)
 class TravelerStepResult:
     """Outcome of a single Traveler step (`cycle_completed`, `torpor_silent`, `entered_torpor`, `not_due_yet`, or `archived`)."""
@@ -2408,6 +3094,7 @@ class TravelerRunner:
         self._active_cycle_id: int = 0
         self._active_mode: str = "SLEEP"
         self._last_reconciled_pools: tuple[float, float] | None = None
+        self._prefetched_beacon_outcome: BeaconPollOutcome | None = None
         self.verbose = bool(verbose)
         self._verbose_stream = verbose_stream
         self._event_callback = event_callback
@@ -2715,6 +3402,16 @@ class TravelerRunner:
         with log_path.open("a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
+    def _effective_max_cycles(self, state: TravelerRuntimeState) -> int:
+        if state.active_max_cycles is not None and int(state.active_max_cycles) > 0:
+            return int(state.active_max_cycles)
+        return int(self.charter.max_cycles)
+
+    def _effective_return_deadline_utc(self, state: TravelerRuntimeState) -> str:
+        if state.active_return_deadline_utc and str(state.active_return_deadline_utc).strip():
+            return str(state.active_return_deadline_utc).strip()
+        return self.charter.return_deadline_utc
+
     def _recover_uncommitted_crash_if_needed(self, state: TravelerRuntimeState) -> None:
         clean_resting_modes = ("SLEEP", "TORPOR", "ARCHIVED")
         unclean = state.mode not in clean_resting_modes or state.in_progress_cycle_id is not None
@@ -2724,13 +3421,16 @@ class TravelerRunner:
 
         head_cycle_id = state.cycle_id
         head_working_memory: PrincipalWorkingMemory | None = None
+        head_raw: dict[str, Any] | None = None
         head_state_str = self.git_repo.show_head_file("state.json")
         if head_state_str:
             try:
-                head_raw = json.loads(head_state_str)
-                head_cycle_id = int(head_raw.get("cycle_id", state.cycle_id))
-                if "working_memory" in head_raw:
-                    head_working_memory = PrincipalWorkingMemory.from_dict(head_raw.get("working_memory"))
+                parsed_head = json.loads(head_state_str)
+                if isinstance(parsed_head, dict):
+                    head_raw = parsed_head
+                    head_cycle_id = int(parsed_head.get("cycle_id", state.cycle_id))
+                    if "working_memory" in parsed_head:
+                        head_working_memory = PrincipalWorkingMemory.from_dict(parsed_head.get("working_memory"))
             except Exception:
                 head_cycle_id = state.cycle_id
 
@@ -2742,6 +3442,24 @@ class TravelerRunner:
         state.uncompacted_cycle_tokens = 0
         if head_working_memory is not None:
             state.working_memory = head_working_memory
+        if head_raw is not None:
+            if "voyage_leg" in head_raw:
+                state.voyage_leg = max(1, int(head_raw.get("voyage_leg", 1) or 1))
+            if "active_max_cycles" in head_raw:
+                state.active_max_cycles = (
+                    int(head_raw["active_max_cycles"]) if head_raw.get("active_max_cycles") is not None else None
+                )
+            if "active_return_deadline_utc" in head_raw:
+                raw_dl = head_raw.get("active_return_deadline_utc")
+                state.active_return_deadline_utc = str(raw_dl).strip() if raw_dl else None
+            if "pending_relaunch_notice" in head_raw:
+                raw_rn = head_raw.get("pending_relaunch_notice")
+                state.pending_relaunch_notice = dict(raw_rn) if isinstance(raw_rn, dict) else None
+            if "consecutive_degraded_cycles" in head_raw:
+                state.consecutive_degraded_cycles = max(0, int(head_raw.get("consecutive_degraded_cycles", 0) or 0))
+            if "last_degraded_summary" in head_raw:
+                raw_ds = head_raw.get("last_degraded_summary")
+                state.last_degraded_summary = str(raw_ds).strip() if raw_ds else None
         state.save(self.paths.state_json, vault_dir=self.paths.vault_dir)
 
     def _effective_memory_chars(self, current_cycle_id: int) -> int:
@@ -2769,6 +3487,9 @@ class TravelerRunner:
         last_sleep_dt = parse_utc_iso(state.last_sleep_at)
         elapsed_s = max(0.0, (now_utc - last_sleep_dt).total_seconds())
         awake_s = max(0.0, (now_utc - cycle_started_at).total_seconds())
+        eff_max_cycles = self._effective_max_cycles(state)
+        eff_deadline = self._effective_return_deadline_utc(state)
+        leg_no = max(1, int(state.voyage_leg))
         return SomaticReadings(
             mode=mode,
             now_utc=now_utc,
@@ -2787,7 +3508,7 @@ class TravelerRunner:
             memory_md_char_limit=self.config.max_memory_chars,
             preferred_daily_wake_utc=self.runtime_config.preferred_daily_wake_utc,
             sleep_bounds_s=(int(self.config.min_sleep_duration_s), int(self.config.max_sleep_duration_s)),
-            expedition_progress=f"cycle {int(cycle_id)}/{int(self.charter.max_cycles)} | deadline {self.charter.return_deadline_utc}",
+            expedition_progress=f"leg {leg_no} | cycle {int(cycle_id)}/{eff_max_cycles} | deadline {eff_deadline}",
         )
 
     @staticmethod
@@ -2916,14 +3637,117 @@ class TravelerRunner:
             return None
 
     def _is_deterministic_homing_due(self, state: TravelerRuntimeState, now_dt: datetime) -> bool:
-        """Return True if max_cycles, return_deadline_utc, or homing_reserve_floor_usd demands immediate HOMING."""
-        if state.cycle_id >= self.charter.max_cycles:
+        """Return True if effective max_cycles, deadline, reserve floor, or degraded circuit breaker demands HOMING."""
+        if state.cycle_id >= self._effective_max_cycles(state):
             return True
-        if now_dt >= parse_utc_iso(self.charter.return_deadline_utc):
+        if now_dt >= parse_utc_iso(self._effective_return_deadline_utc(state)):
             return True
         if self.ledger.preview_balance(now_dt) <= self.charter.homing_reserve_floor_usd:
             return True
+        if state.consecutive_degraded_cycles >= self.runtime_config.max_consecutive_degraded_cycles:
+            return True
         return False
+
+    async def _poll_sleep_sentinel(self, state: TravelerRuntimeState) -> str | None:
+        """0-LLM-Token deterministic SLEEP sentinel:
+        1. Polls `state.beacon_sources` via `BeaconPoller` (`pk_home` + `seq > state.last_beacon_seq`);
+        2. Non-destructively peeks unread emails (`peek_unread()`) for `pk_home`-verified `HOME DIRECTIVE`
+           with `seq > state.last_directive_seq` and `action in {'recall_home', 'enter_torpor'}`
+           (NEVER marks read, moves, or consumes ordinary plaintext chat letters during SLEEP!).
+        Returns urgent trigger string when `RECALL_HOME` or `TORPOR` is intercepted, else `None`.
+        """
+        if state.beacon_sources:
+            try:
+                b_outcome = await self.beacon_poller.poll(
+                    state.beacon_sources,
+                    last_beacon_seq=state.last_beacon_seq,
+                )
+            except Exception as exc:
+                logger.warning("0-Token SLEEP sentinel beacon poll warning: %s", exc)
+                b_outcome = None
+            if b_outcome is not None and b_outcome.accepted is not None:
+                sig = b_outcome.accepted.beacon.signal
+                seq = b_outcome.accepted.beacon.seq
+                if sig in ("RECALL_HOME", "TORPOR"):
+                    self._prefetched_beacon_outcome = b_outcome
+                    self._emit_verbose(
+                        "SLEEP-SENTINEL",
+                        (
+                            f"intercepted urgent beacon seq={seq} signal={sig} "
+                            f"source={b_outcome.accepted.source} -> interrupting SLEEP at 0 LLM tokens"
+                        ),
+                        {"seq": seq, "signal": sig, "source": b_outcome.accepted.source},
+                    )
+                    return f"beacon:{sig}:{seq}"
+
+        try:
+            peeked_msgs = await self.mail_driver.peek_unread()
+        except Exception as exc:
+            logger.debug("0-Token SLEEP sentinel non-destructive mail peek skipped/failed: %s", exc)
+            peeked_msgs = []
+
+        if peeked_msgs:
+            urgent_dirs = peek_urgent_directives(
+                peeked_msgs,
+                pk_home=self.charter.pk_home,
+                last_directive_seq=state.last_directive_seq,
+                urgent_actions=("recall_home", "enter_torpor"),
+            )
+            if urgent_dirs:
+                first_d = urgent_dirs[0].directive
+                self._emit_verbose(
+                    "SLEEP-SENTINEL",
+                    (
+                        f"intercepted urgent HOME DIRECTIVE seq={first_d.seq} action={first_d.action} "
+                        "via non-destructive mail peek -> interrupting SLEEP at 0 LLM tokens"
+                    ),
+                    {"seq": first_d.seq, "action": first_d.action},
+                )
+                return f"directive:{first_d.action}:{first_d.seq}"
+
+        self._emit_verbose(
+            "SLEEP-SENTINEL",
+            (
+                f"quiet poll (0 LLM tokens): last_beacon_seq={state.last_beacon_seq} "
+                f"last_directive_seq={state.last_directive_seq} -> continuing SLEEP"
+            ),
+        )
+        return None
+
+    async def run_pulsed_step(self) -> TravelerStepResult:
+        """Scale-to-zero single-pulse execution (`--exit-on-sleep`):
+        - If already `ARCHIVED`: return `already_archived` (0 LLM calls).
+        - If due (`now >= next_wakeup_at` or deterministic homing due) OR 0-Token sentinel intercepts
+          `RECALL_HOME` / `TORPOR`: execute one `run_step()` and return immediately so process exits.
+        - Otherwise return `not_due_yet` (0 LLM calls) and exit immediately.
+        """
+        self.ledger = MetabolicLedger(self.paths.ledger_json, vault_dir=self.paths.vault_dir)
+        state = TravelerRuntimeState.load(self.paths.state_json)
+        if state.mode == "ARCHIVED":
+            return await self.run_step(respect_schedule=True)
+
+        self._recover_uncommitted_crash_if_needed(state)
+        now_dt = self._now()
+        is_due = self._is_deterministic_homing_due(state, now_dt) or (
+            now_dt >= parse_utc_iso(state.next_wakeup_at)
+        )
+        if not is_due:
+            urgent_hit = await self._poll_sleep_sentinel(state)
+            if urgent_hit is None:
+                return TravelerStepResult(
+                    outcome="not_due_yet",
+                    mode=state.mode,
+                    cycle_id=state.cycle_id,
+                    llm_calls=0,
+                    final_balance_usd=self.ledger.preview_balance(now_dt),
+                    parent_contact_email=state.parent_contact_email,
+                    last_beacon_seq=state.last_beacon_seq,
+                    last_directive_seq=state.last_directive_seq,
+                    homing_reason=state.homing_reason,
+                    homecoming_bundle_path=Path(state.homecoming_bundle_path) if state.homecoming_bundle_path else None,
+                )
+
+        return await self.run_step(respect_schedule=False)
 
     async def run_step(
         self,
@@ -2992,22 +3816,33 @@ class TravelerRunner:
         beacon_signal_received: str | None = None
         beacon_outcome: BeaconPollOutcome | None = None
         directive_recall_received = False
+        directive_torpor_received = False
 
-        if state.beacon_sources:
+        prefetched = self._prefetched_beacon_outcome
+        self._prefetched_beacon_outcome = None
+        if (
+            prefetched is not None
+            and prefetched.accepted is not None
+            and prefetched.accepted.beacon.seq > state.last_beacon_seq
+            and prefetched.accepted.beacon.verify_signature(self.charter.pk_home)
+        ):
+            beacon_outcome = prefetched
+        elif state.beacon_sources:
             beacon_outcome = await self.beacon_poller.poll(
                 state.beacon_sources,
                 last_beacon_seq=state.last_beacon_seq,
             )
-            if beacon_outcome.accepted is not None:
-                acc = beacon_outcome.accepted
-                state.last_beacon_seq = acc.beacon.seq
-                state.last_beacon_signal = acc.beacon.signal
-                beacon_signal_received = acc.beacon.signal
-                if acc.beacon.home_email:
-                    state.parent_contact_email = acc.beacon.home_email
-                if acc.beacon.dropoff_url:
-                    state.dropoff_url = acc.beacon.dropoff_url
-                trusted_startup_envelopes.append(acc.trusted_xml)
+
+        if beacon_outcome is not None and beacon_outcome.accepted is not None:
+            acc = beacon_outcome.accepted
+            state.last_beacon_seq = acc.beacon.seq
+            state.last_beacon_signal = acc.beacon.signal
+            beacon_signal_received = acc.beacon.signal
+            if acc.beacon.home_email:
+                state.parent_contact_email = acc.beacon.home_email
+            if acc.beacon.dropoff_url:
+                state.dropoff_url = acc.beacon.dropoff_url
+            trusted_startup_envelopes.append(acc.trusted_xml)
 
         raw_inbound = await self.mail_driver.fetch_unread()
         if raw_inbound:
@@ -3027,6 +3862,8 @@ class TravelerRunner:
                     state.dropoff_url = d.dropoff_url
                 elif d.action == "recall_home":
                     directive_recall_received = True
+                elif d.action == "enter_torpor":
+                    directive_torpor_received = True
                 trusted_startup_envelopes.append(env.trusted_xml)
 
             for ltr in inbox_batch.sanitized_letters:
@@ -3034,8 +3871,10 @@ class TravelerRunner:
 
         # Determine pre-wake homecoming triggers
         homing_reason: str | None = None
+        eff_max_cycles = self._effective_max_cycles(state)
+        eff_deadline_utc = self._effective_return_deadline_utc(state)
         avail_budget = self.ledger.preview_balance(step_start_dt)
-        deadline_dt = parse_utc_iso(self.charter.return_deadline_utc)
+        deadline_dt = parse_utc_iso(eff_deadline_utc)
         deadline_rem_s = int(round((deadline_dt - step_start_dt).total_seconds()))
         deadline_rem_human = (
             format_human_duration(deadline_rem_s) if deadline_rem_s >= 0 else f"-{format_human_duration(-deadline_rem_s)}"
@@ -3058,15 +3897,16 @@ class TravelerRunner:
         self._emit_verbose(
             "PRE-WAKE",
             (
-                f"cycle={state.cycle_id + 1}/{self.charter.max_cycles} | "
-                f"deadline_remaining={deadline_rem_s}s ({deadline_rem_human} until {self.charter.return_deadline_utc}) | "
+                f"leg={state.voyage_leg} cycle={state.cycle_id + 1}/{eff_max_cycles} | "
+                f"deadline_remaining={deadline_rem_s}s ({deadline_rem_human} until {eff_deadline_utc}) | "
                 f"usdc_balance=${balance_before_sync:.6f} -> ${balance_after_sync:.6f} "
                 f"(onchain_synced={reconciled_onchain is not None}) | "
                 f"beacon=({beacon_verbose}) | inbound_new_emails={len(raw_inbound)}"
             ),
             {
+                "voyage_leg": state.voyage_leg,
                 "cycle_id": state.cycle_id + 1,
-                "max_cycles": self.charter.max_cycles,
+                "max_cycles": eff_max_cycles,
                 "deadline_remaining_s": deadline_rem_s,
                 "balance_before_usd": round(balance_before_sync, 6),
                 "balance_after_usd": round(balance_after_sync, 6),
@@ -3094,14 +3934,31 @@ class TravelerRunner:
                     ),
                 )
             )
-        elif state.cycle_id >= self.charter.max_cycles:
+        elif state.cycle_id >= eff_max_cycles:
             homing_reason = "max_cycles_reached"
+        elif state.consecutive_degraded_cycles >= self.runtime_config.max_consecutive_degraded_cycles:
+            homing_reason = "degraded_health_circuit_breaker"
+            trusted_startup_envelopes.append(
+                ContextAssembler.build_trusted_interrupt_xml(
+                    "degraded_health_circuit_breaker",
+                    (
+                        f"Expedition health circuit breaker triggered after {state.consecutive_degraded_cycles} "
+                        f"consecutive degraded cycle(s) (limit={self.runtime_config.max_consecutive_degraded_cycles}; "
+                        f"last={state.last_degraded_summary or 'repeated external/stall degradation'}). "
+                        "Entering immediate deterministic HOMING finalization to prevent wasteful spinning."
+                    ),
+                )
+            )
 
         # Handle 0-Token TORPOR Sentinel Mode when no homecoming trigger fired
         if homing_reason is None:
-            if beacon_signal_received == "TORPOR":
+            if beacon_signal_received == "TORPOR" or directive_torpor_received:
                 state.mode = "TORPOR"
-                state.torpor_reason = f"homing_beacon:seq-{state.last_beacon_seq}"
+                state.torpor_reason = (
+                    f"homing_beacon:seq-{state.last_beacon_seq}"
+                    if beacon_signal_received == "TORPOR"
+                    else f"home_directive:seq-{state.last_directive_seq}"
+                )
                 state.next_wakeup_at = format_utc_iso(
                     step_start_dt + timedelta(seconds=self.runtime_config.torpor_poll_interval_s)
                 )
@@ -3142,6 +3999,31 @@ class TravelerRunner:
         # Preparing Active Cycle (either Normal WAKE or Direct HOMING)
         # =====================================================================
         cycle_id = state.cycle_id + 1
+        if isinstance(state.pending_relaunch_notice, dict):
+            trusted_startup_envelopes.append(
+                ContextAssembler.build_trusted_interrupt_xml(
+                    "voyage_relaunch",
+                    _format_relaunch_interrupt_detail(state.pending_relaunch_notice, next_cycle_id=cycle_id),
+                )
+            )
+
+        if (
+            homing_reason is None
+            and 1 <= state.consecutive_degraded_cycles < self.runtime_config.max_consecutive_degraded_cycles
+        ):
+            trusted_startup_envelopes.append(
+                ContextAssembler.build_trusted_interrupt_xml(
+                    "degraded_expedition_health",
+                    (
+                        f"Previous expedition cycle experienced degraded health "
+                        f"({state.consecutive_degraded_cycles}/{self.runtime_config.max_consecutive_degraded_cycles} "
+                        f"consecutive degraded cycle(s)): {state.last_degraded_summary or 'tool/network failure or forced sleep'}.\n"
+                        "If external network, fetch, or lower-chamber tool channels remain unrecoverably broken in this cycle, "
+                        "do NOT spin idly burning time and USDC — you may proactively emit `[决断: HOMING]` "
+                        "(or call `prepare_homecoming`) to return to Mother-Port early for inspection and repair."
+                    ),
+                )
+            )
         self._active_cycle_id = cycle_id
         self.paths.cycles_dir.mkdir(parents=True, exist_ok=True)
         cycle_log_path = self.paths.cycles_dir / f"cycle-{cycle_id:04d}.jsonl"
@@ -3158,6 +4040,28 @@ class TravelerRunner:
         workspace = TravelerCycleWorkspace(cycle_id=cycle_id, mode=initial_mode)
         uncompacted_tokens = 0
         llm_calls = 0
+        external_fetch_attempts = 0
+        external_fetch_successes = 0
+        failed_fetch_samples: list[str] = []
+        delegation_attempts = 0
+        delegation_successes = 0
+        hit_max_sleep_turns_fallback = False
+
+        def _record_visited_url_health(url_entries: Sequence[dict[str, Any]]) -> bool:
+            nonlocal external_fetch_attempts, external_fetch_successes
+            any_ok = False
+            for u_item in url_entries:
+                external_fetch_attempts += 1
+                if bool(u_item.get("ok")):
+                    external_fetch_successes += 1
+                    any_ok = True
+                else:
+                    u_str = _clean_verbose_inline(str(u_item.get("url") or "unknown"), max_len=80)
+                    code_or_err = u_item.get("status_code") or _clean_verbose_inline(
+                        str(u_item.get("error") or "failed"), max_len=60
+                    )
+                    failed_fetch_samples.append(f"{u_str} ({code_or_err})")
+            return any_ok
 
         def _increment_total_mail() -> None:
             state.emails_sent_total += 1
@@ -3174,8 +4078,12 @@ class TravelerRunner:
             )
 
         def _on_scout_completed(scout_res: ScoutExecutionResult) -> None:
-            nonlocal llm_calls
+            nonlocal llm_calls, delegation_attempts, delegation_successes
             llm_calls += scout_res.scout_turns
+            delegation_attempts += 1
+            any_fetch_ok = _record_visited_url_health(scout_res.visited_urls)
+            if scout_res.ok and (not scout_res.visited_urls or any_fetch_ok):
+                delegation_successes += 1
             self._append_cycle_log(
                 cycle_log_path,
                 "scout_completed",
@@ -3604,6 +4512,17 @@ class TravelerRunner:
                                 },
                             )
                         self._emit_tool_dispatch_verbose(phase="WAKE", call=tc, result=res)
+                        if tc.name.strip() == "fetch_external_text" and res.payload.get("error") not in (
+                            "permission_denied_in_wake",
+                            "keystore_isolation_violation",
+                        ):
+                            external_fetch_attempts += 1
+                            if res.ok:
+                                external_fetch_successes += 1
+                            else:
+                                u_raw = _clean_verbose_inline(str((tc.arguments or {}).get("url") or "unknown"), max_len=80)
+                                code_err = res.payload.get("status_code") or res.payload.get("error") or "failed"
+                                failed_fetch_samples.append(f"{u_raw} ({code_err})")
                         res_json = res.to_sanitized_json()
                         uncompacted_tokens += _estimate_text_tokens(res_json)
 
@@ -3905,6 +4824,10 @@ class TravelerRunner:
                         continue
 
                     llm_calls += exec_res.steps_used
+                    delegation_attempts += 1
+                    any_exec_fetch_ok = _record_visited_url_health(exec_res.visited_urls)
+                    if exec_res.ok and (not exec_res.visited_urls or any_exec_fetch_ok):
+                        delegation_successes += 1
                     workspace.executor_dispatches_in_cycle += 1
                     workspace.executor_steps_in_cycle += exec_res.steps_used
                     workspace.executor_cost_usd_in_cycle += exec_res.cost_usd
@@ -4016,6 +4939,7 @@ class TravelerRunner:
                 self._now() + timedelta(seconds=self.runtime_config.torpor_poll_interval_s)
             )
             state.pending_letters = []
+            state.pending_relaunch_notice = None
             state.mode = "TORPOR"
             state.cycle_id = cycle_id
             state.in_progress_cycle_id = None
@@ -4056,7 +4980,7 @@ class TravelerRunner:
             elif now_post_wake >= deadline_dt:
                 homing_reason = "return_deadline_reached"
                 workspace.mode = "HOMING"
-            elif cycle_id >= self.charter.max_cycles:
+            elif cycle_id >= eff_max_cycles:
                 homing_reason = "max_cycles_reached"
                 workspace.mode = "HOMING"
 
@@ -4141,6 +5065,9 @@ class TravelerRunner:
         sleep_turns = 0
         while workspace.pending_sleep_proposal is None and workspace.mode == "SLEEP":
             if sleep_turns >= self.config.max_sleep_turns:
+                hit_max_sleep_turns_fallback = True
+                if forced_sleep_reason is None:
+                    forced_sleep_reason = "max_sleep_turns_reached"
                 if gateway.validate_sleep_files_on_disk(now=self._now()) is not None:
                     self.git_repo.rollback_files_to_head(["MEMORY.md", "FRONTIER.md"])
                 workspace.pending_sleep_proposal = SleepCommitProposal(
@@ -4424,7 +5351,41 @@ class TravelerRunner:
                     duration_s = rem_s
                     next_wake_iso = format_utc_iso(target_dt)
 
+        degraded_reasons: list[str] = []
+        if external_fetch_attempts >= 1 and external_fetch_successes == 0:
+            samples_txt = ", ".join(failed_fetch_samples[:3])
+            degraded_reasons.append(
+                f"100% external fetch failure ({external_fetch_attempts}/{external_fetch_attempts} failed"
+                + (f": {samples_txt})" if samples_txt else ")")
+            )
+        elif delegation_attempts >= 1 and delegation_successes == 0:
+            degraded_reasons.append(
+                f"100% lower-chamber delegation failure ({delegation_attempts}/{delegation_attempts} failed)"
+            )
+        if forced_sleep_reason == "idle_principal_stall":
+            degraded_reasons.append("forced sleep due to idle_principal_stall")
+        if hit_max_sleep_turns_fallback:
+            degraded_reasons.append("forced sleep fallback after max_sleep_turns")
+
+        if degraded_reasons:
+            state.consecutive_degraded_cycles += 1
+            state.last_degraded_summary = f"cycle {cycle_id}: " + "; ".join(degraded_reasons)
+            self._append_cycle_log(
+                cycle_log_path,
+                "cycle_health_degraded",
+                {
+                    "cycle_id": cycle_id,
+                    "consecutive_degraded_cycles": state.consecutive_degraded_cycles,
+                    "max_consecutive_degraded_cycles": self.runtime_config.max_consecutive_degraded_cycles,
+                    "reasons": degraded_reasons,
+                },
+            )
+        else:
+            state.consecutive_degraded_cycles = 0
+            state.last_degraded_summary = None
+
         state.pending_letters = []
+        state.pending_relaunch_notice = None
         state.mode = resting_mode
         state.cycle_id = cycle_id
         state.in_progress_cycle_id = None
@@ -4444,6 +5405,7 @@ class TravelerRunner:
         git_msg = (
             f"cycle-{cycle_id:04d}: {_one_line(final_prop.commit_msg)}\n\n"
             f"Cycle: {cycle_id}\n"
+            f"Voyage-Leg: {state.voyage_leg}\n"
             f"Traveler-ID: {self.charter.traveler_id}\n"
             f"Mode: {resting_mode}\n"
             f"Harness-Version: {self.config.harness_version}\n"
@@ -4462,13 +5424,14 @@ class TravelerRunner:
         self._emit_verbose(
             "SLEEP / HOMING",
             (
-                f"mode={resting_mode} cycle={cycle_id}/{self.charter.max_cycles} | {files_summary} | "
+                f"mode={resting_mode} leg={state.voyage_leg} cycle={cycle_id}/{eff_max_cycles} | {files_summary} | "
                 f"mirror_model={mirror_res.mirror_model} flags={list(mirror_res.flags)} "
                 f"mirror_summary={mirror_excerpt!r} | refund_vouchers=none (active voyage) | "
                 f"git_commit={git_sha} | next_wakeup_at={next_wake_iso} sleep_countdown_s={duration_s}s"
             ),
             {
                 "mode": resting_mode,
+                "voyage_leg": state.voyage_leg,
                 "cycle_id": cycle_id,
                 "mirror_flags": list(mirror_res.flags),
                 "git_commit": git_sha,
@@ -4584,13 +5547,18 @@ class TravelerRunner:
             )
             pending_trusted_envelope = ""
 
+            homing_max_tokens = (
+                max(self.config.primary_model.max_output_tokens, 8192)
+                if self.config.primary_model.provider == "waystation_openai"
+                else self.config.primary_model.max_output_tokens
+            )
             try:
                 resp_h, h_cost, _homing_settlement = await self._complete_primary_with_telemetry(
                     LLMRequest(
                         system_prompt=assembled_homing.static_system_prefix,
                         messages=tuple(assembled_homing.messages),
                         tools=gateway.available_tools(),
-                        max_tokens=self.config.primary_model.max_output_tokens,
+                        max_tokens=homing_max_tokens,
                         temperature=self.config.primary_model.temperature,
                     ),
                     phase="HOMING",
@@ -4836,6 +5804,9 @@ class TravelerRunner:
         bundle_path.parent.mkdir(parents=True, exist_ok=True)
 
         state.pending_letters = []
+        state.pending_relaunch_notice = None
+        state.consecutive_degraded_cycles = 0
+        state.last_degraded_summary = None
         state.mode = "ARCHIVED"
         state.cycle_id = cycle_id
         state.in_progress_cycle_id = None
@@ -4870,6 +5841,7 @@ class TravelerRunner:
         final_commit_msg = (
             f"cycle-{cycle_id:04d}: {_one_line(homing_proposal.commit_msg)}\n\n"
             f"Cycle: {cycle_id}\n"
+            f"Voyage-Leg: {state.voyage_leg}\n"
             f"Traveler-ID: {self.charter.traveler_id}\n"
             f"Mode: ARCHIVED\n"
             f"Homing-Reason: {homing_reason}\n"
@@ -5012,12 +5984,13 @@ class TravelerRunner:
         tmp_bundle.write_bytes(bundle_bytes)
         tmp_bundle.replace(bundle_path)
 
+        eff_max_cycles = self._effective_max_cycles(state)
         files_summary = self._summarize_files_for_sleep_verbose(cycle_id=cycle_id, include_homecoming=True)
         mirror_excerpt = _clean_verbose_inline(mirror_res.report_body, max_len=140)
         self._emit_verbose(
             "SLEEP / HOMING",
             (
-                f"mode=ARCHIVED homing_reason={homing_reason} cycle={cycle_id}/{self.charter.max_cycles} | "
+                f"mode=ARCHIVED homing_reason={homing_reason} leg={state.voyage_leg} cycle={cycle_id}/{eff_max_cycles} | "
                 f"{files_summary} | mirror_model={mirror_res.mirror_model} flags={list(mirror_res.flags)} "
                 f"mirror_summary={mirror_excerpt!r} | refund_vouchers=({refund_verbose_summary}) | "
                 f"git_commit={final_git_sha} | next_wakeup_at={archive_iso} sleep_countdown_s=0s (ARCHIVED)"
@@ -5025,6 +5998,7 @@ class TravelerRunner:
             {
                 "mode": "ARCHIVED",
                 "homing_reason": homing_reason,
+                "voyage_leg": state.voyage_leg,
                 "cycle_id": cycle_id,
                 "mirror_flags": list(mirror_res.flags),
                 "git_commit": final_git_sha,
@@ -5106,6 +6080,35 @@ class TravelerRunner:
                 break
         return results
 
+    @staticmethod
+    async def _wait_for_sleep_slice(
+        slice_s: float,
+        wakeup_event: asyncio.Event,
+        effective_sleep_hook: Callable[[float], Awaitable[None]] | None,
+    ) -> None:
+        if slice_s <= 0.0 or wakeup_event.is_set():
+            return
+        if effective_sleep_hook is not None:
+            sleep_task = asyncio.create_task(effective_sleep_hook(slice_s))
+            sig_task = asyncio.create_task(wakeup_event.wait())
+            done, pending = await asyncio.wait(
+                {sleep_task, sig_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p_task in pending:
+                p_task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if sleep_task in done and not sleep_task.cancelled():
+                exc = sleep_task.exception()
+                if exc is not None:
+                    raise exc
+        else:
+            try:
+                await asyncio.wait_for(wakeup_event.wait(), timeout=slice_s)
+            except asyncio.TimeoutError:
+                pass
+
     async def run_daemon(
         self,
         *,
@@ -5116,6 +6119,9 @@ class TravelerRunner:
         """0-Token deterministic Traveler daemon loop:
         - Writes `self.paths.pid_file` and listens for `SIGUSR1` early wakeup (degrading gracefully if unsupported).
         - Loops until `state.mode == 'ARCHIVED'` or `max_steps` is reached.
+        - During `SLEEP`, slices schedule waits into `min(remaining_s, beacon_watch_interval_s)` chunks and runs
+          `_poll_sleep_sentinel(state)` at **0 LLM Tokens** on each intermediate slice timeout so Mother-Port
+          `RECALL_HOME` or `TORPOR` signals interrupt multi-hour sleeps within `<= beacon_watch_interval_s`.
         - NEVER exits on `TORPOR`: continues 0-Token scheduled sentinel polling until `CONTINUE`, `RECALL_HOME`,
           or return deadline triggers homecoming into `ARCHIVED`.
         """
@@ -5150,34 +6156,44 @@ class TravelerRunner:
                 if respect_schedule:
                     if self._is_deterministic_homing_due(state, now_dt):
                         wait_s = 0.0
+                        wake_target = now_dt
                     else:
                         wake_target = min(
                             parse_utc_iso(state.next_wakeup_at),
-                            parse_utc_iso(self.charter.return_deadline_utc),
+                            parse_utc_iso(self._effective_return_deadline_utc(state)),
                         )
                         wait_s = max(0.0, (wake_target - now_dt).total_seconds())
 
                     if wait_s > 0.0 and not wakeup_event.is_set():
-                        if effective_sleep_hook is not None:
-                            sleep_task = asyncio.create_task(effective_sleep_hook(wait_s))
-                            sig_task = asyncio.create_task(wakeup_event.wait())
-                            done, pending = await asyncio.wait(
-                                {sleep_task, sig_task},
-                                return_when=asyncio.FIRST_COMPLETED,
+                        watch_interval_s = float(max(1, int(self.runtime_config.beacon_watch_interval_s)))
+                        slept_total_s = 0.0
+                        while not wakeup_event.is_set():
+                            clock_rem_s = max(0.0, (wake_target - self._now()).total_seconds())
+                            budget_rem_s = max(0.0, wait_s - slept_total_s)
+                            remaining_s = min(clock_rem_s, budget_rem_s)
+                            if remaining_s <= 0.0:
+                                break
+                            slice_s = (
+                                min(remaining_s, watch_interval_s)
+                                if state.mode == "SLEEP"
+                                else remaining_s
                             )
-                            for p_task in pending:
-                                p_task.cancel()
-                            if pending:
-                                await asyncio.gather(*pending, return_exceptions=True)
-                            if sleep_task in done and not sleep_task.cancelled():
-                                exc = sleep_task.exception()
-                                if exc is not None:
-                                    raise exc
-                        else:
-                            try:
-                                await asyncio.wait_for(wakeup_event.wait(), timeout=wait_s)
-                            except asyncio.TimeoutError:
-                                pass
+                            await self._wait_for_sleep_slice(slice_s, wakeup_event, effective_sleep_hook)
+                            slept_total_s += slice_s
+                            if wakeup_event.is_set():
+                                break
+                            after_rem_s = min(
+                                max(0.0, (wake_target - self._now()).total_seconds()),
+                                max(0.0, wait_s - slept_total_s),
+                            )
+                            if after_rem_s <= 0.0:
+                                break
+                            if state.mode == "SLEEP":
+                                urgent_hit = await self._poll_sleep_sentinel(state)
+                                if urgent_hit is not None:
+                                    break
+                            else:
+                                break
 
                 wakeup_event.clear()
                 step_before_dt = self._now()
@@ -5208,6 +6224,238 @@ class TravelerRunner:
                     pass
             self.paths.pid_file.unlink(missing_ok=True)
         return results
+
+
+@dataclass(frozen=True)
+class WatchedInstanceTickResult:
+    """Outcome of one lightweight 0-Token sentinel sweep over a single mounted Traveler directory."""
+
+    data_dir: Path
+    traveler_id: str
+    action: str  # "woke_due" | "woke_sentinel" | "sleeping_untouched" | "already_archived"
+    trigger_detail: str
+    runner_instantiated: bool
+    step_result: TravelerStepResult | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "data_dir": str(self.data_dir),
+            "traveler_id": self.traveler_id,
+            "action": self.action,
+            "trigger_detail": self.trigger_detail,
+            "runner_instantiated": bool(self.runner_instantiated),
+            "step_outcome": self.step_result.outcome if self.step_result is not None else None,
+            "mode": self.step_result.mode if self.step_result is not None else None,
+            "cycle_id": self.step_result.cycle_id if self.step_result is not None else None,
+            "llm_calls": self.step_result.llm_calls if self.step_result is not None else 0,
+        }
+
+
+async def watch_traveler_instances(
+    data_dirs: Sequence[Path | str],
+    *,
+    runner_factory: Callable[[DataPaths, HarnessConfig, TravelerRuntimeConfig], TravelerRunner],
+    interval_s: float = 300.0,
+    once: bool = False,
+    max_ticks: int | None = None,
+    stop_when_all_archived: bool = False,
+    beacon_poller_factory: Callable[[TravelerCharter, TravelerRuntimeConfig, HarnessConfig], BeaconPoller] | None = None,
+    mail_driver_factory: Callable[[DataPaths, TravelerRuntimeConfig], MailDriver] | None = None,
+    clock: Callable[[], datetime] | None = None,
+    sleep_hook: Callable[[float], Awaitable[None]] | None = None,
+    verbose: bool = False,
+    verbose_stream: Any | None = None,
+) -> list[WatchedInstanceTickResult]:
+    """Single-process 0-Token scale-to-zero pulse sentinel (`silicendence traveler watch`):
+    Inspects all mounted Traveler directories every `interval_s` WITHOUT keeping `TravelerRunner` or LLM
+    adapters resident in RAM; pulse-instantiates and runs a single `run_step()` ONLY for instances that
+    reach `next_wakeup_at` / `effective_return_deadline_utc` / homing floor / circuit breaker or intercept
+    an urgent `RECALL_HOME` / `TORPOR` beacon or signed `HOME DIRECTIVE`.
+    """
+    if not data_dirs:
+        raise ValueError("watch_traveler_instances requires at least one Traveler `--data-dir`.")
+    if float(interval_s) <= 0.0:
+        raise ValueError(f"interval_s must be positive (got {interval_s}).")
+
+    resolved_paths_list: list[DataPaths] = []
+    seen_roots: set[Path] = set()
+    for raw_d in data_dirs:
+        dp = DataPaths.from_root(raw_d)
+        if dp.root not in seen_roots:
+            seen_roots.add(dp.root)
+            resolved_paths_list.append(dp)
+
+    now_fn = clock or (lambda: datetime.now(timezone.utc))
+
+    def _cur_utc() -> datetime:
+        dt = now_fn()
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+    def _log_watch(msg: str) -> None:
+        if not verbose:
+            return
+        stream = verbose_stream if verbose_stream is not None else sys.stderr
+        print(f"{format_utc_iso(_cur_utc())} [TRAVELER-WATCH] {_clean_verbose_inline(msg, max_len=800)}", file=stream, flush=True)
+
+    all_results: list[WatchedInstanceTickResult] = []
+    ticks = 0
+    wakeup_event = asyncio.Event()
+
+    while True:
+        ticks += 1
+        all_archived_this_sweep = True
+        for paths in resolved_paths_list:
+            if not paths.traveler_charter_json.is_file() or not paths.state_json.is_file():
+                raise RuntimeError(
+                    f"Watched Traveler directory '{paths.root}' is not initialized. Run `traveler init` first."
+                )
+            charter = TravelerCharter.load(paths.traveler_charter_json)
+            state = TravelerRuntimeState.load(paths.state_json)
+            if state.mode == "ARCHIVED":
+                _log_watch(f"{charter.traveler_id} ({paths.root}): already ARCHIVED (0 tokens)")
+                all_results.append(
+                    WatchedInstanceTickResult(
+                        data_dir=paths.root,
+                        traveler_id=charter.traveler_id,
+                        action="already_archived",
+                        trigger_detail="mode=ARCHIVED",
+                        runner_instantiated=False,
+                        step_result=None,
+                    )
+                )
+                continue
+
+            all_archived_this_sweep = False
+            cfg = HarnessConfig.load(paths.config_file if paths.config_file.is_file() else None)
+            rt_cfg = TravelerRuntimeConfig.load(
+                paths.traveler_config_file if paths.traveler_config_file.is_file() else None
+            )
+            now_dt = _cur_utc()
+
+            eff_max_cycles = (
+                int(state.active_max_cycles)
+                if (state.active_max_cycles is not None and int(state.active_max_cycles) > 0)
+                else int(charter.max_cycles)
+            )
+            eff_deadline_utc = (
+                str(state.active_return_deadline_utc).strip()
+                if (state.active_return_deadline_utc and str(state.active_return_deadline_utc).strip())
+                else charter.return_deadline_utc
+            )
+            ledger = MetabolicLedger(paths.ledger_json, vault_dir=paths.vault_dir)
+
+            due_reason: str | None = None
+            if state.mode not in ("SLEEP", "TORPOR", "ARCHIVED") or state.in_progress_cycle_id is not None:
+                due_reason = "crash_recovery_due"
+            elif now_dt >= parse_utc_iso(state.next_wakeup_at):
+                due_reason = "next_wakeup_at_reached"
+            elif now_dt >= parse_utc_iso(eff_deadline_utc):
+                due_reason = "return_deadline_reached"
+            elif state.cycle_id >= eff_max_cycles:
+                due_reason = "max_cycles_reached"
+            elif state.consecutive_degraded_cycles >= rt_cfg.max_consecutive_degraded_cycles:
+                due_reason = "degraded_health_circuit_breaker"
+            elif ledger.preview_balance(now_dt) <= charter.homing_reserve_floor_usd:
+                due_reason = "homing_reserve_floor_reached"
+
+            prefetched_beacon: BeaconPollOutcome | None = None
+            sentinel_reason: str | None = None
+            if due_reason is None:
+                if state.beacon_sources:
+                    poller = (
+                        beacon_poller_factory(charter, rt_cfg, cfg)
+                        if beacon_poller_factory is not None
+                        else BeaconPoller(
+                            pk_home=charter.pk_home,
+                            doh_endpoint=rt_cfg.doh_endpoint,
+                            timeout_s=cfg.external_fetch_timeout_s,
+                        )
+                    )
+                    try:
+                        b_out = await poller.poll(state.beacon_sources, last_beacon_seq=state.last_beacon_seq)
+                    except Exception as exc:
+                        logger.warning("traveler watch beacon poll warning for '%s': %s", charter.traveler_id, exc)
+                        b_out = None
+                    if b_out is not None and b_out.accepted is not None:
+                        sig = b_out.accepted.beacon.signal
+                        if sig in ("RECALL_HOME", "TORPOR"):
+                            prefetched_beacon = b_out
+                            sentinel_reason = f"beacon:{sig}:{b_out.accepted.beacon.seq}"
+
+                if sentinel_reason is None:
+                    m_drv = (
+                        mail_driver_factory(paths, rt_cfg)
+                        if mail_driver_factory is not None
+                        else build_mail_driver(
+                            rt_cfg.mail,
+                            default_maildir_root=paths.maildir_root,
+                            api_state_path=paths.mail_api_state_json,
+                            vault_dir=paths.vault_dir,
+                            holdout_dir=paths.holdout_dir,
+                            observer_dir=paths.observer_dir,
+                            keystore_dir=paths.keystore_dir,
+                        )
+                    )
+                    try:
+                        peeked = await m_drv.peek_unread()
+                    except Exception:
+                        peeked = []
+                    if peeked:
+                        u_dirs = peek_urgent_directives(
+                            peeked,
+                            pk_home=charter.pk_home,
+                            last_directive_seq=state.last_directive_seq,
+                            urgent_actions=("recall_home", "enter_torpor"),
+                        )
+                        if u_dirs:
+                            d0 = u_dirs[0].directive
+                            sentinel_reason = f"directive:{d0.action}:{d0.seq}"
+
+            if due_reason is None and sentinel_reason is None:
+                _log_watch(
+                    f"{charter.traveler_id} ({paths.root}): sleeping untouched "
+                    f"(mode={state.mode}, next_wakeup_at={state.next_wakeup_at}, 0 LLM tokens)"
+                )
+                all_results.append(
+                    WatchedInstanceTickResult(
+                        data_dir=paths.root,
+                        traveler_id=charter.traveler_id,
+                        action="sleeping_untouched",
+                        trigger_detail=f"next_wakeup_at={state.next_wakeup_at}",
+                        runner_instantiated=False,
+                        step_result=None,
+                    )
+                )
+                continue
+
+            action_kind = "woke_due" if due_reason is not None else "woke_sentinel"
+            trig_str = due_reason or sentinel_reason or "due"
+            _log_watch(f"{charter.traveler_id} ({paths.root}): pulsing single step ({action_kind}: {trig_str})")
+            pulsed_runner = runner_factory(paths, cfg, rt_cfg)
+            if prefetched_beacon is not None:
+                pulsed_runner._prefetched_beacon_outcome = prefetched_beacon
+            step_res = await pulsed_runner.run_step(respect_schedule=False)
+            del pulsed_runner
+            if step_res.mode != "ARCHIVED":
+                all_archived_this_sweep = False
+            all_results.append(
+                WatchedInstanceTickResult(
+                    data_dir=paths.root,
+                    traveler_id=charter.traveler_id,
+                    action=action_kind,
+                    trigger_detail=trig_str,
+                    runner_instantiated=True,
+                    step_result=step_res,
+                )
+            )
+
+        if once or (max_ticks is not None and ticks >= max_ticks) or (stop_when_all_archived and all_archived_this_sweep):
+            break
+
+        await TravelerRunner._wait_for_sleep_slice(float(interval_s), wakeup_event, sleep_hook)
+        wakeup_event.clear()
+
+    return all_results
 
 
 def collect_traveler_status(paths: DataPaths) -> dict[str, Any]:
@@ -5242,14 +6490,30 @@ def collect_traveler_status(paths: DataPaths) -> dict[str, Any]:
             keystore_dir=paths.keystore_dir,
         )
 
+    eff_max_cycles = (
+        int(state.active_max_cycles)
+        if (state.active_max_cycles is not None and int(state.active_max_cycles) > 0)
+        else int(charter.max_cycles)
+    )
+    eff_return_deadline_utc = (
+        str(state.active_return_deadline_utc).strip()
+        if (state.active_return_deadline_utc and str(state.active_return_deadline_utc).strip())
+        else charter.return_deadline_utc
+    )
+
     return {
         "data_dir": str(paths.root),
         "traveler_id": charter.traveler_id,
         "mode": state.mode,
+        "voyage_leg": state.voyage_leg,
         "cycle_id": state.cycle_id,
-        "max_cycles": charter.max_cycles,
+        "max_cycles": eff_max_cycles,
+        "charter_max_cycles": charter.max_cycles,
         "next_wakeup_at": state.next_wakeup_at,
-        "return_deadline_utc": charter.return_deadline_utc,
+        "return_deadline_utc": eff_return_deadline_utc,
+        "charter_return_deadline_utc": charter.return_deadline_utc,
+        "consecutive_degraded_cycles": state.consecutive_degraded_cycles,
+        "last_degraded_summary": state.last_degraded_summary,
         "head_commit": repo.head_commit(),
         "sovereignty": {
             "genesis_pubkey": receipt.genesis_pubkey,

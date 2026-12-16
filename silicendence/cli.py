@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import concurrent.futures
+from dataclasses import replace
 import json
 from pathlib import Path
 import sys
@@ -52,6 +53,7 @@ from traveler.home import (
     VALID_DIRECTIVE_ACTIONS,
     HomePortError,
     HomePortManager,
+    assert_no_forbidden_secret_keys,
     verify_homecoming_bundle,
 )
 from traveler.mail import VALID_MAIL_DRIVERS, MailConfig, MailError
@@ -62,6 +64,8 @@ from traveler.runner import (
     TravelerRuntimeState,
     collect_traveler_status,
     initialize_traveler_data_dir,
+    relaunch_traveler,
+    watch_traveler_instances,
 )
 from waystation.client import WaystationPaymentClient, summarize_waystation_receipts
 from waystation.ledger import WaystationError, WaystationLedger, resolve_waystation_dir
@@ -307,6 +311,52 @@ def build_parser() -> argparse.ArgumentParser:
     h_pub_p.add_argument("--out-json", default=None, help="Optional output file path for beacon.json.")
     h_pub_p.add_argument("--out-txt", default=None, help="Optional output file path for DNS TXT record.")
     h_pub_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON summary.")
+
+    h_rec_p = home_sub.add_parser(
+        "recall",
+        parents=[home_dir_parent],
+        help=(
+            "One-click emergency recall: issue monotonic `RECALL_HOME` dual-format beacon, run optional "
+            "`--publish-cmd` sync hook, and optionally send a `pk_home`-signed `HOME DIRECTIVE` recall email."
+        ),
+    )
+    h_rec_p.add_argument("--seq", type=int, default=None, help="Optional explicit sequence number (auto-increments if omitted).")
+    h_rec_p.add_argument("--note", default=None, help="Optional recall note.")
+    h_rec_p.add_argument("--home-email", default=None, help="Optional updated Mother-Port contact email.")
+    h_rec_p.add_argument("--dropoff-url", default=None, help="Optional HTTPS dropoff endpoint for homecoming bundle.")
+    h_rec_p.add_argument("--out-json", default=None, help="Optional output file path for beacon.json.")
+    h_rec_p.add_argument("--out-txt", default=None, help="Optional output file path for beacon.dns.txt.")
+    h_rec_p.add_argument(
+        "--publish-cmd",
+        default=None,
+        help=(
+            "Optional shell command to sync beacon online (receives SILICENDENCE_BEACON_JSON_PATH, "
+            "SILICENDENCE_BEACON_DNS_TXT_PATH, and SILICENDENCE_BEACON_SEQ)."
+        ),
+    )
+    h_rec_p.add_argument(
+        "--send-directive-mail",
+        action="store_true",
+        help="Also send a dual-channel `pk_home`-signed `HOME DIRECTIVE` (`action='recall_home'`) email.",
+    )
+    h_rec_p.add_argument("--to-email", default=None, help="Traveler recipient email (required with --send-directive-mail).")
+    h_rec_p.add_argument(
+        "--mail-driver",
+        default=None,
+        choices=sorted(VALID_MAIL_DRIVERS),
+        help="Optional Mother-Port mail driver override ('maildir' | 'api' | 'smtp_imap').",
+    )
+    h_rec_p.add_argument("--maildir-path", default=None, help="Optional Maildir path when sending directive email via maildir.")
+    h_rec_p.add_argument("--from-email", default=None, help="Optional Mother-Port sender email address.")
+    h_rec_p.add_argument("--smtp-host", default=None, help="Optional SMTP host for smtp_imap recall directive mail.")
+    h_rec_p.add_argument("--smtp-port", type=int, default=None, help="Optional SMTP port (default: 587).")
+    h_rec_p.add_argument("--username", default=None, help="Optional SMTP username.")
+    h_rec_p.add_argument("--password-env", default=None, help="Optional env var holding SMTP password.")
+    h_rec_p.add_argument("--api-provider", default=None, choices=["resend", "agentmail"], help="Optional mail API provider.")
+    h_rec_p.add_argument("--api-endpoint", default=None, help="Optional mail API base URL.")
+    h_rec_p.add_argument("--api-key-env", default=None, help="Optional env var holding mail API key.")
+    h_rec_p.add_argument("--sender-domain", default=None, help="Optional sender domain for API mail driver.")
+    h_rec_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON summary.")
 
     h_dir_p = home_sub.add_parser(
         "sign-directive",
@@ -644,7 +694,114 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override `max_sleep_duration_s` in `config.yaml` (e.g. 600 for short-interval trial runs).",
     )
+    t_init_p.add_argument(
+        "--beacon-watch-interval-s",
+        dest="beacon_watch_interval_s",
+        type=int,
+        default=300,
+        help="0-Token SLEEP recall sentinel polling interval in seconds (default: 300).",
+    )
+    t_init_p.add_argument(
+        "--max-consecutive-degraded-cycles",
+        dest="max_consecutive_degraded_cycles",
+        type=int,
+        default=2,
+        help="Deterministic degraded-health circuit breaker threshold in consecutive cycles (default: 2).",
+    )
     t_init_p.add_argument("--json", action="store_true", dest="as_json", help="Emit initialization receipt as JSON.")
+
+    t_rel_p = traveler_sub.add_parser(
+        "relaunch",
+        parents=[data_dir_parent, entropy_opts_parent],
+        help=(
+            "Port-of-Call Relaunch: refit an `ARCHIVED` Traveler (or restore `--from-bundle`) for the next Voyage Leg, "
+            "seal prior `HOMECOMING.md` & shore notes into `vault/`, and rotate `active_evm.key` via physical entropy."
+        ),
+    )
+    t_rel_p.add_argument(
+        "--from-bundle",
+        default=None,
+        help="Optional `homecoming_bundle.json` path for cross-host restoration (verifies Ed25519 signature & digests).",
+    )
+    t_rel_p.add_argument(
+        "--expected-genesis-pubkey",
+        default=None,
+        help="Optional `pk_traveler_0` override when verifying `--from-bundle`.",
+    )
+    t_rel_p.add_argument(
+        "--home-dir",
+        dest="home_dir",
+        default=None,
+        help="Optional Mother-Port directory to archive regenerated Leg-N `cold_seed_recovery.json`.",
+    )
+    shore_grp = t_rel_p.add_mutually_exclusive_group(required=False)
+    shore_grp.add_argument("--shore-note", default=None, help="Optional Mother-Port shore refit note sealed into `vault/`.")
+    shore_grp.add_argument("--shore-note-file", default=None, help="Optional path to markdown/text shore refit note.")
+    t_rel_p.add_argument("--upgrade-summary", default=None, help="Optional concise upgrade summary for `voyage_relaunch` interrupt.")
+    cyc_grp = t_rel_p.add_mutually_exclusive_group(required=False)
+    cyc_grp.add_argument(
+        "--add-cycles",
+        type=int,
+        default=None,
+        help="Additional cycles granted for the new leg (`active_max_cycles = cycle_id + N`; default: 10).",
+    )
+    cyc_grp.add_argument(
+        "--max-cycles",
+        type=int,
+        default=None,
+        help="Explicit cumulative cycle ceiling (`> state.cycle_id`) for the new leg.",
+    )
+    dl_grp = t_rel_p.add_mutually_exclusive_group(required=False)
+    dl_grp.add_argument(
+        "--return-deadline-utc",
+        "--return-deadline",
+        dest="return_deadline_utc",
+        default=None,
+        help="Explicit UTC ISO-8601 return deadline for the new leg (default: +7 days).",
+    )
+    dl_grp.add_argument(
+        "--duration-hours",
+        type=float,
+        default=None,
+        help="Relative leg duration in hours from now (sets `active_return_deadline_utc = now + hours`).",
+    )
+    t_rel_p.add_argument(
+        "--wake-at",
+        default=None,
+        help="Optional scheduled UTC wakeup timestamp for the new leg (default: wake immediately).",
+    )
+    t_rel_p.add_argument("--min-sleep-s", type=int, default=None, help="Optional `min_sleep_duration_s` override.")
+    t_rel_p.add_argument("--max-sleep-s", type=int, default=None, help="Optional `max_sleep_duration_s` override.")
+    t_rel_p.add_argument(
+        "--executor-reasoning",
+        default=None,
+        choices=["disabled", "low", "auto"],
+        help="Optional lower-chamber Executor System-1 reasoning mode override.",
+    )
+    t_rel_p.add_argument(
+        "--beacon-watch-interval-s",
+        type=int,
+        default=None,
+        help="Optional 0-Token SLEEP recall sentinel polling interval override in seconds.",
+    )
+    t_rel_p.add_argument(
+        "--max-consecutive-degraded-cycles",
+        type=int,
+        default=None,
+        help="Optional degraded-health circuit breaker threshold override.",
+    )
+    t_rel_p.add_argument(
+        "--external-fetch-max-bytes",
+        type=int,
+        default=None,
+        help="Optional external HTTP stream buffer cap in bytes (pre-A3 65536 is auto-upgraded to 393216).",
+    )
+    t_rel_p.add_argument(
+        "--keep-payment-wallet",
+        action="store_true",
+        help="Debug-only: skip `rotate_payment_key_only` and keep existing `active_evm.key`.",
+    )
+    t_rel_p.add_argument("--json", action="store_true", dest="as_json", help="Emit relaunch receipt as JSON.")
 
     t_run_p = traveler_sub.add_parser(
         "run",
@@ -653,9 +810,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     t_run_p.add_argument("--once", action="store_true", help="Execute a single Traveler step/cycle and exit.")
     t_run_p.add_argument(
+        "--exit-on-sleep",
+        action="store_true",
+        help=(
+            "Scale-to-zero pulsed mode: run at most one due/recalled step and exit immediately upon "
+            "landing in SLEEP, TORPOR, or ARCHIVED (or immediately with 0 tokens if not due and no recall)."
+        ),
+    )
+    t_run_p.add_argument(
         "--respect-schedule",
         action="store_true",
         help="With --once, return `not_due_yet` (0 LLM calls) when `next_wakeup_at` has not arrived yet.",
+    )
+    t_run_p.add_argument(
+        "--beacon-watch-interval-s",
+        type=int,
+        default=None,
+        help="Override 0-Token SLEEP recall sentinel polling interval in seconds for this run.",
     )
     t_run_p.add_argument(
         "--no-sleep",
@@ -675,6 +846,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="Stream real-time sanitized diagnostic telemetry to stderr and `instance/logs/traveler-verbose.log`.",
     )
     t_run_p.add_argument("--mock", action="store_true", help="Use offline deterministic MockLLMAdapter.")
+
+    t_watch_p = traveler_sub.add_parser(
+        "watch",
+        help=(
+            "Single-process 0-Token lightweight pulse sentinel: watch one or more Traveler `--data-dir` instances "
+            "and pulse-run `run_step()` only when due or upon `RECALL_HOME` / `TORPOR`."
+        ),
+    )
+    t_watch_p.add_argument(
+        "--data-dir",
+        dest="watch_data_dirs",
+        action="append",
+        default=[],
+        help="Traveler data directory to monitor (repeatable: `--data-dir <dir1> --data-dir <dir2>`).",
+    )
+    t_watch_p.add_argument(
+        "--interval-s",
+        type=float,
+        default=300.0,
+        help="Sentinel sweep interval in seconds (default: 300).",
+    )
+    t_watch_p.add_argument("--once", action="store_true", help="Execute a single sentinel sweep across all dirs and exit.")
+    t_watch_p.add_argument("--max-ticks", type=int, default=None, help="Optional maximum sweep ticks before exiting.")
+    t_watch_p.add_argument("-v", "--verbose", action="store_true", help="Stream watch sweep diagnostics to stderr.")
+    t_watch_p.add_argument("--mock", action="store_true", help="Use offline deterministic MockLLMAdapter when pulsing.")
+    t_watch_p.add_argument("--json", action="store_true", dest="as_json", help="Emit sweep results as JSON.")
 
     t_rot_p = traveler_sub.add_parser(
         "rotate-key",
@@ -815,6 +1012,50 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     ws_close_p.add_argument("--json", action="store_true", dest="as_json", help="Emit summary as JSON.")
+
+    ws_reopen_p = ws_sub.add_parser(
+        "reopen-traveler",
+        parents=[ws_dir_parent],
+        help=(
+            "Reopen a `CLOSED` Traveler account to `ACTIVE` for a new Voyage Leg, bind rotated payment wallet, "
+            "preserve remaining prepaid `balance_nano_usd`, and auto-unfreeze its OpenRouter child key."
+        ),
+    )
+    ws_reopen_p.add_argument("--traveler-id", required=True, help="Existing whitelisted Traveler ID to reopen.")
+    ws_reopen_p.add_argument(
+        "--payment-wallet",
+        default=None,
+        help="Optional newly rotated Traveler EVM payment wallet address (`0x...`) for the new leg.",
+    )
+    ws_reopen_p.add_argument(
+        "--chain",
+        "--allowed-chain",
+        dest="chain",
+        default=None,
+        choices=["polygon", "base", "both"],
+        help="Optional settlement chain update ('polygon', 'base', or 'both').",
+    )
+    ws_reopen_p.add_argument(
+        "--email",
+        "--traveler-email",
+        dest="email",
+        default=None,
+        help="Optional Traveler contact/attribution email update.",
+    )
+    ws_reopen_p.add_argument(
+        "--openrouter-base-url",
+        default=None,
+        help=f"Optional upstream OpenRouter API base URL override (default: config or {DEFAULT_OPENROUTER_BASE_URL}).",
+    )
+    ws_reopen_p.add_argument(
+        "--openrouter-mgmt-key-env",
+        default=DEFAULT_OPENROUTER_MGMT_KEY_ENV,
+        help=(
+            "Environment variable holding OpenRouter Organization Management Key used to unfreeze the traveler's "
+            f"child API key (`disabled: false`; default: {DEFAULT_OPENROUTER_MGMT_KEY_ENV})."
+        ),
+    )
+    ws_reopen_p.add_argument("--json", action="store_true", dest="as_json", help="Emit sanitized JSON output.")
 
     ws_serve_p = ws_sub.add_parser(
         "serve",
@@ -1385,6 +1626,81 @@ def _cmd_home(args: argparse.Namespace) -> int:
             print(dns_txt)
         return 0
 
+    if args.home_cmd == "recall":
+        mail_cfg_override: MailConfig | None = None
+        if any(
+            getattr(args, attr, None) is not None
+            for attr in (
+                "mail_driver",
+                "maildir_path",
+                "from_email",
+                "smtp_host",
+                "smtp_port",
+                "username",
+                "password_env",
+                "api_provider",
+                "api_endpoint",
+                "api_key_env",
+                "sender_domain",
+            )
+        ):
+            base_raw: dict[str, Any] = {}
+            if mgr.meta_path.is_file():
+                meta_obj = json.loads(mgr.meta_path.read_text(encoding="utf-8"))
+                if isinstance(meta_obj, dict) and isinstance(meta_obj.get("mail"), dict):
+                    base_raw.update(meta_obj["mail"])
+            if args.mail_driver is not None:
+                base_raw["driver"] = args.mail_driver
+            if args.maildir_path is not None:
+                base_raw["maildir_path"] = args.maildir_path
+            if args.from_email is not None:
+                base_raw["traveler_email"] = args.from_email
+            if args.smtp_host is not None:
+                base_raw["smtp_host"] = args.smtp_host
+            if args.smtp_port is not None:
+                base_raw["smtp_port"] = args.smtp_port
+            if args.username is not None:
+                base_raw["username"] = args.username
+            if args.password_env is not None:
+                base_raw["password_env"] = args.password_env
+            if args.api_provider is not None:
+                base_raw["api_provider"] = args.api_provider
+            if args.api_endpoint is not None:
+                base_raw["api_endpoint"] = args.api_endpoint
+            if args.api_key_env is not None:
+                base_raw["api_key_env"] = args.api_key_env
+            if args.sender_domain is not None:
+                base_raw["sender_domain"] = args.sender_domain
+            mail_cfg_override = MailConfig.from_dict(base_raw)
+
+        outcome = mgr.recall_home(
+            seq=args.seq,
+            note=args.note,
+            home_email=args.home_email,
+            dropoff_url=args.dropoff_url,
+            out_json=Path(args.out_json) if args.out_json else None,
+            out_txt=Path(args.out_txt) if args.out_txt else None,
+            publish_cmd=args.publish_cmd,
+            send_directive_mail=bool(args.send_directive_mail),
+            to_email=args.to_email,
+            mail_config=mail_cfg_override,
+        )
+        if args.as_json:
+            print(json.dumps(outcome.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(f"Issued Mother-Port Emergency RECALL_HOME (seq={outcome.beacon.seq})")
+            print(f"  beacon.json    : {outcome.beacon_json_path}")
+            print(f"  beacon.dns.txt : {outcome.beacon_dns_txt_path}")
+            print(f"  DNS TXT        : {outcome.dns_txt}")
+            if outcome.publish_cmd_executed:
+                print(f"  Publish Hook   : exit_code={outcome.publish_cmd_returncode}")
+            if outcome.directive_sent and outcome.directive is not None:
+                print(
+                    f"  Directive Mail : sent seq={outcome.directive.seq} (action={outcome.directive.action}) "
+                    f"-> {outcome.directive_to_email}"
+                )
+        return 0
+
     if args.home_cmd == "sign-directive":
         _directive, block = mgr.sign_directive(
             action=args.action,
@@ -1486,6 +1802,8 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                 traveler_email=args.traveler_email,
             ),
             preferred_daily_wake_utc=args.daily_wake_utc,
+            beacon_watch_interval_s=args.beacon_watch_interval_s,
+            max_consecutive_degraded_cycles=args.max_consecutive_degraded_cycles,
         )
         charter, receipt, info = initialize_traveler_data_dir(
             paths,
@@ -1775,7 +2093,10 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             hom = status["homing"]
             mr = status["metabolic_runway"]
             print(f"Traveler Status: {status['traveler_id']} ({status['data_dir']})")
-            print(f"  Mode / Cycle      : {status['mode']} (cycle {status['cycle_id']}/{status['max_cycles']})")
+            print(
+                f"  Mode / Leg / Cycle: {status['mode']} "
+                f"(leg {status.get('voyage_leg', 1)} | cycle {status['cycle_id']}/{status['max_cycles']})"
+            )
             print(
                 f"  Sovereignty       : pk_0={sov['genesis_pubkey'][:16]}... | "
                 f"active={sov['active_pubkey'][:16]}... (epoch={sov['active_epoch']})"
@@ -1796,10 +2117,65 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             )
         return 0
 
+    if args.traveler_cmd == "relaunch":
+        rel_info = relaunch_traveler(
+            paths,
+            from_bundle=Path(args.from_bundle) if args.from_bundle else None,
+            expected_genesis_pubkey=args.expected_genesis_pubkey,
+            home_dir=args.home_dir,
+            shore_note=args.shore_note,
+            shore_note_file=Path(args.shore_note_file) if args.shore_note_file else None,
+            upgrade_summary=args.upgrade_summary,
+            add_cycles=args.add_cycles if args.max_cycles is None else None,
+            max_cycles=args.max_cycles,
+            return_deadline_utc=args.return_deadline_utc,
+            duration_hours=args.duration_hours,
+            wake_at=args.wake_at,
+            min_sleep_duration_s=args.min_sleep_s,
+            max_sleep_duration_s=args.max_sleep_s,
+            executor_reasoning_mode=args.executor_reasoning,
+            external_fetch_max_bytes=args.external_fetch_max_bytes,
+            beacon_watch_interval_s=args.beacon_watch_interval_s,
+            max_consecutive_degraded_cycles=args.max_consecutive_degraded_cycles,
+            keep_payment_wallet=bool(args.keep_payment_wallet),
+            frequency_hz=args.freq,
+            sample_rate_hz=args.sample_rate,
+            gain_db=args.gain,
+            sample_bytes=args.sample_bytes,
+            pause_systemd_service=args.pause_service,
+            allow_os_entropy_only=bool(args.allow_os_entropy_only),
+        )
+        if args.as_json:
+            print(json.dumps(rel_info, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Relaunched Traveler '{rel_info['traveler_id']}' for Voyage Leg {rel_info['voyage_leg']} "
+                f"(after cycle {rel_info['resumed_from_cycle_id']} -> max_cycles={rel_info['active_max_cycles']})"
+            )
+            print(f"  Return Deadline (UTC) : {rel_info['active_return_deadline_utc']}")
+            print(f"  Next Wakeup (UTC)     : {rel_info['next_wakeup_at']}")
+            print(
+                f"  Payment Wallet        : {rel_info['payment_wallet_address']} "
+                f"(payment_key_epoch={rel_info['payment_key_epoch']}, rotated={rel_info['payment_key_rotated']})"
+            )
+            if rel_info.get("homecoming_fragment_id"):
+                print(f"  Sealed Homecoming     : [v:{rel_info['homecoming_fragment_id']}]")
+            if rel_info.get("shore_note_fragment_id"):
+                print(f"  Sealed Shore Note     : [v:{rel_info['shore_note_fragment_id']}]")
+            print(f"  Cold Seed Recovery    : {rel_info['cold_seed_recovery_path']}")
+        return 0
+
     if args.traveler_cmd == "run":
         if not paths.traveler_charter_json.is_file():
             raise RuntimeError(f"Traveler workspace at '{paths.root}' is not initialized. Run `traveler init` first.")
         cfg = HarnessConfig.load(paths.config_file if paths.config_file.exists() else None)
+        rt_cfg = TravelerRuntimeConfig.load(
+            paths.traveler_config_file if paths.traveler_config_file.exists() else None
+        )
+        if args.beacon_watch_interval_s is not None:
+            rt_cfg = replace(rt_cfg, beacon_watch_interval_s=int(args.beacon_watch_interval_s))
+            rt_cfg.validate()
+
         shared_ws = _build_shared_waystation_client(cfg, paths, force_mock=bool(args.mock))
         primary = _build_configured_llm_adapter(
             cfg.primary_model,
@@ -1835,12 +2211,20 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
         runner = TravelerRunner(
             paths=paths,
             config=cfg,
+            runtime_config=rt_cfg,
             primary_adapter=primary,
             mirror_adapter=mirror,
             scout_adapter=executor,
             executor_adapter=executor,
             verbose=bool(args.verbose),
         )
+        if args.exit_on_sleep:
+            step = _run_async(runner.run_pulsed_step())
+            print(
+                f"Traveler pulsed step (--exit-on-sleep): outcome={step.outcome}, mode={step.mode}, "
+                f"cycle={step.cycle_id}, llm_calls={step.llm_calls}, balance=${step.final_balance_usd:.2f}"
+            )
+            return 0
         if args.once:
             step = _run_async(runner.run_step(respect_schedule=bool(args.respect_schedule)))
             print(
@@ -1990,6 +2374,26 @@ def _cmd_waystation(args: argparse.Namespace) -> int:
             )
         return 0
 
+    if args.waystation_cmd == "reopen-traveler":
+        app = WaystationApp(
+            config=cfg,
+            ledger=ledger,
+            openrouter_base_url=args.openrouter_base_url,
+            openrouter_mgmt_key_env=args.openrouter_mgmt_key_env,
+        )
+        reopened = _run_async(
+            app.reopen_traveler(
+                traveler_id=args.traveler_id,
+                payment_wallet_address=args.payment_wallet,
+                allowed_network=args.chain,
+                traveler_email=args.email,
+                allow_wallet_rotation=True,
+            )
+        )
+        assert_no_forbidden_secret_keys(reopened, label="waystation reopen-traveler")
+        print(json.dumps(reopened, ensure_ascii=False, indent=2))
+        return 0
+
     if args.waystation_cmd == "serve":
         app = WaystationApp(
             config=cfg,
@@ -2011,6 +2415,79 @@ def _cmd_waystation(args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_traveler_watch(args: argparse.Namespace) -> int:
+    raw_dirs: list[str] = list(getattr(args, "watch_data_dirs", None) or [])
+    if getattr(args, "data_dir", None):
+        raw_dirs.append(str(args.data_dir))
+    if not raw_dirs:
+        raw_dirs.append(str(DataPaths.from_root(None).root))
+
+    def _pulse_factory(w_paths: DataPaths, w_cfg: HarnessConfig, w_rt_cfg: TravelerRuntimeConfig) -> TravelerRunner:
+        shared_ws = _build_shared_waystation_client(w_cfg, w_paths, force_mock=bool(args.mock))
+        primary = _build_configured_llm_adapter(
+            w_cfg.primary_model,
+            cfg=w_cfg,
+            paths=w_paths,
+            force_mock=bool(args.mock),
+            default_role="primary",
+            receipts_log_path=w_paths.x402_receipts_jsonl,
+            waystation_client=shared_ws,
+        )
+        mirror = _build_configured_llm_adapter(
+            w_cfg.mirror_model,
+            cfg=w_cfg,
+            paths=w_paths,
+            force_mock=bool(args.mock),
+            default_role="mirror",
+            receipts_log_path=w_paths.x402_receipts_jsonl,
+            waystation_client=shared_ws,
+        )
+        executor = (
+            _build_configured_llm_adapter(
+                w_cfg.effective_executor_model,
+                cfg=w_cfg,
+                paths=w_paths,
+                force_mock=bool(args.mock),
+                default_role="executor",
+                receipts_log_path=w_paths.x402_receipts_jsonl,
+                waystation_client=shared_ws,
+            )
+            if (w_cfg.executor_model is not None or w_cfg.scout_model is not None or bool(args.mock))
+            else primary
+        )
+        return TravelerRunner(
+            paths=w_paths,
+            config=w_cfg,
+            runtime_config=w_rt_cfg,
+            primary_adapter=primary,
+            mirror_adapter=mirror,
+            scout_adapter=executor,
+            executor_adapter=executor,
+            verbose=bool(args.verbose),
+        )
+
+    outcomes = _run_async(
+        watch_traveler_instances(
+            raw_dirs,
+            runner_factory=_pulse_factory,
+            interval_s=float(args.interval_s),
+            once=bool(args.once),
+            max_ticks=args.max_ticks,
+            verbose=bool(args.verbose),
+        )
+    )
+    if args.as_json:
+        print(json.dumps([o.to_dict() for o in outcomes], ensure_ascii=False, indent=2))
+    else:
+        for out in outcomes:
+            llm_calls = out.step_result.llm_calls if out.step_result is not None else 0
+            print(
+                f"[watch] {out.traveler_id} ({out.data_dir}): action={out.action} "
+                f"trigger={out.trigger_detail} pulsed={out.runner_instantiated} llm_calls={llm_calls}"
+            )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -2019,6 +2496,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_home(args)
         if args.command == "waystation":
             return _cmd_waystation(args)
+        if args.command == "traveler" and getattr(args, "traveler_cmd", "") == "watch":
+            return _cmd_traveler_watch(args)
         paths = DataPaths.from_root(args.data_dir)
         if args.command == "init":
             return _cmd_init(paths)

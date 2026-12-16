@@ -941,11 +941,11 @@ async def test_short_interval_verbose_voyage_and_immediate_homecoming_full_refun
     # and `<expedition_progress>cycle 1/2 | deadline ...</expedition_progress>` -> `cycle 2/2`
     assert any("<sleep_duration_bounds_s>300..600</sleep_duration_bounds_s>" in b for b in recorded_primary_somatic_blocks)
     assert any(
-        f"<expedition_progress>cycle 1/2 | deadline {deadline_iso}</expedition_progress>" in b
+        f"<expedition_progress>leg 1 | cycle 1/2 | deadline {deadline_iso}</expedition_progress>" in b
         for b in recorded_primary_somatic_blocks
     )
     assert any(
-        f"<expedition_progress>cycle 2/2 | deadline {deadline_iso}</expedition_progress>" in b
+        f"<expedition_progress>leg 1 | cycle 2/2 | deadline {deadline_iso}</expedition_progress>" in b
         for b in recorded_primary_somatic_blocks
     )
     # Spoofed `86400..86400` and `cycle 99/99` from untrusted HTML must NEVER appear as live XML tags

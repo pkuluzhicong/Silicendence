@@ -102,7 +102,7 @@ EXECUTOR_TOOLS: tuple[ToolSpec, ...] = (
                 "source_type": {
                     "type": "string",
                     "description": (
-                        "Optional source_type filter (essay, note, doc, dialogue, decision_log, bridge_reply, action_trace)."
+                        "Optional source_type filter (essay, note, doc, dialogue, decision_log, bridge_reply, action_trace, voyage_log)."
                     ),
                 },
                 "limit": {"type": "integer", "default": 5},

@@ -451,6 +451,7 @@ class WaystationLedger:
         payment_wallet_address: str | None = None,
         allowed_network: str = POLYGON_MAINNET_CAIP2,
         traveler_email: str = "",
+        allow_wallet_rotation: bool = False,
         now: datetime | None = None,
     ) -> TravelerAccountRecord:
         """Register or idempotently verify a whitelisted Traveler genesis identity in `travelers`."""
@@ -492,7 +493,7 @@ class WaystationLedger:
                     )
                 updated_wallet = existing.payment_wallet_address
                 if clean_wallet:
-                    if updated_wallet and updated_wallet.lower() != clean_wallet.lower():
+                    if updated_wallet and updated_wallet.lower() != clean_wallet.lower() and not allow_wallet_rotation:
                         conn.execute("ROLLBACK;")
                         raise WaystationLedgerError(
                             f"Traveler '{clean_id}' is already bound to wallet {updated_wallet} (!= {clean_wallet})."
@@ -528,6 +529,92 @@ class WaystationLedger:
                 ) VALUES (?, ?, ?, 0, '[]', ?, ?, 0, 0, 0, 'ACTIVE', ?, ?, NULL, ?)
                 """,
                 (clean_id, canonical_pk0, canonical_pk0, clean_wallet, norm_net, now_iso, now_iso, clean_email),
+            )
+            row = conn.execute("SELECT * FROM travelers WHERE traveler_id = ?", (clean_id,)).fetchone()
+            conn.execute("COMMIT;")
+            assert row is not None
+            return self._row_to_traveler(row)
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+    def reopen_traveler(
+        self,
+        *,
+        traveler_id: str,
+        payment_wallet_address: str | None = None,
+        allowed_network: str | None = None,
+        traveler_email: str | None = None,
+        allow_wallet_rotation: bool = True,
+        now: datetime | None = None,
+    ) -> TravelerAccountRecord:
+        """Reopen an existing `CLOSED` (or `ACTIVE`) Traveler account for a subsequent voyage leg.
+
+        Restores `status = 'ACTIVE'` and `closed_at_utc = NULL`, optionally rotates `payment_wallet_address`,
+        and strictly preserves `balance_nano_usd`, `total_topped_up_nano_usd`, `total_spent_nano_usd`,
+        `genesis_pubkey`, `active_pubkey`, `active_epoch`, `rotation_chain_json`, and bound OpenRouter child key.
+        """
+        clean_id = str(traveler_id or "").strip()
+        if not clean_id or not _SAFE_TRAVELER_ID_RE.match(clean_id):
+            raise ValueError(f"Invalid traveler_id: {traveler_id!r}")
+
+        clean_wallet = (
+            normalize_evm_checksum_address(payment_wallet_address, field_label="payment_wallet_address")
+            if (payment_wallet_address is not None and str(payment_wallet_address).strip())
+            else ""
+        )
+        clean_email = str(traveler_email).strip() if (traveler_email is not None and str(traveler_email).strip()) else ""
+        if clean_email and (len(clean_email) > 254 or not _SAFE_EMAIL_RE.match(clean_email)):
+            raise ValueError(f"Invalid traveler_email: {traveler_email!r}")
+
+        norm_net_override: str | None = None
+        if allowed_network is not None and str(allowed_network).strip():
+            raw_net = str(allowed_network).strip().lower()
+            if raw_net == "both":
+                norm_net_override = "both"
+            else:
+                norm_chains = normalize_allowed_chain_spec(raw_net)
+                norm_net_override = norm_chains[0] if len(norm_chains) == 1 else "both"
+
+        now_iso = format_utc_iso(now or datetime.now(timezone.utc))
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            existing_row = conn.execute(
+                "SELECT * FROM travelers WHERE traveler_id = ?",
+                (clean_id,),
+            ).fetchone()
+            if existing_row is None:
+                conn.execute("ROLLBACK;")
+                raise WaystationLedgerError(f"Unknown traveler_id: {clean_id!r}")
+            existing = self._row_to_traveler(existing_row)
+
+            updated_wallet = existing.payment_wallet_address
+            if clean_wallet:
+                if updated_wallet and updated_wallet.lower() != clean_wallet.lower() and not allow_wallet_rotation:
+                    conn.execute("ROLLBACK;")
+                    raise WaystationLedgerError(
+                        f"Traveler '{clean_id}' is already bound to wallet {updated_wallet} (!= {clean_wallet})."
+                    )
+                updated_wallet = clean_wallet
+
+            updated_net = norm_net_override or existing.allowed_network
+            updated_email = clean_email or existing.traveler_email
+            conn.execute(
+                """
+                UPDATE travelers
+                   SET payment_wallet_address = ?,
+                       allowed_network = ?,
+                       traveler_email = ?,
+                       status = 'ACTIVE',
+                       closed_at_utc = NULL,
+                       updated_at_utc = ?
+                 WHERE traveler_id = ?
+                """,
+                (updated_wallet, updated_net, updated_email, now_iso, clean_id),
             )
             row = conn.execute("SELECT * FROM travelers WHERE traveler_id = ?", (clean_id,)).fetchone()
             conn.execute("COMMIT;")

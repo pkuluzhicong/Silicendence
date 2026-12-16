@@ -1310,6 +1310,128 @@ def rotate_local_key(
         secure_zero_buffer(new_evm_buf)
 
 
+def rotate_payment_key_only(
+    keystore_dir: Path,
+    *,
+    frequency_hz: int = DEFAULT_SDR_FREQ_HZ,
+    sample_rate_hz: int = DEFAULT_SDR_SAMPLE_RATE_HZ,
+    gain_db: float = DEFAULT_SDR_GAIN_DB,
+    sample_bytes: int = DEFAULT_SDR_SAMPLE_BYTES,
+    pause_systemd_service: str | None = None,
+    allow_os_entropy_only: bool = False,
+    payment_network: str | None = None,
+    payment_asset: str | None = None,
+    now: datetime | None = None,
+    hwrng_device_path: Path = DEFAULT_HWRNG_DEVICE,
+    hwrng_current_path: Path = DEFAULT_HWRNG_CURRENT,
+    subprocess_runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+) -> GenesisReceipt:
+    """Rotate `active_evm.key` via fresh dual-source physical entropy while keeping Ed25519 identity 100% intact.
+
+    Preserves `active_ed25519.key`, `genesis_pubkey`, `active_pubkey`, `active_epoch`, and `rotation_chain`
+    byte-for-byte untouched. Archives the outgoing `active_evm.key` (`0o600`) under
+    `keystore/retired/evm_epoch_{old_epoch:04d}_{addr_tail}.key`, increments `payment_key_epoch`, derives a
+    brand-new `secp256k1` payment key into `active_evm.key` (`0o600`), and updates `genesis_receipt.json`.
+    """
+    ks_dir = _ensure_keystore_dir(keystore_dir)
+    key_path = ks_dir / ACTIVE_KEY_FILENAME
+    evm_key_path = ks_dir / ACTIVE_EVM_KEY_FILENAME
+    receipt_path = ks_dir / GENESIS_RECEIPT_FILENAME
+    if not key_path.is_file() or not receipt_path.is_file():
+        raise SignerError(f"Keystore at {ks_dir} is not initialized.")
+
+    current_receipt = load_genesis_receipt(ks_dir)
+    id_key_buf = bytearray()
+    ikm_buf = bytearray()
+    old_evm_buf = bytearray()
+    new_evm_buf = bytearray()
+    try:
+        id_key_buf.extend(key_path.read_bytes())
+        if len(id_key_buf) != 32:
+            raise SignerError(f"Corrupt active Ed25519 private key length in {key_path} ({len(id_key_buf)} bytes)")
+        id_priv = Ed25519PrivateKey.from_private_bytes(bytes(id_key_buf))
+        id_pub_b64 = encode_pubkey_b64(id_priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
+        del id_priv
+        if id_pub_b64 != current_receipt.active_pubkey:
+            raise SignerError(
+                f"Active private key pubkey ({id_pub_b64}) does not match genesis_receipt active_pubkey "
+                f"({current_receipt.active_pubkey})."
+            )
+
+        ikm_buf, rot_entropy_rcpt = _extract_dual_entropy_ikm(
+            entity_id=current_receipt.entity_id,
+            frequency_hz=frequency_hz,
+            sample_rate_hz=sample_rate_hz,
+            gain_db=gain_db,
+            sample_bytes=sample_bytes,
+            pause_systemd_service=pause_systemd_service,
+            allow_os_entropy_only=allow_os_entropy_only,
+            hwrng_device_path=hwrng_device_path,
+            hwrng_current_path=hwrng_current_path,
+            subprocess_runner=subprocess_runner,
+        )
+
+        new_payment_epoch = current_receipt.payment_key_epoch + 1
+        new_evm_buf, new_payment_address = _derive_secp256k1_evm_key_from_ikm(
+            ikm_buf,
+            entity_id=current_receipt.entity_id,
+            payment_epoch=new_payment_epoch,
+        )
+
+        if evm_key_path.is_file():
+            old_evm_buf.extend(evm_key_path.read_bytes())
+            retired_dir = ks_dir / RETIRED_KEYS_DIRNAME
+            retired_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(retired_dir, 0o700)
+            addr_tag = (current_receipt.payment_wallet_address or "legacy")[-8:].lower()
+            base_archive_name = f"evm_epoch_{current_receipt.payment_key_epoch:04d}_{addr_tag}.key"
+            archive_path = retired_dir / base_archive_name
+            suffix = 1
+            while archive_path.exists():
+                archive_path = retired_dir / f"evm_epoch_{current_receipt.payment_key_epoch:04d}_{addr_tag}_{suffix}.key"
+                suffix += 1
+            _atomic_write_private_bytes(archive_path, old_evm_buf)
+            secure_zero_buffer(old_evm_buf)
+
+        _atomic_write_private_bytes(evm_key_path, new_evm_buf)
+
+        eff_network = (
+            str(payment_network).strip()
+            if (payment_network is not None and str(payment_network).strip())
+            else current_receipt.payment_network
+        )
+        eff_asset = (
+            str(payment_asset).strip()
+            if (payment_asset is not None and str(payment_asset).strip())
+            else current_receipt.payment_asset
+        )
+        _, code_sha256 = signer_source_info()
+        updated_receipt = GenesisReceipt(
+            version=current_receipt.version,
+            entity_id=current_receipt.entity_id,
+            created_at_utc=current_receipt.created_at_utc,
+            genesis_pubkey=current_receipt.genesis_pubkey,
+            active_pubkey=current_receipt.active_pubkey,
+            active_epoch=current_receipt.active_epoch,
+            signer_code_sha256=code_sha256,
+            entropy_receipt=current_receipt.entropy_receipt,
+            rotation_chain=current_receipt.rotation_chain,
+            last_rotation_entropy_receipt=rot_entropy_rcpt,
+            payment_wallet_address=new_payment_address,
+            payment_network=eff_network,
+            payment_asset=eff_asset,
+            payment_key_epoch=new_payment_epoch,
+            persona_seed_hex=current_receipt.persona_seed_hex,
+        )
+        _atomic_write_json_0600(receipt_path, updated_receipt.to_sanitized_dict())
+        return updated_receipt
+    finally:
+        secure_zero_buffer(id_key_buf)
+        secure_zero_buffer(ikm_buf)
+        secure_zero_buffer(old_evm_buf)
+        secure_zero_buffer(new_evm_buf)
+
+
 def sign_detached_payload(keystore_dir: Path, payload_bytes: bytes) -> tuple[str, GenesisReceipt]:
     """Sign `payload_bytes` inside the sidecar with `active_ed25519.key` without exposing secret bytes."""
     ks_dir = keystore_dir.expanduser().resolve()
@@ -1534,6 +1656,7 @@ __all__ = [
     "inspect_signer_transparency",
     "load_genesis_receipt",
     "rotate_local_key",
+    "rotate_payment_key_only",
     "secure_zero_buffer",
     "sign_detached_payload",
     "signer_source_info",

@@ -321,3 +321,140 @@ async def disable_openrouter_child_key(
         )
 
     return {"hash": clean_hash, "disabled": True}
+
+
+async def unfreeze_openrouter_child_key(
+    *,
+    base_url: str,
+    management_key: str,
+    key_hash: str,
+    limit_usd: float | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    timeout_s: float = 20.0,
+) -> dict[str, Any]:
+    """Call `PATCH {base_url}/keys/{hash}` with `{"disabled": False}` (and optional `limit`) to unfreeze a child key."""
+    mgmt = str(management_key or "").strip()
+    clean_hash = str(key_hash or "").strip()
+    if not mgmt or not clean_hash:
+        raise OpenRouterOrgError("OpenRouter Management Key and key_hash are required to unfreeze child key.")
+
+    encoded_hash = quote(clean_hash, safe="")
+    url = f"{str(base_url).rstrip('/')}/keys/{encoded_hash}"
+    payload: dict[str, Any] = {"disabled": False}
+    if limit_usd is not None:
+        payload["limit"] = float(limit_usd)
+    headers = {
+        "Authorization": f"Bearer {mgmt}",
+        "Content-Type": "application/json",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout_s, transport=transport) as client:
+            resp = await client.patch(url, headers=headers, json=payload)
+    except httpx.HTTPError as exc:
+        raise OpenRouterOrgError(
+            scrub_openrouter_secrets(f"OpenRouter unfreeze PATCH /keys/{{hash}} transport error: {exc}", (mgmt,))
+        ) from exc
+
+    if resp.status_code >= 400:
+        safe_body = scrub_openrouter_secrets(resp.text[:800], (mgmt,))
+        raise OpenRouterOrgError(
+            f"OpenRouter unfreeze PATCH /keys/{{hash}} failed with HTTP {resp.status_code}: {safe_body}",
+            status_code=resp.status_code,
+        )
+
+    data_obj: dict[str, Any] = {}
+    if resp.content:
+        try:
+            raw_obj = resp.json()
+            if isinstance(raw_obj, dict) and isinstance(raw_obj.get("data"), dict):
+                data_obj = raw_obj["data"]
+        except (json.JSONDecodeError, ValueError):
+            data_obj = {}
+
+    result: dict[str, Any] = {
+        "hash": str(data_obj.get("hash") or clean_hash),
+        "disabled": bool(data_obj.get("disabled", False)),
+    }
+    if limit_usd is not None or "limit" in data_obj:
+        result["limit"] = float(data_obj.get("limit", limit_usd or 0.0))
+    return result
+
+
+class OpenRouterOrgKeyManager:
+    """Lifecycle manager for per-Traveler OpenRouter child keys using `OPENROUTER_WAYSTATION_MANAGEMENT_KEY`."""
+
+    def __init__(
+        self,
+        *,
+        management_key: str,
+        base_url: str = "https://openrouter.ai/api/v1",
+        transport: httpx.AsyncBaseTransport | None = None,
+        timeout_s: float = 20.0,
+    ) -> None:
+        self.management_key = str(management_key or "").strip()
+        self.base_url = str(base_url or "https://openrouter.ai/api/v1").rstrip("/")
+        self.transport = transport
+        self.timeout_s = float(timeout_s)
+
+    async def create_child_key(
+        self,
+        *,
+        traveler_id: str,
+        traveler_email: str = "",
+        limit_usd: float,
+    ) -> OpenRouterChildKeyProvisioned:
+        return await create_openrouter_child_key(
+            base_url=self.base_url,
+            management_key=self.management_key,
+            traveler_id=traveler_id,
+            traveler_email=traveler_email,
+            limit_usd=limit_usd,
+            transport=self.transport,
+            timeout_s=self.timeout_s,
+        )
+
+    async def update_child_key(
+        self,
+        key_hash: str,
+        *,
+        traveler_id: str,
+        traveler_email: str = "",
+        limit_usd: float,
+        disabled: bool = False,
+    ) -> dict[str, Any]:
+        return await update_openrouter_child_key(
+            base_url=self.base_url,
+            management_key=self.management_key,
+            key_hash=key_hash,
+            traveler_id=traveler_id,
+            traveler_email=traveler_email,
+            limit_usd=limit_usd,
+            disabled=disabled,
+            transport=self.transport,
+            timeout_s=self.timeout_s,
+        )
+
+    async def freeze_child_key(self, key_hash: str) -> dict[str, Any]:
+        return await disable_openrouter_child_key(
+            base_url=self.base_url,
+            management_key=self.management_key,
+            key_hash=key_hash,
+            transport=self.transport,
+            timeout_s=self.timeout_s,
+        )
+
+    async def unfreeze_child_key(
+        self,
+        key_hash: str,
+        *,
+        limit_usd: float | None = None,
+    ) -> dict[str, Any]:
+        return await unfreeze_openrouter_child_key(
+            base_url=self.base_url,
+            management_key=self.management_key,
+            key_hash=key_hash,
+            limit_usd=limit_usd,
+            transport=self.transport,
+            timeout_s=self.timeout_s,
+        )

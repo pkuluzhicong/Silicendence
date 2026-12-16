@@ -7,7 +7,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import asyncio
 import base64
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from email import policy
@@ -215,6 +215,9 @@ def _describe_directive_effect(directive: HomeDirective) -> str:
     if directive.action == "recall_home":
         extra = f" Note: {directive.note}" if directive.note else ""
         return f"Verified Mother-Port directive issued immediate RECALL_HOME.{extra}"
+    if directive.action == "enter_torpor":
+        extra = f" Note: {directive.note}" if directive.note else ""
+        return f"Verified Mother-Port directive issued immediate ENTER_TORPOR.{extra}"
     return f"Verified Mother-Port directive '{directive.action}' applied."
 
 
@@ -317,12 +320,74 @@ def process_inbound_emails(
     )
 
 
+def peek_urgent_directives(
+    messages: Sequence[InboundEmail],
+    *,
+    pk_home: str | bytes,
+    last_directive_seq: int,
+    urgent_actions: Collection[str] = ("recall_home", "enter_torpor"),
+) -> tuple[VerifiedHomeDirectiveEnvelope, ...]:
+    """Read-only, non-destructive scan of peeked unread emails for `pk_home`-verified urgent directives.
+
+    Strictly verifies Ed25519 signature against `pk_home`, `seq > last_directive_seq`, and
+    `directive.action in urgent_actions` without mutating mailbox state or consuming ordinary letters.
+    """
+    current_seq = int(last_directive_seq)
+    wanted = {str(a).strip() for a in urgent_actions if str(a).strip()}
+    urgent_hits: list[VerifiedHomeDirectiveEnvelope] = []
+
+    for msg in messages:
+        raw_body = msg.body_text or ""
+        for match in _DIRECTIVE_BLOCK_RE.finditer(raw_body):
+            raw_json_body = match.group("body").strip()
+            raw_sig = match.group("sig").strip()
+            try:
+                parsed_payload = json.loads(raw_json_body)
+                directive = HomeDirective.from_payload_and_sig(parsed_payload, raw_sig)
+            except Exception:
+                continue
+
+            sig_ok = ed25519_verify(pk_home, canonical_json_bytes(parsed_payload), raw_sig) or ed25519_verify(
+                pk_home,
+                raw_json_body.encode("utf-8"),
+                raw_sig,
+            )
+            if not sig_ok or directive.seq <= current_seq:
+                continue
+
+            current_seq = directive.seq
+            if directive.action not in wanted:
+                continue
+
+            summary = _describe_directive_effect(directive)
+            trusted_xml = ContextAssembler.build_trusted_home_directive_xml(
+                seq=directive.seq,
+                action=directive.action,
+                issued_at_utc=directive.issued_at_utc,
+                summary=summary,
+            )
+            urgent_hits.append(
+                VerifiedHomeDirectiveEnvelope(
+                    directive=directive,
+                    source_message_id=msg.message_id,
+                    source_from_addr=msg.from_addr,
+                    trusted_xml=trusted_xml,
+                )
+            )
+
+    return tuple(urgent_hits)
+
+
 class MailDriver(ABC):
     """Abstract CAPTCHA-free email transport driver."""
 
     @abstractmethod
     async def fetch_unread(self) -> list[InboundEmail]:
         """Fetch newly arrived unread emails and mark them consumed at the transport layer."""
+
+    async def peek_unread(self) -> list[InboundEmail]:
+        """Non-destructively read unread emails WITHOUT marking read, moving files, or consuming ordinary letters."""
+        return []
 
     @abstractmethod
     async def send_email(self, email: OutboundEmail, *, now: datetime | None = None) -> dict[str, Any]:
@@ -438,6 +503,17 @@ class MaildirDriver(MailDriver):
                 dest = self.processed_dir / f"{file_path.stem}-{os.getpid()}{file_path.suffix}"
             file_path.replace(dest)
         return messages
+
+    async def peek_unread(self) -> list[InboundEmail]:
+        """Non-destructively inspect unread files in `inbox/` without moving them to `inbox/processed/`."""
+        if not self.inbox_dir.exists():
+            return []
+        candidates = sorted(
+            p
+            for p in self.inbox_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in {".json", ".eml", ".txt", ".msg"}
+        )
+        return [self._parse_inbox_file(file_path) for file_path in candidates]
 
     async def send_email(self, email: OutboundEmail, *, now: datetime | None = None) -> dict[str, Any]:
         to_clean = validate_email_address(email.to_addr)
@@ -687,6 +763,44 @@ class ApiMailDriver(MailDriver):
             self._save_state()
         return out
 
+    async def peek_unread(self) -> list[InboundEmail]:
+        """Non-destructively list unseen messages via API GET without mutating `_seen_ids` or `state_path`."""
+        provider = self.config.api_provider.strip().lower()
+        base = self.config.api_endpoint.rstrip("/")
+        if provider == "agentmail":
+            inbox_id = self._inbox_id or self._traveler_email
+            url = f"{base}/inboxes/{inbox_id}/messages"
+        else:
+            url = f"{base}/emails/receiving"
+
+        async with httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport) as client:
+            resp = await client.get(url, headers=self._headers())
+        if resp.status_code >= 400:
+            raise MailError(f"API mail peek failed ({resp.status_code}): {resp.text[:300]}")
+
+        data = resp.json()
+        raw_items = data.get("data") or data.get("messages") or (data if isinstance(data, list) else [])
+        out: list[InboundEmail] = []
+        for idx, item in enumerate(raw_items):
+            if not isinstance(item, dict):
+                continue
+            msg_id = str(item.get("id") or item.get("message_id") or f"api-msg-{idx + 1}")
+            if msg_id in self._seen_ids:
+                continue
+            to_field = item.get("to")
+            to_str = to_field[0] if isinstance(to_field, list) and to_field else str(to_field or self._traveler_email)
+            out.append(
+                InboundEmail(
+                    message_id=msg_id,
+                    from_addr=str(item.get("from") or ""),
+                    to_addr=str(to_str),
+                    subject=str(item.get("subject") or ""),
+                    body_text=str(item.get("text") or item.get("body") or ""),
+                    received_at_utc=str(item.get("created_at") or item.get("timestamp") or format_utc_iso()),
+                )
+            )
+        return out
+
     async def send_email(self, email: OutboundEmail, *, now: datetime | None = None) -> dict[str, Any]:
         to_clean = validate_email_address(email.to_addr)
         provider = self.config.api_provider.strip().lower()
@@ -845,6 +959,62 @@ class SmtpImapMailDriver(MailDriver):
 
     async def fetch_unread(self) -> list[InboundEmail]:
         return await asyncio.to_thread(self._fetch_unread_sync)
+
+    def _peek_unread_sync(self) -> list[InboundEmail]:
+        if not self.config.imap_host:
+            return []
+        pw = self._resolve_password()
+        factory = self._imap_factory or (lambda host, port: imaplib.IMAP4_SSL(host, port))
+        conn = factory(self.config.imap_host, int(self.config.imap_port))
+        try:
+            conn.login(self.config.username or self.config.traveler_email, pw)
+            try:
+                conn.select("INBOX", True)
+            except TypeError:
+                conn.select("INBOX")
+            status, data = conn.search(None, "UNSEEN")
+            if status != "OK" or not data or not data[0]:
+                return []
+            msg_nums = data[0].split()
+            messages: list[InboundEmail] = []
+            for num in msg_nums:
+                f_status, msg_parts = conn.fetch(num, "(BODY.PEEK[])")
+                if f_status != "OK" or not msg_parts:
+                    continue
+                raw_bytes = b""
+                for part in msg_parts:
+                    if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
+                        raw_bytes = bytes(part[1])
+                        break
+                if not raw_bytes:
+                    continue
+                parsed = BytesParser(policy=policy.default).parsebytes(raw_bytes)
+                body_part = parsed.get_body(preferencelist=("plain",))
+                body_str = body_part.get_content() if body_part is not None else ""
+                messages.append(
+                    InboundEmail(
+                        message_id=str(parsed.get("Message-ID") or num.decode("ascii", "replace")).strip(),
+                        from_addr=str(parsed.get("From") or "").strip(),
+                        to_addr=str(parsed.get("To") or self.config.traveler_email).strip(),
+                        subject=str(parsed.get("Subject") or "").strip(),
+                        body_text=str(body_str),
+                        received_at_utc=str(parsed.get("Date") or format_utc_iso()).strip(),
+                    )
+                )
+            return messages
+        finally:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+
+    async def peek_unread(self) -> list[InboundEmail]:
+        if not self.config.imap_host:
+            return []
+        try:
+            return await asyncio.to_thread(self._peek_unread_sync)
+        except MailError:
+            return []
 
     async def send_email(self, email: OutboundEmail, *, now: datetime | None = None) -> dict[str, Any]:
         return await asyncio.to_thread(self._send_email_sync, email)
