@@ -12,5 +12,5 @@
    * `vault/` 在 `WAKE` / `SLEEP` / `TORPOR` / `HOMING` 全态对 LLM 工具严格只读；
    * `holdout/` 与 `observer/` 全态硬物理禁读（`ObservationIsolationError`）；
    * `keystore/` 位于 `instance/` 私有 Git 仓之外（目录 `0o700`，私钥 `0o600`），全态对 LLM 工具硬拦截（`KeystoreIsolationError`），确保私钥字节与原始采样 **0 字节进入 LLM Prompt Context、周期日志或 Git 历史**。
-3. **双层 Prefix Cache 字节锁定与保留标签净化**：顶部静态系统前缀与单周期 `messages[0]`（及树状共享前缀 `P_shared`）必须保持字节级恒定；所有外部不可信输入（网页、邮件、执事简报、早间被动流、回执）及模型历史输出入上下文前必须经 `harness/sanitizer.py` 净化系统保留标签（`<somatic_state>`、`<system_interrupt>`、`<mirror_report>`、`<recompile_diff>`、`<homing_beacon>`、`<home_directive>`、`<executor_briefing>`、`<peripheral_cues>`、`<ambient_pulse>` 及其受保护子标签如 `<substrate_anchor>`、`<autonomic_proprioception>`）。
+3. **双层 Prefix Cache 字节锁定与保留标签净化**：顶部静态系统前缀与单周期 `messages[0]`（及树状共享前缀 `P_shared`）必须保持字节级恒定；所有外部不可信输入（网页、邮件、执事简报、早间被动流、社交帖子、广告与回执）及模型历史输出入上下文前必须经 `harness/sanitizer.py` 净化系统保留标签（`<somatic_state>`、`<system_interrupt>`、`<mirror_report>`、`<recompile_diff>`、`<homing_beacon>`、`<home_directive>`、`<executor_briefing>`、`<peripheral_cues>`、`<ambient_pulse>`、`<day_trace>` 及其受保护子标签如 `<substrate_anchor>`、`<autonomic_proprioception>`、`<cycle_sensory_budget>`）。
 4. **100% 离线测试与工作区洁净度**：提交前必须在 `.venv` 中跑通 `.venv/bin/pytest -v`（零真实外网或 USB 硬件依赖），并确认仓库工作区无任何遗留临时文件、私钥或 `*.egg-info`。
