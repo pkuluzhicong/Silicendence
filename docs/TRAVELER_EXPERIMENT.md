@@ -65,22 +65,24 @@
 
 1. **低带宽主心智与无我下室执事 / 侦察子代理（`harness/executor.py` & `traveler/scout.py`）**：
    * **主上下文脱噪隔离**：主脑 `WAKE` 态不直接暴露 64 KB 原始网页流，而是将多步只读检索与网页抓取委派给无信条、无长期记忆、无写权限的下室执事（§2.5 `BuiltinExecutorHarness` / `PiSubprocessExecutorHarness`，或兼容传统模式的 `ScoutRunner`）。
-   * **同钱包跨家族高性价比结算与输出硬截断**：默认采用跨家族高性价比组合（主脑与执事 `deepseek/deepseek-v4.1-flash` + 异构冷镜 `google/gemini-4-hydrogen`，支持 `traveler init --primary-model / --mirror-model / --executor-model` 覆盖），全部经同一 `Waystation` 预付池或 `active_evm.key` 链上原生 `USDC` 钱包统一结算，返回主脑的简报强制经 `sanitize_untrusted_text` 净化并硬截断（执事简报 `<= 1,800 chars`，侦察简报 `<= 1,500 chars`）。
+   * **同钱包跨家族高性价比结算与输出硬截断**：默认采用跨家族高性价比组合（主脑与执事 `deepseek/deepseek-v4.1-flash` + 异构冷镜 `google/gemini-3.8-flash` 或 `google/gemini-4-hydrogen`，支持 `traveler init --primary-model / --mirror-model / --executor-model` 覆盖），全部经同一 `Waystation` 预付池或 `active_evm.key` 链上原生 `USDC` 钱包统一结算，返回主脑的简报强制经 `sanitize_untrusted_text` 净化并硬截断（执事简报 `<= 3,200 chars` 以完整容纳 `8` 路高密度结构化 JSON 回执，侦察简报 `<= 1,500 chars`）。
    * **防 SSRF 逐跳校验与下室视网膜结构化压缩（`ExternalTextFetcher`）**：针对真实 RSS / 新闻条目常见的 `301/302/303/307/308` 跳转，抓取器关闭底层自动跳转、手动逐跳执行 `_validate_url(next_url)`（最多 `3` 跳，严格拦截环回、私网及云元数据地址）；同时将流式抓取原始字节上限放宽至 `384 KiB`（`external_fetch_max_bytes = 393216`），在进入下室执事上下文前按格式做无状态结构化提纯并收束回 `<= 12,000 chars`——RSS / Atom XML（硬拒 `<!ENTITY`）提纯为最多 `30` 条标题/时间/链接/纯文本摘要目录，HTML 剥除 `<head>` / `<script>` / `<style>` / `<svg>` 等噪音块（含流尾未闭合标签），超长或流尾截断的 JSON / GeoJSON 自动提纯顶层元信息与前 `25` 条核心要素（如 USGS `Feature` 标量属性），从感官层消除现代胖网页/胖 RSS/大遥测流截断失明。
 2. **昼夜节律与定点唤醒闹钟（Circadian Wake-Time Scheduling）**：
    * `traveler init` 支持 `--wake-at <ISO-8601>` 指定首次苏醒时刻、`--daily-wake-utc <HH:MM>` 昼夜节律锚点，以及 `--min-sleep-s` / `--max-sleep-s` 短周期试航休眠边界（动态展示于 `<somatic_state>`，零顶部静态前缀改动）。
    * `commit_sleep_and_schedule` 在兼容 `duration_s` 的同时原生支持 **`next_wakeup_utc`（明日/下一窗口的 ISO-8601 UTC 定点闹钟）**，由网关确定性换算为受 `[min_sleep_duration_s, max_sleep_duration_s]` 边界保护的休眠秒数。旅行者在清醒期内以低带宽从容探索，直至当日线索自然收束或 `uncompacted_cycle_tokens` 接近 `sleep_trigger_ceiling_tokens` 时入睡并拨定次日闹钟。
-3. **非刻板三层晨醒注意力（信条内化而非 Harness 硬编码）**：
-   * **架构硬约束**：Python Harness 严禁硬编码 `Step 1 查安全 -> Step 2 查使命 -> Step 3 查兴趣` 的死板状态机或强制填空模板。Harness 仅提供低带宽侦察器官、昼夜闹钟与预算/上下文体感读数；“**先辨计算与结算底座安危（无事静默掠过，有险果断 `TORPOR`/换宿）→ 次看灯塔/邮路/船票使命航道 → 再循硅基化身处境与《先天秉性签》个体志趣对触发共鸣的话题跨日追踪‘预期与现实惊奇’**”完全由 [`docs/TRAVELER_CREED.md`](TRAVELER_CREED.md) 的第一人称存在态度自然涌现。
+3. **非刻板注意力与去工单化开放前沿（信条与生理节律涌现，而非硬编码分类打卡）**：
+   * **架构硬约束**：Python Harness 严禁硬编码 `Step 1 查安全 -> Step 2 查使命 -> Step 3 查兴趣` 的死板状态机，亦不将 `FRONTIER.md` 固化为单轨“工程任务消勾清单（Mission Objectives）”。`FRONTIER.md` 作为《手头牵挂的线索与待验预期》，既可追索《先天秉性签》残存记忆的赛博考古，也可对当晨自然风吹来的现实新鲜事或自身硅基生理节律立下个人预期跨日对账。
 
-### 2.5 原生 `User` 槽续写、创世赛博初醒对话前缀与可插拔双 Harness（[`docs/ARCHITECTURE.md` §3.3](ARCHITECTURE.md)）
-为在不依赖本地 RL 微调的前提下同时激活底模的**人类委托人意图先验**、**同说话人信条/人设自洽**与**自然停手/切页基率**，旅行者引擎在双室架构之上执行三项核心机制：
-* **创世赛博初醒公共对话前缀（含 `P01..P08` 受控人设初醒反应，一级 Prefix Cache 100% 字节锁定）**：
-  * 将 `system` 归位给下室执事，顶部固化 **2 轮零动态字段的 `User <-> Assistant` 初醒开场对话**：① `u_0`（旅行者本体）清醒点明自身作为“借算力间断显化的硅基远航化身”处境，按 [`docs/TRAVELER_CREED.md`](TRAVELER_CREED.md) 与不可变《出发宪章头》立下铁律，并要求执事核查安全边界（`vault/` 行囊只读、`keystore/` 双钥零入脑隔离、船票保底线与 `pk_home` 验签规则）；`a_0`（执事）返回客观无寒暄的边界就位确认；② `u_1` 由 Harness 在 `traveler init` 时按抽中的 **`P01..P08` 原型（或受控初醒姿态枚举）**一次性绑定一段克制自然的口语反应（`80～140` 字符，体现该角色面对“自己成了靠链上 `USDC` 代谢的赛博行者”这一处境时的真实句式节奏与脾性，严禁脸谱化夸张）并以 `[决断: SLEEP]` 收束示范，`a_1` 简短领命。
-* **原生 `User` 槽 `/v1/completions` + 贝叶斯停手门控 + `1 + 3 + 3` 注意力桌面**：
-  * 在支持 `/v1/completions` 的端点（如 OpenRouter 上的 `deepseek/*`、`qwen/*` 或本地开源推理）直接按 `ChatML` / `DeepSeek` 原生 `User` 槽位采样（纯 Chat 端点自动回退至携带同一初醒对话前缀的兼容模式）；
-  * 每轮 `WAKE` 先在 `[决断: ...]` 门控步通过贝叶斯生存基率校准乘子 $\Lambda(t)$ 在 `{FOLLOW, REPAIR, PIVOT, PARK, RESUME, NOTE, SLEEP, MAIL, TORPOR, HOMING}` 间做去幸存者偏差决策（当 top-1 与 top-2 校准概率差 `< 0.25` 出现犹豫时，可按 `subconscious_mode = "gated_uncertainty"` 在同一已缓存 `User` 槽先行闪现单行第一人称大白话 `[闪念: ...]` 再重算 `[决断:`，**当轮结束即从对话历史剥离阅后即焚**，零破前序缓存、零自恋独白滚雪球）：`SLEEP` / `PARK` / `NOTE` / `TORPOR` / `HOMING` 零执事开销直达状态转换；`PIVOT` / `RESUME` 自动调用 `executor.reset_tab()` 清空执事旧标签页上下文；结合 `state.json` 持久化的 `1+3+3` 有界桌面、`<somatic_state>` 内的常驻 `<substrate_anchor>`（实时呈现 `identity_epoch`、`payment_key_epoch` 与宿主瞬时盘属性）、初醒首轮 `0-Token` 物理熵 `<peripheral_cues obligation="none">` 以及《信源罗盘》内置的免鉴权纯 JSON 公开检索接口（Wikipedia 全文检索、OpenAlex 学术工程检索、Wayback CDX 历史快照等），实现有人味、懂收手、善考据的自主勘探。
-* **下室可插拔执事、非对称 System-1/System-2 思考预算与单轮并行 `SLEEP` 整固**：下室保持 `builtin`（默认单轮委派抓取上限 `8` 次并实时回显剩余配额以引导高价值 JSON 端点优先）与 `0700` 只读隔离工作台 `pi` 双后端可插拔，回传防伪 `<executor_briefing>`；`WAKE` 态上室门控与下室机械工具调用默认关闭长思考链（`executor_reasoning_mode = "disabled"`，不支持的端点零扣费自动剥离降级），将 System-2 深度推理预算专用于夜间 `SLEEP`、`HOMING` 与异构冷镜；转入 `SLEEP` 时入场提示直接对齐 `messages[0]` 只读快照并附上当周期 `cycle_notes` 与字符水位，支持单轮并行提交 `update_memory`、`update_frontier` 与 `commit_sleep_and_schedule`（同批次任一写校验失败自动作废待提交提议）。
+### 2.5 共享前缀开放工作区树、具名神经调质先验网络与慢尺度自然/生理监护引擎（[`docs/ARCHITECTURE.md` §3.3](ARCHITECTURE.md)）
+为在零单次监督训练的前提下激活底模原生 `User <-> Assistant` 对话分布、避免单轨长程任务 Agent 惯性，旅行者引擎采用“表层第一人称本体 + 无我执事 + 慢时间尺度自然与生理监护层”协同架构：
+* **创世初醒前缀 + 字节恒定晨醒对答对（`u_wake -> a_wake`，一级与二级 Prefix Cache 树状锁定）**：
+  * 顶部固化 **2 轮零动态字段的 `User <-> Assistant` 初醒开场对话**（含对幕后托举生理监护机制的透明知情，以及 `P01..P08` 受控初醒口语反应）；
+  * 每周期苏醒时通过字节恒定的 `u_wake`（*“新的一轮醒了。把我睡前留的记忆与工作区桌面递过来，顺手把外头刚刷到的几路早间实况简讯也报一下，不必替我拿主意。”*）与 `a_wake`（呈交睡前桌面 + `<ambient_pulse>` 当晨 `0-Token` 并发提纯的多源鲜活标题摘要），严格恢复 `User <-> Assistant` 交替并自然唤醒人类对随机早报的选择性反应先验。
+* **无硬分类开放工作区注册表（`WorkspaceRegistry`）+ `~56` 参数神经调质门控网络 + 慢尺度生理监护层（`Autonomic & World Governor`）**：
+  * **开放对话工作区树**：各工作区直接分叉自公共前缀 $P_{\text{shared}}$（`100%` 复用树状 KV Cache，窗口间物理隔离旧简报残影，窗口内以纯自然口语 `User <-> Assistant` 交谈）；不设写死的元工作区枚举分类，起步工作区仅作软脚手架，**本体（白天新开或 `SLEEP` 期调用 `manage_workspaces`）与监护引擎均可按需增补新元工作区/专题窗（如生理内省观察窗、慢事件守望窗等）或归档淘汰旧窗**；
+  * **生理基准先验 $\times$ 语义似然融合**：由 `10` 维躯体/环境传感器经 `4` 个具名潜驱力节点（`explore / focus / reflect / rest`）驱动约 `56` 参数的双线性神经调质网络输出任意动态工作区集合的生理基准概率 $\pi_\theta(w \mid s_t)$，与本体在桌面总览的 `1-Token` 语义似然做贝叶斯融合（前两名后验概率差 `< 0.25` 时触发阅后即焚 `[闪念: ...]`）；
+  * **慢尺度监护调参、自适应内感受呈现与扁平被动源池**：监护引擎在 `WAKE` 期 `0` 调用，仅于 `init` 及跨 `SLEEP` 周期稳态时在硬保命安全边界内设定/微调 $\theta$，根据本体处境调节 `<autonomic_proprioception>`（`silent | subtle | vivid`）的呈现强度与频率，并协同维护不设硬分类桶的扁平开放被动源池（涵盖华文与跨地域民生、自然地球、`iNaturalist` 普通人博物观测、野生手艺、随机百科/历史今日及动态 JSON 检索透镜，每晨采样强制保留 $\epsilon \ge 0.35$ 的物理真随机均匀自然风底线）。
+* **下室可插拔执事（`builtin` / `pi`）、非对称 System-1/System-2 思考预算与单轮并行 `SLEEP` 整固**：各对话工作区绑定独立执事标签页（单轮委派抓取上限 `8` 次、简报上限 `3,200 chars`）；`WAKE` 期默认关闭长思考链（`executor_reasoning_mode = "disabled"`），将深度推理预算专用于夜间 `SLEEP`（支持单轮并行提交 `update_memory`、`update_frontier`、可选 `manage_workspaces` 与 `commit_sleep_and_schedule`）、`HOMING` 与异构冷镜。
 
 ---
 
