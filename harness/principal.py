@@ -414,7 +414,9 @@ def build_genesis_awakening_dialogue(
             f"往后每轮清醒收到简报与 `<somatic_state>` 时，我都会先在 `[决断: {moves_str}]` 中拍板："
             "`FOLLOW`/`REPAIR` 顺当前焦点深挖或纠偏，`PIVOT` 切换方向并清空你手头旧标签页上下文，"
             "`PARK`/`RESUME` 在 `1+3+3` 桌面上挂起或恢复线索，`NOTE` 记我的私密周期札记（无需你出手），"
-            "`MAIL` 给已验签母港邮箱发信（每周期限 1 封），`SLEEP`/`TORPOR`/`HOMING` 直接合盖收束。你只管如实汇报，不许寒暄反问。"
+            "`MAIL` 给已验签母港邮箱发信（每周期限 1 封），`SLEEP`/`TORPOR` 合盖休眠或静默蛰伏，"
+            "`HOMING` 发起归航（若遇下室工具或外部通路持续故障，绝不死扛空转；或本航段核心假说已充分交叉验证结题时，"
+            "我亦可随时主动拍板 `HOMING` 提前归港检修交卷）。你只管如实汇报，不许寒暄反问。"
         )
         a_0 = GENESIS_TRAVELER_BOUNDARY_REPORT_A0
     else:

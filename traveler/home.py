@@ -4,7 +4,8 @@ and Offline Homecoming Bundle Verifier (`docs/TRAVELER_EXPERIMENT.md` §3–§5)
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+import concurrent.futures
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -12,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import time
 from typing import Any
 from urllib.parse import quote, unquote
@@ -57,6 +59,7 @@ VALID_DIRECTIVE_ACTIONS = frozenset(
         "update_beacon_urls",
         "update_dropoff_url",
         "recall_home",
+        "enter_torpor",
     }
 )
 
@@ -674,6 +677,44 @@ class ClaimRefundOutcome:
         }
 
 
+@dataclass(frozen=True)
+class RecallHomeOutcome:
+    """Result of Mother-Port one-click emergency recall (`HomePortManager.recall_home` / `silicendence home recall`)."""
+
+    beacon: HomingBeacon
+    dns_txt: str
+    beacon_json_path: Path
+    beacon_dns_txt_path: Path
+    publish_cmd_executed: bool = False
+    publish_cmd_returncode: int | None = None
+    directive_sent: bool = False
+    directive: HomeDirective | None = None
+    directive_block: str | None = None
+    directive_to_email: str | None = None
+    directive_delivery: dict[str, Any] | None = None
+
+    def __await__(self) -> Iterator[Any]:
+        async def _immediate() -> RecallHomeOutcome:
+            return self
+
+        return _immediate().__await__()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "beacon": self.beacon.to_json_dict(),
+            "dns_txt": self.dns_txt,
+            "beacon_json_path": str(self.beacon_json_path),
+            "beacon_dns_txt_path": str(self.beacon_dns_txt_path),
+            "publish_cmd_executed": bool(self.publish_cmd_executed),
+            "publish_cmd_returncode": self.publish_cmd_returncode,
+            "directive_sent": bool(self.directive_sent),
+            "directive": self.directive.unsigned_payload_dict() if self.directive is not None else None,
+            "directive_block": self.directive_block,
+            "directive_to_email": self.directive_to_email,
+            "directive_delivery": dict(self.directive_delivery) if self.directive_delivery is not None else None,
+        }
+
+
 class HomePortManager:
     """Manages Mother-Port keypair `(pk_home, sk_home)`, beacon publishing, directive signing, and USDC refund claims."""
 
@@ -1118,6 +1159,8 @@ class HomePortManager:
         self.beacons_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         (self.beacons_dir / f"beacon-{next_seq:04d}.json").write_text(signed_beacon.to_json_str(), encoding="utf-8")
         (self.beacons_dir / f"beacon-{next_seq:04d}.txt").write_text(signed_beacon.to_dns_txt() + "\n", encoding="utf-8")
+        (self.beacons_dir / "beacon.json").write_text(signed_beacon.to_json_str(), encoding="utf-8")
+        (self.beacons_dir / "beacon.dns.txt").write_text(signed_beacon.to_dns_txt() + "\n", encoding="utf-8")
 
         if out_json is not None:
             out_j = Path(out_json).expanduser().resolve()
@@ -1185,3 +1228,133 @@ class HomePortManager:
             target.write_text(rendered + "\n", encoding="utf-8")
 
         return signed_directive, rendered
+
+    def recall_home(
+        self,
+        *,
+        seq: int | None = None,
+        note: str | None = None,
+        home_email: str | None = None,
+        dropoff_url: str | None = None,
+        out_json: Path | str | None = None,
+        out_txt: Path | str | None = None,
+        publish_cmd: str | None = None,
+        send_directive_mail: bool = False,
+        to_email: str | None = None,
+        mail_driver: Any | None = None,
+        mail_config: Any | None = None,
+        subprocess_runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+        now: datetime | None = None,
+    ) -> RecallHomeOutcome:
+        """One-click emergency recall: issue monotonic `RECALL_HOME` beacon, run optional `--publish-cmd` hook,
+        and optionally send a dual-channel `pk_home`-signed `HOME DIRECTIVE` (`action='recall_home'`) email.
+        """
+        import asyncio
+
+        resolved_out_json = Path(out_json).expanduser().resolve() if out_json else None
+        resolved_out_txt = Path(out_txt).expanduser().resolve() if out_txt else None
+        signed_beacon = self.publish_beacon(
+            signal="RECALL_HOME",
+            seq=seq,
+            note=note,
+            home_email=home_email,
+            dropoff_url=dropoff_url,
+            out_json=resolved_out_json,
+            out_txt=resolved_out_txt,
+            now=now,
+        )
+        beacon_json_path = resolved_out_json or (self.beacons_dir / "beacon.json")
+        beacon_dns_txt_path = resolved_out_txt or (self.beacons_dir / "beacon.dns.txt")
+        dns_txt = signed_beacon.to_dns_txt()
+
+        pub_executed = False
+        pub_rc: int | None = None
+        if publish_cmd is not None and str(publish_cmd).strip():
+            clean_cmd = str(publish_cmd).strip()
+            hook_env = {
+                **os.environ,
+                "SILICENDENCE_BEACON_JSON_PATH": str(beacon_json_path),
+                "SILICENDENCE_BEACON_DNS_TXT_PATH": str(beacon_dns_txt_path),
+                "SILICENDENCE_BEACON_SEQ": str(signed_beacon.seq),
+            }
+            runner = subprocess_runner or subprocess.run
+            proc = runner(
+                clean_cmd,
+                shell=True,
+                env=hook_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            pub_executed = True
+            pub_rc = int(proc.returncode)
+            if pub_rc != 0:
+                detail = str(proc.stderr or proc.stdout or "").strip()[:400]
+                raise HomePortError(
+                    f"Beacon publish hook failed with exit code {pub_rc}: {detail or clean_cmd}"
+                )
+
+        directive_sent = False
+        directive_obj: HomeDirective | None = None
+        directive_block: str | None = None
+        clean_to_email: str | None = None
+        delivery_receipt: dict[str, Any] | None = None
+
+        if send_directive_mail:
+            if not to_email or not str(to_email).strip():
+                raise HomePortError("--to-email is required when --send-directive-mail is enabled.")
+            clean_to_email = validate_email_address(str(to_email))
+
+            from traveler.mail import MailConfig, OutboundEmail, build_mail_driver
+
+            eff_driver = mail_driver
+            if eff_driver is None:
+                eff_cfg = mail_config
+                if eff_cfg is None:
+                    meta = self._load_meta()
+                    raw_mail = meta.get("mail") if isinstance(meta.get("mail"), dict) else {}
+                    eff_cfg = MailConfig.from_dict(dict(raw_mail))
+                eff_driver = build_mail_driver(
+                    eff_cfg,
+                    default_maildir_root=self.home_dir / "maildir",
+                    api_state_path=self.home_dir / "mail_api_state.json",
+                )
+
+            directive_obj, directive_block = self.sign_directive(
+                action="recall_home",
+                note=note,
+                now=now,
+            )
+            note_line = f"Note: {note}\n\n" if (note and note.strip()) else ""
+            outbound = OutboundEmail(
+                to_addr=clean_to_email,
+                subject=f"[Silicendence Home Recall] Emergency Recall (seq={directive_obj.seq})",
+                body_text=(
+                    f"Mother-Port emergency RECALL_HOME issued at {signed_beacon.issued_at_utc}.\n"
+                    f"{note_line}"
+                    f"{directive_block}\n"
+                ),
+            )
+            coro = eff_driver.send_email(outbound, now=now)
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                delivery_receipt = asyncio.run(coro)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    delivery_receipt = pool.submit(asyncio.run, coro).result()
+            directive_sent = True
+
+        return RecallHomeOutcome(
+            beacon=signed_beacon,
+            dns_txt=dns_txt,
+            beacon_json_path=beacon_json_path,
+            beacon_dns_txt_path=beacon_dns_txt_path,
+            publish_cmd_executed=pub_executed,
+            publish_cmd_returncode=pub_rc,
+            directive_sent=directive_sent,
+            directive=directive_obj,
+            directive_block=directive_block,
+            directive_to_email=clean_to_email,
+            directive_delivery=delivery_receipt,
+        )

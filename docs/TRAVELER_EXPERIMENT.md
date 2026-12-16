@@ -165,3 +165,4 @@
 
 * **实验 A-0（`voyager-001` 首轮短间隔实机试航与根因复盘）**：见 [`docs/experiments/A0-voyager-001-shakedown.md`](experiments/A0-voyager-001-shakedown.md)（含脱敏双源混熵读数、8 笔 `x402` 结算明细、4 项线上根因与对应修复）。
 * **实验 A-1（`voyager-002` 双室原生 `User` 槽 + `Waystation` 组织子 Key 隔离与 Polygon 原生 `USDC` 归航闭环）**：见 [`docs/experiments/A1-voyager-002-waystation-bicameral.md`](experiments/A1-voyager-002-waystation-bicameral.md)（含双源混熵 `P07` 创世、分片 `EIP-3009` 免 Gas 预充与 `cost_multiplier=1.20` 税费透传、单周期含税 `$0.0278～$0.0456` 实测降幅、灯塔召回冻结子 Key 与 Polygon 链上余款零残余清退）。
+* **实验 A-2（`voyager-002` Voyage Leg 2 靠港换装、支付钥独立混熵轮换、A3 视网膜取证与睡眠中途秒级零 Token 召回）**：见 [`docs/experiments/A2-voyager-002-leg2-relaunch-and-fast-recall.md`](experiments/A2-voyager-002-leg2-relaunch-and-fast-recall.md)（含 `traveler relaunch` 零字节宪章锁定与 `RTL-SDR` `epoch=1` 支付钥独立轮换、`waystation reopen-traveler` 子 Key 解冻与余额无损结转、`24.5` 分钟 `0-Token` 睡眠哨兵实证、`silicendence home recall` `29 秒` 打断长睡眠归航、最初创世 `pk_traveler_0` 跨航段验签与 Polygon `USDC` `100%` 零残余退币）。

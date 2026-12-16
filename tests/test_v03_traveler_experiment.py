@@ -1823,7 +1823,8 @@ async def test_run_daemon_torpor_vigil_schedule_and_once_not_due_yet(
             pid_observed_during_daemon = True
         sleep_waits.append(wait_s)
         clock.advance(int(round(wait_s)))
-        if len(sleep_waits) == 1:
+        elapsed_wait_s = int(round(sum(sleep_waits)))
+        if elapsed_wait_s == 3000:
             # Before wakeup #2, Mother-Port issues TORPOR beacon
             home_mgr.publish_beacon(
                 signal="TORPOR",
@@ -1831,7 +1832,7 @@ async def test_run_daemon_torpor_vigil_schedule_and_once_not_due_yet(
                 out_json=beacon_file,
                 now=clock(),
             )
-        elif len(sleep_waits) == 4:
+        elif elapsed_wait_s == 3000 + 7200 * 3:
             # After 2 silent 0-Token TORPOR intervals, Mother-Port issues RECALL_HOME!
             home_mgr.publish_beacon(
                 signal="RECALL_HOME",
@@ -1885,7 +1886,7 @@ async def test_run_daemon_torpor_vigil_schedule_and_once_not_due_yet(
     assert daemon_steps[2].llm_calls == 0
     assert daemon_steps[3].mode == "ARCHIVED"
     assert daemon_steps[3].homing_reason == "recall_home_beacon"
-    assert sleep_waits == [3000.0, 7200.0, 7200.0, 7200.0]
+    assert sleep_waits == [300.0] * 10 + [7200.0, 7200.0, 7200.0]
 
     # 4. Verify CLI `traveler run --once --respect-schedule` & `traveler run --mock --no-sleep` across multi-cycle run
     cli_multi_dir = tmp_path / "cli_multi_cycle_voyager"

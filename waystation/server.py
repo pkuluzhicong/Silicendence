@@ -75,6 +75,7 @@ from waystation.ledger import (
 )
 from waystation.openrouter_org import (
     DEFAULT_OPENROUTER_MGMT_KEY_ENV,
+    OpenRouterOrgKeyManager,
     compute_billed_cost_nano_usd,
     compute_openrouter_pretax_limit_usd,
     create_openrouter_child_key,
@@ -670,6 +671,57 @@ class WaystationApp:
             upstream_timeout_s=self._upstream_timeout_s,
             now=now or self._now(),
         )
+
+    async def reopen_traveler(
+        self,
+        *,
+        traveler_id: str,
+        payment_wallet_address: str | None = None,
+        allowed_network: str | None = None,
+        traveler_email: str | None = None,
+        allow_wallet_rotation: bool = True,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Reopen Traveler account to `ACTIVE`, optionally rotate payment wallet, and unfreeze OpenRouter child key."""
+        eff_now = now or self._now()
+        rec = self.ledger.reopen_traveler(
+            traveler_id=traveler_id,
+            payment_wallet_address=payment_wallet_address,
+            allowed_network=allowed_network,
+            traveler_email=traveler_email,
+            allow_wallet_rotation=allow_wallet_rotation,
+            now=eff_now,
+        )
+        mgmt_key = self._resolve_management_key_optional()
+        key_unfrozen = False
+        if mgmt_key and rec.openrouter_key_hash:
+            target_limit_usd = compute_openrouter_pretax_limit_usd(
+                rec.total_topped_up_nano_usd,
+                self.config.cost_multiplier,
+            )
+            sync_limit = target_limit_usd if target_limit_usd > 0.0 else None
+            mgr = OpenRouterOrgKeyManager(
+                management_key=mgmt_key,
+                base_url=self.openrouter_base_url,
+                transport=self._upstream_transport,
+                timeout_s=self._upstream_timeout_s,
+            )
+            unfreeze_res = await mgr.unfreeze_child_key(
+                rec.openrouter_key_hash,
+                limit_usd=sync_limit,
+            )
+            key_unfrozen = not bool(unfreeze_res.get("disabled", False))
+            if sync_limit is not None:
+                rec = self.ledger.update_traveler_openrouter_key(
+                    traveler_id=rec.traveler_id,
+                    openrouter_key_hash=rec.openrouter_key_hash,
+                    openrouter_limit_usd=float(unfreeze_res.get("limit", sync_limit)),
+                    now=eff_now,
+                )
+
+        sanitized = rec.to_sanitized_dict()
+        sanitized["openrouter_key_unfrozen"] = key_unfrozen
+        return sanitized
 
     async def handle_http(
         self,
