@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import replace
 import json
 from pathlib import Path
+import random
 import re
 from typing import Any
 import xml.etree.ElementTree as ET
@@ -1114,7 +1115,7 @@ async def test_traveler_runner_parallel_sleep_intro_cache_lock_and_same_batch_at
         ),
         RawCompletionResponse(
             text="SLEEP]",
-            top_logprobs=({"SLEEP": -0.05, "FOLLOW": -3.50},),
+            top_logprobs=({"SLEEP": -0.05, "FOLLOW": -4.50},),
             usage=LLMUsage(prompt_tokens=460, completion_tokens=2),
         ),
     ]
@@ -1242,6 +1243,7 @@ async def test_traveler_runner_parallel_sleep_intro_cache_lock_and_same_batch_at
         mirror_adapter=mirror_mock,
         external_fetcher=ExternalTextFetcher(transport=httpx.MockTransport(lambda _r: httpx.Response(200, text="ok"))),
         clock=clock,
+        gate_rng=random.Random(42),
     )
 
     res = await runner.run_step()
@@ -1322,6 +1324,7 @@ async def test_traveler_runner_parallel_sleep_intro_cache_lock_and_same_batch_at
         primary_adapter=fork_primary,
         mirror_adapter=MockLLMAdapter(spec=fork_cfg.mirror_model, default_role="mirror"),
         clock=clock,
+        gate_rng=random.Random(42),
     )
     fork_res = await fork_runner.run_single_cycle(wake_trigger="scheduled_alarm")
     assert fork_res.cycle_id == 1

@@ -422,6 +422,7 @@ def default_x402_executor_model() -> ModelSpec:
 VALID_EXECUTOR_BACKENDS = frozenset({"builtin", "pi"})
 VALID_EXECUTOR_REASONING_MODES = frozenset({"disabled", "low", "auto"})
 VALID_PRINCIPAL_INFERENCE_MODES = frozenset({"auto", "native_user_slot", "chat_fallback"})
+VALID_SUBCONSCIOUS_MODES = frozenset({"off", "gated_uncertainty", "always"})
 VALID_AWAKENING_STANCES = frozenset({"pragmatic", "skeptical", "curious", "calm"})
 VALID_PAYMENT_RAILS = frozenset({"waystation", "x402", "dual"})
 
@@ -562,6 +563,9 @@ class HarnessConfig:
     executor_backend: str = "builtin"
     executor_reasoning_mode: str = "disabled"
     principal_inference_mode: str = "auto"
+    subconscious_mode: str = "gated_uncertainty"
+    subconscious_uncertainty_margin: float = 0.25
+    subconscious_max_chars: int = 80
     awakening_stance: str = "pragmatic"
     stopping_hazard_step_growth: float = 0.55
     stopping_hazard_no_gap_bonus: float = 0.75
@@ -570,7 +574,7 @@ class HarnessConfig:
     max_consecutive_idle_wake_ticks: int = 2
     max_cycle_note_chars: int = 360
     executor_max_turns_per_dispatch: int = 6
-    executor_max_fetches_per_dispatch: int = 6
+    executor_max_fetches_per_dispatch: int = 8
     executor_max_dispatches_per_cycle: int = 8
     executor_max_briefing_chars: int = 1800
     pi_binary: str = "pi"
@@ -631,6 +635,9 @@ class HarnessConfig:
         clean_inf_mode = str(self.principal_inference_mode or "auto").strip().lower()
         if clean_inf_mode != self.principal_inference_mode:
             object.__setattr__(self, "principal_inference_mode", clean_inf_mode)
+        clean_sub_mode = str(self.subconscious_mode or "gated_uncertainty").strip().lower()
+        if clean_sub_mode != self.subconscious_mode:
+            object.__setattr__(self, "subconscious_mode", clean_sub_mode)
         clean_stance = str(self.awakening_stance or "pragmatic").strip().lower()
         if clean_stance != self.awakening_stance:
             object.__setattr__(self, "awakening_stance", clean_stance)
@@ -677,6 +684,18 @@ class HarnessConfig:
                 f"principal_inference_mode must be one of {sorted(VALID_PRINCIPAL_INFERENCE_MODES)} "
                 f"(got {self.principal_inference_mode!r})"
             )
+        if self.subconscious_mode not in VALID_SUBCONSCIOUS_MODES:
+            raise ValueError(
+                f"subconscious_mode must be one of {sorted(VALID_SUBCONSCIOUS_MODES)} "
+                f"(got {self.subconscious_mode!r})"
+            )
+        if not (0.0 <= float(self.subconscious_uncertainty_margin) <= 1.0):
+            raise ValueError(
+                f"subconscious_uncertainty_margin must lie within [0.0, 1.0] "
+                f"(got {self.subconscious_uncertainty_margin!r})"
+            )
+        if int(self.subconscious_max_chars) <= 0:
+            raise ValueError("subconscious_max_chars must be positive")
         if self.awakening_stance not in VALID_AWAKENING_STANCES:
             raise ValueError(
                 f"awakening_stance must be one of {sorted(VALID_AWAKENING_STANCES)} "
@@ -796,6 +815,10 @@ class HarnessConfig:
             executor_backend=str(data.get("executor_backend", "builtin")).strip().lower() or "builtin",
             executor_reasoning_mode=str(data.get("executor_reasoning_mode", "disabled")).strip().lower() or "disabled",
             principal_inference_mode=str(data.get("principal_inference_mode", "auto")).strip().lower() or "auto",
+            subconscious_mode=str(data.get("subconscious_mode", "gated_uncertainty")).strip().lower()
+            or "gated_uncertainty",
+            subconscious_uncertainty_margin=float(data.get("subconscious_uncertainty_margin", 0.25)),
+            subconscious_max_chars=int(data.get("subconscious_max_chars", 80)),
             awakening_stance=str(data.get("awakening_stance", "pragmatic")).strip().lower() or "pragmatic",
             stopping_hazard_step_growth=float(data.get("stopping_hazard_step_growth", 0.55)),
             stopping_hazard_no_gap_bonus=float(data.get("stopping_hazard_no_gap_bonus", 0.75)),
@@ -804,7 +827,7 @@ class HarnessConfig:
             max_consecutive_idle_wake_ticks=int(data.get("max_consecutive_idle_wake_ticks", 2)),
             max_cycle_note_chars=int(data.get("max_cycle_note_chars", 360)),
             executor_max_turns_per_dispatch=int(data.get("executor_max_turns_per_dispatch", 6)),
-            executor_max_fetches_per_dispatch=int(data.get("executor_max_fetches_per_dispatch", 6)),
+            executor_max_fetches_per_dispatch=int(data.get("executor_max_fetches_per_dispatch", 8)),
             executor_max_dispatches_per_cycle=int(data.get("executor_max_dispatches_per_cycle", 8)),
             executor_max_briefing_chars=int(data.get("executor_max_briefing_chars", 1800)),
             pi_binary=str(data.get("pi_binary", "pi")).strip() or "pi",

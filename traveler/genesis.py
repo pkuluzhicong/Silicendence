@@ -19,6 +19,7 @@ GENESIS_TEMPERAMENT_SOURCE_TYPE = "essay"
 GENESIS_TEMPERAMENT_TAGS: list[str] = ["genesis", "temperament", "persona"]
 
 OPEN_WORLD_COMPASS_TITLE = "开放世界免鉴权信源罗盘（Open-World Feed Compass）"
+OPEN_WORLD_COMPASS_V2_SUPPLEMENT_TITLE = "Open-World Feed Compass v2 (JSON Search Supplement)"
 OPEN_WORLD_COMPASS_SOURCE_TYPE = "doc"
 OPEN_WORLD_COMPASS_TAGS: list[str] = ["genesis", "compass", "feeds"]
 
@@ -394,6 +395,24 @@ def render_open_world_feed_compass() -> str:
   - Distributed, Parallel, and Cluster Computing (`cs.DC`)：`https://rss.arxiv.org/rss/cs.DC`
 - **Polymarket Gamma Read-Only Active Events JSON（公开事件群体概率预期，只读免鉴权）**：
   - Active Events JSON：`https://gamma-api.polymarket.com/events?active=true&closed=false&limit=10`
+
+---
+
+## E. 赛博考古与免鉴权结构化 JSON 公开检索（Open JSON Search & Cyber-Archaeology Discovery）
+
+开展历史事件、工程史料、水文水尺或地方掌故的赛博考古时，**切忌盲猜旧版官网深层 `.php` / `.html` 路径**（极易遭遇改版 `404` 并浪费单轮抓取配额）。请优先调用下列**纯 HTTP GET、零 API Key、零 CAPTCHA** 的结构化 JSON 检索接口“先搜后取”：
+
+- **Wikipedia 多语种全文搜索与纯文本正文提取 JSON API（支持 `en` / `zh` / `de` / `es` 等语种）**：
+  - 全文搜索 JSON：`https://<lang>.wikipedia.org/w/api.php?action=query&list=search&srsearch=<URL_ENCODED_QUERY>&srlimit=5&format=json`
+  - 正文纯文本提取 JSON：`https://<lang>.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&exchars=4000&titles=<URL_ENCODED_TITLE>&format=json`
+- **OpenAlex 全球学术、水文、工程与史料开放检索 JSON API**：
+  - Works Search JSON：`https://api.openalex.org/works?search=<URL_ENCODED_QUERY>&per-page=5&select=id,title,publication_year,doi,primary_location,abstract_inverted_index`
+- **Crossref 科技与工程文献元数据检索 JSON API**：
+  - Works Query JSON：`https://api.crossref.org/works?query=<URL_ENCODED_QUERY>&rows=5`
+- **Internet Archive Wayback CDX 历史网页快照检索 JSON API（专治老路径 `404`）**：
+  - CDX Search JSON：`https://web.archive.org/cdx/search/cdx?url=<URL_OR_PREFIX>&output=json&limit=5&filter=statuscode:200`
+- **德国联邦水运局 Pegelonline 免鉴权内河水文实时 REST JSON 接口（公开基础设施遥测范例）**：
+  - 考布站（Kaub）元数据与实时水位 JSON：`https://www.pegelonline.wsv.de/webservices/rest-api/v2/stations/KAUB.json?includeTimeseries=true&includeCurrentMeasurement=true`
 """
 
 
@@ -453,6 +472,7 @@ __all__ = [
     "OPEN_WORLD_COMPASS_SOURCE_TYPE",
     "OPEN_WORLD_COMPASS_TAGS",
     "OPEN_WORLD_COMPASS_TITLE",
+    "OPEN_WORLD_COMPASS_V2_SUPPLEMENT_TITLE",
     "TEMPERAMENT_COMBINATION_SPACE",
     "render_genesis_temperament_card",
     "render_open_world_feed_compass",

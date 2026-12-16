@@ -47,6 +47,25 @@ from harness.x402 import (
     resolve_default_rpc_url_for_chain,
     select_refund_vouchers_for_balance,
 )
+from traveler.treasury import (
+    DEFAULT_MAX_DAILY_TOTAL_USDC,
+    DEFAULT_MAX_PER_GRANT_USDC,
+    DEFAULT_SAFE_DAILY_CAP_USDC,
+    DEFAULT_SAFE_RESET_MINUTES,
+    FundTravelerOutcome,
+    HOME_OPERATOR_EVM_KEY_FILENAME,
+    HOME_TREASURY_CONFIG_FILENAME,
+    HOME_TREASURY_LEDGER_FILENAME,
+    HOME_TREASURY_POLICY_FILENAME,
+    SafeSetupOutcome,
+    TreasuryStatusReport,
+    fund_traveler_from_treasury,
+    init_mother_port_treasury,
+    load_home_treasury_config,
+    load_private_key_bytes_into,
+    query_mother_port_treasury_status,
+    setup_mother_port_safe,
+)
 
 HOME_META_VERSION = "silicendence-home-v1"
 BEACON_VERSION = "silicendence-beacon-v1"
@@ -93,6 +112,9 @@ _FORBIDDEN_RECEIPT_SECRET_KEYS = frozenset(
         "payment_private_key",
         "relayer_private_key",
         "waystation_relayer_private_key",
+        "home_operator_evm_key",
+        "operator_private_key",
+        "owner_private_key",
         "openrouter_api_key",
         "openrouter_child_api_key",
         "openrouter_management_key",
@@ -722,8 +744,146 @@ class HomePortManager:
         self.home_dir = resolve_home_dir(home_dir, data_dir=data_dir)
         self.key_path = self.home_dir / HOME_KEY_FILENAME
         self.meta_path = self.home_dir / HOME_META_FILENAME
+        self.operator_evm_key_path = self.home_dir / HOME_OPERATOR_EVM_KEY_FILENAME
+        self.treasury_config_path = self.home_dir / HOME_TREASURY_CONFIG_FILENAME
+        self.treasury_policy_path = self.home_dir / HOME_TREASURY_POLICY_FILENAME
+        self.treasury_ledger_path = self.home_dir / HOME_TREASURY_LEDGER_FILENAME
         self.beacons_dir = self.home_dir / "beacons"
         self.travelers_dir = self.home_dir / "travelers"
+
+    def default_refund_target_address(self) -> str:
+        """Return Mother-Port default USDC `refund_target_address` (e.g. Safe treasury) if configured, else `''`."""
+        if not self.treasury_config_path.is_file():
+            return ""
+        try:
+            t_cfg = load_home_treasury_config(self.home_dir)
+            return str(t_cfg.refund_target_address or "").strip()
+        except Exception:
+            return ""
+
+    def init_treasury(
+        self,
+        *,
+        chain: str = "polygon",
+        mode: str = "safe_allowance",
+        rpc_url: str | None = None,
+        safe_address: str | None = None,
+        funding_source_address: str | None = None,
+        refund_target_address: str | None = None,
+        max_per_grant_usdc: float = DEFAULT_MAX_PER_GRANT_USDC,
+        max_daily_total_usdc: float = DEFAULT_MAX_DAILY_TOTAL_USDC,
+        require_verified_deadman_capsule: bool = True,
+        rotate_operator_key: bool = False,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Initialize `home_operator_evm.key` (`0o600`), `home_treasury.json`, and `home_treasury_policy.json`."""
+        out = init_mother_port_treasury(
+            self.home_dir,
+            chain=chain,
+            mode=mode,
+            rpc_url=rpc_url,
+            safe_address=safe_address,
+            funding_source_address=funding_source_address,
+            refund_target_address=refund_target_address,
+            max_per_grant_usdc=max_per_grant_usdc,
+            max_daily_total_usdc=max_daily_total_usdc,
+            require_verified_deadman_capsule=require_verified_deadman_capsule,
+            rotate_operator_key=rotate_operator_key,
+            now=now,
+        )
+        assert_no_forbidden_secret_keys(out, label="home init-treasury")
+        return out
+
+    async def setup_safe(
+        self,
+        *,
+        safe_address: str | None = None,
+        owner_address: str | None = None,
+        salt_nonce: int = 0,
+        daily_cap_usdc: float = DEFAULT_SAFE_DAILY_CAP_USDC,
+        reset_minutes: int = DEFAULT_SAFE_RESET_MINUTES,
+        owner_key_env: str | None = None,
+        owner_private_key: str | bytes | bytearray | None = None,
+        owner_signature: str | bytes | None = None,
+        serve_browser_signer: bool = False,
+        open_browser: bool = True,
+        browser_url_callback: Callable[[str], None] | None = None,
+        seed_safe_usdc: float = 0.0,
+        seed_operator_gas: float = 0.0,
+        rpc_url: str | None = None,
+        broadcast: bool = False,
+        now_unix: int | None = None,
+        rpc_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> SafeSetupOutcome:
+        """Bind or CREATE2-deploy a `1-of-1` SafeL2 and activate `AllowanceModule` daily USDC cap."""
+        eff_transport = rpc_transport if rpc_transport is not None else _DEFAULT_CLAIM_RPC_TRANSPORT
+        return await setup_mother_port_safe(
+            self.home_dir,
+            safe_address=safe_address,
+            owner_address=owner_address,
+            salt_nonce=salt_nonce,
+            daily_cap_usdc=daily_cap_usdc,
+            reset_minutes=reset_minutes,
+            owner_key_env=owner_key_env,
+            owner_private_key=owner_private_key,
+            owner_signature=owner_signature,
+            serve_browser_signer=serve_browser_signer,
+            open_browser=open_browser,
+            browser_url_callback=browser_url_callback,
+            seed_safe_usdc=seed_safe_usdc,
+            seed_operator_gas=seed_operator_gas,
+            rpc_url=rpc_url,
+            broadcast=broadcast,
+            now_unix=now_unix,
+            rpc_transport=eff_transport,
+        )
+
+    async def treasury_status(
+        self,
+        *,
+        rpc_url: str | None = None,
+        now_unix: int | None = None,
+        rpc_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> TreasuryStatusReport:
+        """Query on-chain Safe USDC balance, `getTokenAllowance` remaining cap, operator Gas, and 24h local spend."""
+        eff_transport = rpc_transport if rpc_transport is not None else _DEFAULT_CLAIM_RPC_TRANSPORT
+        return await query_mother_port_treasury_status(
+            self.home_dir,
+            rpc_url=rpc_url,
+            now_unix=now_unix,
+            rpc_transport=eff_transport,
+        )
+
+    async def fund_traveler(
+        self,
+        *,
+        traveler_id: str,
+        amount_usdc: float,
+        grant_round: int = 1,
+        expected_wallet_address: str | None = None,
+        expected_voyage_leg: int | None = None,
+        rpc_url: str | None = None,
+        broadcast: bool = False,
+        now_unix: int | None = None,
+        rpc_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> FundTravelerOutcome:
+        """Execute 4 deterministic payout gates and transfer native USDC to Traveler via Safe `AllowanceModule`."""
+        eff_transport = rpc_transport if rpc_transport is not None else _DEFAULT_CLAIM_RPC_TRANSPORT
+        cap_path = self.traveler_dir(traveler_id) / COLD_SEED_RECOVERY_FILENAME
+        return await fund_traveler_from_treasury(
+            self.home_dir,
+            traveler_id=traveler_id,
+            amount_usdc=amount_usdc,
+            capsule_path=cap_path,
+            assert_no_secrets_fn=lambda obj: assert_no_forbidden_secret_keys(obj, label="cold_seed_recovery.json"),
+            grant_round=grant_round,
+            expected_wallet_address=expected_wallet_address,
+            expected_voyage_leg=expected_voyage_leg,
+            rpc_url=rpc_url,
+            broadcast=broadcast,
+            now_unix=now_unix,
+            rpc_transport=eff_transport,
+        )
 
     def _write_private_file(self, path: Path, raw_bytes: bytes) -> None:
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -880,22 +1040,61 @@ class HomePortManager:
             if not explicit_rpc:
                 raise HomePortError("rpc_url cannot be empty")
 
-        resolved_relayer_key: str | bytes | None = None
-        if broadcast:
-            if relayer_private_key is not None and (
-                len(relayer_private_key) > 0
-                if isinstance(relayer_private_key, (bytes, bytearray))
-                else bool(str(relayer_private_key).strip())
-            ):
-                resolved_relayer_key = relayer_private_key
-            else:
-                env_name = (relayer_key_env or "SILICENDENCE_RELAYER_PRIVATE_KEY").strip()
-                env_val = os.environ.get(env_name, "").strip()
-                if not env_val:
-                    raise HomePortError(
-                        f"Missing relayer EVM private key in environment variable {env_name!r} required for --broadcast."
-                    )
-                resolved_relayer_key = env_val
+        resolved_relayer_key: str | bytes | bytearray | None = None
+        fallback_op_key_buf = bytearray()
+        try:
+            if broadcast:
+                if relayer_private_key is not None and (
+                    len(relayer_private_key) > 0
+                    if isinstance(relayer_private_key, (bytes, bytearray))
+                    else bool(str(relayer_private_key).strip())
+                ):
+                    resolved_relayer_key = relayer_private_key
+                else:
+                    env_name = (relayer_key_env or "SILICENDENCE_RELAYER_PRIVATE_KEY").strip()
+                    env_val = os.environ.get(env_name, "").strip()
+                    if env_val:
+                        resolved_relayer_key = env_val
+                    elif (
+                        env_name == "SILICENDENCE_RELAYER_PRIVATE_KEY"
+                        and self.operator_evm_key_path.is_file()
+                    ):
+                        _ = load_private_key_bytes_into(self.operator_evm_key_path, fallback_op_key_buf)
+                        resolved_relayer_key = fallback_op_key_buf
+                    else:
+                        raise HomePortError(
+                            f"Missing relayer EVM private key in environment variable {env_name!r} required for --broadcast."
+                        )
+
+            return await self._claim_refund_inner(
+                bundle_path=bundle_path,
+                recovery_path=recovery_path,
+                traveler_id=traveler_id,
+                expected_genesis_pubkey=expected_genesis_pubkey,
+                explicit_rpc=explicit_rpc,
+                broadcast=broadcast,
+                resolved_relayer_key=resolved_relayer_key,
+                effective_now_unix=effective_now_unix,
+                effective_now_dt=effective_now_dt,
+                effective_transport=effective_transport,
+            )
+        finally:
+            secure_zero_buffer(fallback_op_key_buf)
+
+    async def _claim_refund_inner(
+        self,
+        *,
+        bundle_path: Path | str | None,
+        recovery_path: Path | str | None,
+        traveler_id: str | None,
+        expected_genesis_pubkey: str | None,
+        explicit_rpc: str | None,
+        broadcast: bool,
+        resolved_relayer_key: str | bytes | bytearray | None,
+        effective_now_unix: int,
+        effective_now_dt: datetime,
+        effective_transport: httpx.AsyncBaseTransport | None,
+    ) -> ClaimRefundOutcome:
 
         # Path 1: Immediate Homecoming Refund via Ed25519-verified `homecoming_bundle.json`
         if bundle_path is not None and str(bundle_path).strip():

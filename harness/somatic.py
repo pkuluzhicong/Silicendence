@@ -4,9 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import os
+from pathlib import Path
+import re
 from xml.sax.saxutils import escape as xml_escape
 
 from harness.git_repo import format_utc_iso
+
+_SAFE_HOST_LOCUS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
+_HEX_WALLET_LIKE_RE = re.compile(r"^0x[0-9a-f]{16,}$", flags=re.IGNORECASE)
 
 
 def format_human_duration(seconds: float) -> str:
@@ -22,6 +28,76 @@ def format_human_duration(seconds: float) -> str:
     if hours > 0:
         return f"{hours}h {minutes:02d}m" if minutes < 10 and hours > 0 else f"{hours}h {minutes}m"
     return f"{minutes}m"
+
+
+@dataclass(frozen=True)
+class SubstrateAnchor:
+    """Sanitized physical substrate & key-epoch anchor inside `<somatic_state>` (zero IPs, domains, or wallets)."""
+
+    host_locus: str
+    identity_epoch: int
+    payment_key_epoch: int
+    ephemeral_disk: bool = False
+
+    def __post_init__(self) -> None:
+        clean = str(self.host_locus or "").strip().lower()
+        if not clean or not _SAFE_HOST_LOCUS_RE.match(clean) or _HEX_WALLET_LIKE_RE.match(clean):
+            raise ValueError(
+                f"Invalid unsanitized SubstrateAnchor.host_locus {self.host_locus!r}: must be a sanitized lowercase "
+                "identifier (`^[a-z0-9][a-z0-9_-]{1,47}$`) with zero hostnames, domains, IPs, or wallet addresses."
+            )
+        if clean != self.host_locus:
+            object.__setattr__(self, "host_locus", clean)
+        if int(self.identity_epoch) < 0:
+            raise ValueError("SubstrateAnchor.identity_epoch must be >= 0")
+        if int(self.payment_key_epoch) < 0:
+            raise ValueError("SubstrateAnchor.payment_key_epoch must be >= 0")
+
+
+def detect_ephemeral_disk() -> bool:
+    """Detect transient container / ephemeral runtime disk objectively without reading sensitive host identifiers."""
+    env_flag = os.environ.get("SILICENDENCE_EPHEMERAL_DISK", "").strip().lower()
+    if env_flag in ("1", "true", "yes", "on"):
+        return True
+    if env_flag in ("0", "false", "no", "off"):
+        return False
+    return Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
+
+
+def resolve_substrate_host_locus(*, identity_epoch: int, ephemeral_disk: bool) -> str:
+    """Resolve objective sanitized `host_locus` enum/tag (never a real hostname, domain, IP, or wallet address)."""
+    env_locus = os.environ.get("SILICENDENCE_HOST_LOCUS", "").strip().lower()
+    if env_locus:
+        if not _SAFE_HOST_LOCUS_RE.match(env_locus) or _HEX_WALLET_LIKE_RE.match(env_locus):
+            raise ValueError(
+                f"SILICENDENCE_HOST_LOCUS ({env_locus!r}) must be a sanitized lowercase tag "
+                "(`^[a-z0-9][a-z0-9_-]{1,47}$`), never a domain, IP, or wallet address."
+            )
+        return env_locus
+    if int(identity_epoch) == 0 and not ephemeral_disk:
+        return "cradle_r0_local"
+    return "nomadic_host"
+
+
+def build_substrate_anchor(
+    *,
+    identity_epoch: int = 0,
+    payment_key_epoch: int = 0,
+    ephemeral_disk: bool | None = None,
+    host_locus: str | None = None,
+) -> SubstrateAnchor:
+    eff_ephemeral = detect_ephemeral_disk() if ephemeral_disk is None else bool(ephemeral_disk)
+    eff_locus = (
+        host_locus
+        if (host_locus is not None and str(host_locus).strip())
+        else resolve_substrate_host_locus(identity_epoch=int(identity_epoch), ephemeral_disk=eff_ephemeral)
+    )
+    return SubstrateAnchor(
+        host_locus=eff_locus,
+        identity_epoch=int(identity_epoch),
+        payment_key_epoch=int(payment_key_epoch),
+        ephemeral_disk=eff_ephemeral,
+    )
 
 
 @dataclass(frozen=True)
@@ -48,6 +124,7 @@ class SomaticReadings:
     preferred_daily_wake_utc: str | None = None
     sleep_bounds_s: tuple[int, int] | None = None
     expedition_progress: str | None = None
+    substrate_anchor: SubstrateAnchor | None = None
 
 
 def render_somatic_state(readings: SomaticReadings) -> str:
@@ -75,6 +152,18 @@ def render_somatic_state(readings: SomaticReadings) -> str:
         if readings.expedition_progress and readings.expedition_progress.strip()
         else ""
     )
+    substrate_block = ""
+    if readings.substrate_anchor is not None:
+        anch = readings.substrate_anchor
+        ephem_str = "true" if anch.ephemeral_disk else "false"
+        substrate_block = (
+            "  <substrate_anchor>\n"
+            f"    <host_locus>{xml_escape(anch.host_locus)}</host_locus>\n"
+            f"    <identity_epoch>{int(anch.identity_epoch)}</identity_epoch>\n"
+            f"    <payment_key_epoch>{int(anch.payment_key_epoch)}</payment_key_epoch>\n"
+            f"    <ephemeral_disk>{ephem_str}</ephemeral_disk>\n"
+            "  </substrate_anchor>\n"
+        )
 
     return (
         "<somatic_state>\n"
@@ -101,5 +190,6 @@ def render_somatic_state(readings: SomaticReadings) -> str:
         f"    <sleep_trigger_ceiling_tokens>{int(readings.sleep_trigger_ceiling_tokens)}</sleep_trigger_ceiling_tokens>\n"
         f"    <memory_md_usage>{int(readings.memory_md_chars)} / {int(readings.memory_md_char_limit)} effective chars</memory_md_usage>\n"
         "  </cognitive_fatigue>\n"
+        f"{substrate_block}"
         "</somatic_state>"
     )

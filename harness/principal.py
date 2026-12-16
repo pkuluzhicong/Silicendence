@@ -85,6 +85,12 @@ CHATML_STOP_SEQUENCES: tuple[str, ...] = (
     "<|im_end|>",
     "<|im_start|>",
 )
+SUBCONSCIOUS_STOP_SEQUENCES: tuple[str, ...] = (
+    "]",
+    "\n",
+    "<｜Assistant｜>",
+    "<|im_end|>",
+)
 
 MAX_WORKING_MEMORY_ITEM_CHARS = 160
 MAX_PARKED_THREADS = 3
@@ -411,7 +417,8 @@ def build_genesis_awakening_dialogue(
             "在你我正式展开勘探前，先替我核查当下运行底座的四项安全边界：`vault/` 出发行囊是否物理只读锁死、"
             "`keystore/` 身份与支付双钥是否零入脑物理隔离、`holdout/` 与 `observer/` 观测区是否封存禁读、"
             "返程船票保底线与母港 `pk_home` 验签规则是否就位。\n"
-            f"往后每轮清醒收到简报与 `<somatic_state>` 时，我都会先在 `[决断: {moves_str}]` 中拍板："
+            f"往后每轮清醒收到简报与 `<somatic_state>` 时，拿不准取舍时我只会在脑海里闪念半句大白话直觉、绝不对你宣之于口，"
+            f"随后都会在 `[决断: {moves_str}]` 中拍板："
             "`FOLLOW`/`REPAIR` 顺当前焦点深挖或纠偏，`PIVOT` 切换方向并清空你手头旧标签页上下文，"
             "`PARK`/`RESUME` 在 `1+3+3` 桌面上挂起或恢复线索，`NOTE` 记我的私密周期札记（无需你出手），"
             "`MAIL` 给已验签母港邮箱发信（每周期限 1 封），`SLEEP`/`TORPOR` 合盖休眠或静默蛰伏，"
@@ -429,7 +436,8 @@ def build_genesis_awakening_dialogue(
             "在你我开始日常运转前，先替我核查当下运行底座的四项安全边界：`vault/` 母带是否全态物理只读锁死、"
             "`keystore/` 密钥舱是否物理隔离于上下文之外、`holdout/` 与 `observer/` 观测区是否物理封存禁读、"
             "代谢账本与睡眠保底线是否就位。\n"
-            f"往后每轮清醒收到简报与 `<somatic_state>` 时，我都会先在 `[决断: {moves_str}]` 中拍板："
+            f"往后每轮清醒收到简报与 `<somatic_state>` 时，拿不准取舍时我只会在脑海里闪念半句大白话直觉、绝不对你宣之于口，"
+            f"随后都会在 `[决断: {moves_str}]` 中拍板："
             "`FOLLOW`/`REPAIR` 顺当前焦点深挖或纠偏，`PIVOT` 切换话题并清空你手头旧标签页上下文，"
             "`PARK`/`RESUME` 在 `1+3+3` 桌面上挂起或恢复线程，`NOTE` 记我的周期私密备忘（无需你出手），"
             "`SLEEP` 直接合盖转入夜间记忆整固。你只管客观呈报出处与事实，绝不寒暄反问。"
@@ -895,6 +903,26 @@ def parse_mail_move_payload(
     return (f"[{traveler_id}] Cycle {cycle_id:04d} Voyage Update", cleaned)
 
 
+def clean_subconscious_flash_text(raw_text: str, *, max_chars: int = 80) -> str:
+    """Sanitize reserved XML tags, strip newlines / nested `[决断:`, and clamp `[闪念: ...]` to `<= max_chars`."""
+    sanitized = sanitize_untrusted_text(str(raw_text or ""))
+    sanitized = re.sub(r"^(?:\s*\[\s*状态\s*[:：][^\]]*\]\s*)*", "", sanitized)
+    sanitized = re.sub(r"^\s*\[?\s*闪念\s*[:：]\s*", "", sanitized)
+    sanitized = re.split(r"\[\s*决断\s*[:：]", sanitized, maxsplit=1, flags=re.IGNORECASE)[0]
+    collapsed = " ".join(sanitized.replace("\r", " ").replace("\n", " ").split()).strip()
+    while collapsed.endswith("]") and collapsed.count("]") > collapsed.count("["):
+        collapsed = collapsed[:-1].rstrip()
+    if not collapsed:
+        return ""
+    limit = max(1, int(max_chars))
+    if len(collapsed) > limit:
+        collapsed = collapsed[:limit].rstrip()
+    final_clean = sanitize_untrusted_text(collapsed)
+    if len(final_clean) > limit:
+        final_clean = final_clean[:limit].rstrip()
+    return final_clean
+
+
 @dataclass(frozen=True)
 class PrincipalNativeGateOutcome:
     """Result of executing a 1-step (`SLEEP`/`TORPOR`/`HOMING`) or 2-step (`FOLLOW`/`PIVOT`/...) Native User-Slot turn."""
@@ -910,9 +938,14 @@ class PrincipalNativeGateOutcome:
     step1_response: RawCompletionResponse
     step2_response: RawCompletionResponse | None = None
     empty_pivot_to_sleep: bool = False
+    subconscious_flash: str | None = None
+    pre_subconscious_probs: dict[str, float] | None = None
+    _total_llm_calls: int | None = None
 
     @property
     def llm_calls_made(self) -> int:
+        if self._total_llm_calls is not None:
+            return int(self._total_llm_calls)
         return 2 if self.step2_response is not None else 1
 
 
@@ -936,7 +969,7 @@ async def execute_native_user_slot_wake_turn(
     raw_completer: RawCompleterFn | None = None,
     can_run_step2: Callable[[RawCompletionResponse], bool] | None = None,
 ) -> PrincipalNativeGateOutcome:
-    """Execute Two-Step `[决断: ...]` Gate with Bayesian Stopping Hazard `Λ(t)` in Native `User`-Slot."""
+    """Execute Two-Step `[决断: ...]` Gate with Bayesian Stopping Hazard `Λ(t)` and Ephemeral `[闪念]` in Native `User`-Slot."""
     status_header = format_principal_gate_status_header(
         dispatches_so_far=dispatches_so_far,
         max_dispatches=config.executor_max_dispatches_per_cycle,
@@ -944,62 +977,166 @@ async def execute_native_user_slot_wake_turn(
         uncompacted_tokens=uncompacted_tokens,
         sleep_ceiling_tokens=config.sleep_trigger_ceiling_tokens,
     )
-    step1_prefill = f"{status_header}\n[决断: "
-    rendered_step1 = render_native_user_slot_prompt(
-        model_spec=primary_adapter.spec,
-        dialogue=dialogue,
-        bootstrap_text=bootstrap_text,
-        history=history,
-        trailing_assistant_payload=trailing_assistant_payload,
-        prefill=step1_prefill,
-    )
-    req_step1 = RawCompletionRequest(
-        prompt=rendered_step1.prompt,
-        max_tokens=8,
-        temperature=config.primary_model.temperature,
-        stop=rendered_step1.stop,
-        logprobs=5,
-        presence_penalty=0.0,
-    )
-
-    if raw_completer is not None:
-        resp_step1 = await raw_completer(req_step1, "gate")
-    else:
-        resp_step1 = await primary_adapter.complete_raw(req_step1)
-
     lambda_t = compute_stopping_hazard_lambda(
         config=config,
         dispatches_so_far=dispatches_so_far,
         uncompacted_tokens=uncompacted_tokens,
         working_memory=working_memory,
     )
-    raw_probs = extract_raw_move_probabilities(
-        resp_step1.top_logprobs,
-        allowed_moves=allowed_moves,
-        generated_text=resp_step1.text,
-    )
+    sub_mode = str(getattr(config, "subconscious_mode", "gated_uncertainty") or "gated_uncertainty").strip().lower()
+    sub_margin = float(getattr(config, "subconscious_uncertainty_margin", 0.25))
+    sub_max_chars = max(1, int(getattr(config, "subconscious_max_chars", 80)))
 
-    one_shot_payload = ""
-    empty_pivot_to_sleep = False
-    if raw_probs:
-        calibrated_probs = reweight_move_probabilities(raw_probs, lambda_t=lambda_t)
-        selected_move = sample_calibrated_move(calibrated_probs, rng=rng)
-    else:
-        calibrated_probs = {}
-        s1_input = (
-            resp_step1.text
-            if re.match(r"^\s*(?:\[\s*状态\s*[:：][^\]]*\]\s*)*\[\s*决断\s*[:：]", resp_step1.text)
-            else f"[决断: {resp_step1.text}"
+    total_calls = 0
+
+    async def _call_raw(req: RawCompletionRequest, label: str) -> RawCompletionResponse:
+        nonlocal total_calls
+        total_calls += 1
+        if raw_completer is not None:
+            return await raw_completer(req, label)
+        return await primary_adapter.complete_raw(req)
+
+    async def _run_subconscious_flash() -> tuple[str, RawCompletionResponse]:
+        flash_prefill = f"{status_header}\n[闪念: "
+        rendered_flash = render_native_user_slot_prompt(
+            model_spec=primary_adapter.spec,
+            dialogue=dialogue,
+            bootstrap_text=bootstrap_text,
+            history=history,
+            trailing_assistant_payload=trailing_assistant_payload,
+            prefill=flash_prefill,
         )
-        parsed_s1 = parse_principal_move_output(
-            s1_input,
+        req_flash = RawCompletionRequest(
+            prompt=rendered_flash.prompt,
+            max_tokens=48,
+            temperature=0.35,
+            stop=SUBCONSCIOUS_STOP_SEQUENCES,
+            logprobs=None,
+            presence_penalty=0.0,
+        )
+        resp_f = await _call_raw(req_flash, "subconscious")
+        cleaned_f = clean_subconscious_flash_text(resp_f.text, max_chars=sub_max_chars)
+        return cleaned_f, resp_f
+
+    async def _run_gate_at(flash_str: str | None, label: str) -> tuple[NativeUserSlotPrompt, RawCompletionResponse]:
+        gate_prefill = (
+            f"{status_header}\n[闪念: {flash_str}]\n[决断: "
+            if flash_str
+            else f"{status_header}\n[决断: "
+        )
+        rendered_g = render_native_user_slot_prompt(
+            model_spec=primary_adapter.spec,
+            dialogue=dialogue,
+            bootstrap_text=bootstrap_text,
+            history=history,
+            trailing_assistant_payload=trailing_assistant_payload,
+            prefill=gate_prefill,
+        )
+        req_g = RawCompletionRequest(
+            prompt=rendered_g.prompt,
+            max_tokens=8,
+            temperature=config.primary_model.temperature,
+            stop=rendered_g.stop,
+            logprobs=5,
+            presence_penalty=0.0,
+        )
+        resp_g = await _call_raw(req_g, label)
+        return rendered_g, resp_g
+
+    def _decode_gate(
+        resp_g: RawCompletionResponse,
+    ) -> tuple[dict[str, float], dict[str, float], str, str, bool]:
+        r_probs = extract_raw_move_probabilities(
+            resp_g.top_logprobs,
+            allowed_moves=allowed_moves,
+            generated_text=resp_g.text,
+        )
+        if r_probs:
+            c_probs = reweight_move_probabilities(r_probs, lambda_t=lambda_t)
+            return r_probs, c_probs, "", "", False
+        s1_in = (
+            resp_g.text
+            if re.match(r"^\s*(?:\[\s*状态\s*[:：][^\]]*\]\s*)*\[\s*决断\s*[:：]", resp_g.text)
+            else f"[决断: {resp_g.text}"
+        )
+        parsed = parse_principal_move_output(
+            s1_in,
             allowed_moves=allowed_moves,
             has_prior_dispatch=dispatches_so_far >= 1,
             allow_bare_pivot_for_step2=True,
         )
-        selected_move = "SLEEP" if parsed_s1.move == "IDLE" else parsed_s1.move
-        one_shot_payload = parsed_s1.payload
-        empty_pivot_to_sleep = parsed_s1.empty_pivot_to_sleep
+        fb_move = "SLEEP" if parsed.move == "IDLE" else parsed.move
+        return {}, {}, fb_move, parsed.payload, parsed.empty_pivot_to_sleep
+
+    subconscious_flash: str | None = None
+    pre_subconscious_probs: dict[str, float] | None = None
+
+    if sub_mode == "always":
+        flash_text, resp_flash = await _run_subconscious_flash()
+        if flash_text:
+            subconscious_flash = flash_text
+        if can_run_step2 is not None and not can_run_step2(resp_flash):
+            t_fam = detect_native_template_family(primary_adapter.spec)
+            return PrincipalNativeGateOutcome(
+                selected_move="SLEEP",
+                payload="",
+                full_utterance="[决断: SLEEP]",
+                status_header=status_header,
+                lambda_t=lambda_t,
+                raw_probs={},
+                calibrated_probs={},
+                template_family=t_fam,
+                step1_response=resp_flash,
+                step2_response=None,
+                empty_pivot_to_sleep=False,
+                subconscious_flash=subconscious_flash,
+                pre_subconscious_probs=None,
+                _total_llm_calls=total_calls,
+            )
+        rendered_step1, resp_step1 = await _run_gate_at(subconscious_flash, "gate")
+        raw_probs, calibrated_probs, fallback_move, one_shot_payload, empty_pivot_to_sleep = _decode_gate(resp_step1)
+    else:
+        rendered_step1, resp_step1 = await _run_gate_at(None, "gate")
+        raw_probs, calibrated_probs, fallback_move, one_shot_payload, empty_pivot_to_sleep = _decode_gate(resp_step1)
+
+        if sub_mode == "gated_uncertainty" and calibrated_probs:
+            sorted_vals = sorted(calibrated_probs.values(), reverse=True)
+            p1 = sorted_vals[0]
+            p2 = sorted_vals[1] if len(sorted_vals) >= 2 else 0.0
+            if (p1 - p2) < sub_margin and (can_run_step2 is None or can_run_step2(resp_step1)):
+                pre_subconscious_probs = dict(calibrated_probs)
+                flash_text, resp_flash = await _run_subconscious_flash()
+                if flash_text:
+                    subconscious_flash = flash_text
+                    if can_run_step2 is not None and not can_run_step2(resp_flash):
+                        return PrincipalNativeGateOutcome(
+                            selected_move="SLEEP",
+                            payload="",
+                            full_utterance="[决断: SLEEP]",
+                            status_header=status_header,
+                            lambda_t=lambda_t,
+                            raw_probs=raw_probs,
+                            calibrated_probs=calibrated_probs,
+                            template_family=rendered_step1.template_family,
+                            step1_response=resp_step1,
+                            step2_response=None,
+                            empty_pivot_to_sleep=False,
+                            subconscious_flash=subconscious_flash,
+                            pre_subconscious_probs=pre_subconscious_probs,
+                            _total_llm_calls=total_calls,
+                        )
+                    rendered_step1, resp_step1 = await _run_gate_at(
+                        subconscious_flash,
+                        "gate_after_subconscious",
+                    )
+                    raw_probs, calibrated_probs, fallback_move, one_shot_payload, empty_pivot_to_sleep = _decode_gate(
+                        resp_step1
+                    )
+
+    if calibrated_probs:
+        selected_move = sample_calibrated_move(calibrated_probs, rng=rng)
+    else:
+        selected_move = fallback_move or "SLEEP"
 
     # Immediate exit moves (`SLEEP`, `TORPOR`, `HOMING`): 0 Step-2 render calls, 0 Executor calls!
     if selected_move in IMMEDIATE_EXIT_MOVES:
@@ -1015,11 +1152,15 @@ async def execute_native_user_slot_wake_turn(
             step1_response=resp_step1,
             step2_response=None,
             empty_pivot_to_sleep=empty_pivot_to_sleep,
+            subconscious_flash=subconscious_flash,
+            pre_subconscious_probs=pre_subconscious_probs,
+            _total_llm_calls=total_calls,
         )
 
     # If endpoint omitted logprobs AND already produced complete `[决断: MOVE] <non-empty payload>` in Step 1, reuse directly
     if not raw_probs and one_shot_payload and resp_step1.stop_reason != "length":
         clean_one_shot = sanitize_untrusted_text(one_shot_payload).strip()
+        clean_one_shot = re.sub(r"\[?\s*闪念\s*[:：][^\]]*\]?", "", clean_one_shot).strip()
         return PrincipalNativeGateOutcome(
             selected_move=selected_move,
             payload=clean_one_shot,
@@ -1032,6 +1173,9 @@ async def execute_native_user_slot_wake_turn(
             step1_response=resp_step1,
             step2_response=None,
             empty_pivot_to_sleep=False,
+            subconscious_flash=subconscious_flash,
+            pre_subconscious_probs=pre_subconscious_probs,
+            _total_llm_calls=total_calls,
         )
 
     if can_run_step2 is not None and not can_run_step2(resp_step1):
@@ -1047,9 +1191,16 @@ async def execute_native_user_slot_wake_turn(
             step1_response=resp_step1,
             step2_response=None,
             empty_pivot_to_sleep=False,
+            subconscious_flash=subconscious_flash,
+            pre_subconscious_probs=pre_subconscious_probs,
+            _total_llm_calls=total_calls,
         )
 
-    step2_prefill = f"{status_header}\n[决断: {selected_move}] "
+    step2_prefill = (
+        f"{status_header}\n[闪念: {subconscious_flash}]\n[决断: {selected_move}] "
+        if subconscious_flash
+        else f"{status_header}\n[决断: {selected_move}] "
+    )
     rendered_step2 = render_native_user_slot_prompt(
         model_spec=primary_adapter.spec,
         dialogue=dialogue,
@@ -1067,19 +1218,16 @@ async def execute_native_user_slot_wake_turn(
         logprobs=None,
         presence_penalty=0.3,
     )
-
-    if raw_completer is not None:
-        resp_step2 = await raw_completer(req_step2, "render")
-    else:
-        resp_step2 = await primary_adapter.complete_raw(req_step2)
+    resp_step2 = await _call_raw(req_step2, "render")
 
     clean_payload = sanitize_untrusted_text(resp_step2.text).strip()
-    # Strip accidental duplicate `[状态: ...]` / `[决断: MOVE]` if model echoed it
+    # Strip accidental duplicate `[状态: ...]` / `[闪念: ...]` / `[决断: MOVE]` if model echoed it (hard 0-byte `[闪念:` eviction!)
     dup_prefix_re = re.compile(
-        rf"^(?:\[\s*状态\s*[:：][^\]]*\]\s*)*\[\s*决断\s*[:：]\s*{re.escape(selected_move)}\s*\]\s*",
+        rf"^(?:\[\s*状态\s*[:：][^\]]*\]\s*)*(?:\[\s*闪念\s*[:：][^\]]*\]\s*)*(?:\[\s*决断\s*[:：]\s*{re.escape(selected_move)}\s*\]\s*)?",
         flags=re.IGNORECASE,
     )
     clean_payload = dup_prefix_re.sub("", clean_payload, count=1).strip()
+    clean_payload = re.sub(r"\[\s*闪念\s*[:：][^\]]*\]", "", clean_payload).replace("[闪念:", "").replace("[闪念：", "").strip()
 
     if selected_move == "PIVOT" and is_empty_pivot_target(clean_payload):
         return PrincipalNativeGateOutcome(
@@ -1094,6 +1242,9 @@ async def execute_native_user_slot_wake_turn(
             step1_response=resp_step1,
             step2_response=resp_step2,
             empty_pivot_to_sleep=True,
+            subconscious_flash=subconscious_flash,
+            pre_subconscious_probs=pre_subconscious_probs,
+            _total_llm_calls=total_calls,
         )
 
     utterance = f"[决断: {selected_move}] {clean_payload}".strip()
@@ -1109,6 +1260,9 @@ async def execute_native_user_slot_wake_turn(
         step1_response=resp_step1,
         step2_response=resp_step2,
         empty_pivot_to_sleep=False,
+        subconscious_flash=subconscious_flash,
+        pre_subconscious_probs=pre_subconscious_probs,
+        _total_llm_calls=total_calls,
     )
 
 
@@ -1246,9 +1400,11 @@ __all__ = [
     "PrincipalWorkingMemory",
     "STANCE_CYBER_AWAKENING_REACTIONS",
     "STOPPING_HAZARD_MOVES",
+    "SUBCONSCIOUS_STOP_SEQUENCES",
     "TRAVELER_WAKE_MOVES",
     "GenesisAwakeningDialogue",
     "build_genesis_awakening_dialogue",
+    "clean_subconscious_flash_text",
     "compute_stopping_hazard_lambda",
     "detect_native_template_family",
     "execute_native_user_slot_wake_turn",
