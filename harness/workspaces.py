@@ -394,7 +394,7 @@ def create_default_seed_workspaces(
             handle="W1",
             title="晨间看窗与外头风向随览",
             opening_framing=(
-                "本窗供随手翻看当晨外头世界吹来的实况简讯与偶遇新鲜事；你点哪条或顺嘴追问，执事即做只读核查并据实回报。"
+                "本窗供随手翻看当晨外头世界吹来的实况简讯与偶遇新鲜事；你点哪条或顺嘴追问，即做只读查核并据实递回结果。"
             ),
             capabilities=WorkspaceCapabilityFlags(
                 allow_external_fetch=True,
@@ -411,7 +411,7 @@ def create_default_seed_workspaces(
             handle="W2",
             title="手头线索与行囊深潜查证",
             opening_framing=(
-                "本窗供顺着残存记忆底片、行囊母带切片或前沿待验预期做深潜考据与结构化交叉查证；本窗执事保留独立检索标签页。"
+                "本窗供顺着残存记忆底片、行囊母带切片或前沿待验预期做深潜考据与结构化交叉查证；本窗保留独立检索标签页。"
             ),
             capabilities=WorkspaceCapabilityFlags(
                 allow_external_fetch=True,
@@ -428,7 +428,7 @@ def create_default_seed_workspaces(
             handle="W3",
             title="内省随想与自身硅基生理观察札记",
             opening_framing=(
-                "本窗为清静内省与自身硅基躯体/托举层生理节律观察台，不触发外网抓取、不唤醒下室执事，原样封存你的第一人称随想。"
+                "本窗为清静内省与自身生理节律观察台，不触发外网抓取、不触发外部查核，原样封存你的第一人称随想。"
             ),
             capabilities=WorkspaceCapabilityFlags(
                 allow_external_fetch=False,
@@ -558,7 +558,7 @@ class WorkspaceRegistry:
 
         clean_title_for_framing = _clean_workspace_title(title, max_chars=48) or "开放对话工作区"
         eff_framing = opening_framing.strip() if opening_framing and opening_framing.strip() else (
-            "本窗不外派网络抓取，专供第一人称随想、观察与札记留存。"
+            "本窗不触发外网抓取，专供第一人称随想、观察与札记留存。"
             if (not caps.allow_external_fetch and not caps.allow_vault_read and not caps.allow_mail_send)
             else f"本窗聚焦《{clean_title_for_framing}》，按 {caps.badge()} 权限维持独立短对话上下文。"
         )
@@ -636,6 +636,60 @@ class WorkspaceRegistry:
             remaining = self.active_workspaces()
             self.current_active_handle = remaining[0].handle if remaining else None
         return True, f"Archived workspace {target.handle} ({target.title})."
+
+    def sweep_idle_and_prune_tombstones(
+        self,
+        *,
+        current_cycle_id: int,
+        idle_ttl_cycles: int = 5,
+        max_archived_tombstones: int = 16,
+    ) -> dict[str, list[str]]:
+        """Auto-archive stale non-seed workspaces (`idle >= idle_ttl_cycles`) and bound archived tombstones.
+
+        Always preserves at least 1 active workspace on the desk and keeps `next_handle_seq` monotonic.
+        """
+        cur_cid = max(0, int(current_cycle_id))
+        ttl = int(idle_ttl_cycles)
+        auto_archived_handles: list[str] = []
+
+        if ttl > 0:
+            stale_candidates = sorted(
+                [
+                    w
+                    for w in self.active_workspaces()
+                    if w.origin != "seed" and (cur_cid - int(w.last_active_cycle)) >= ttl
+                ],
+                key=lambda item: (item.last_active_cycle, item.created_cycle, item.workspace_id),
+            )
+            for cand in stale_candidates:
+                if len(self.active_workspaces()) <= 1:
+                    break
+                cand.archived = True
+                auto_archived_handles.append(cand.handle)
+                if self.current_active_handle == cand.handle:
+                    remaining = self.active_workspaces()
+                    self.current_active_handle = remaining[0].handle if remaining else None
+
+        tombstone_cap = max(0, int(max_archived_tombstones))
+        archived_list = [w for w in self.workspaces if w.archived]
+        pruned_tombstone_handles: list[str] = []
+        if len(archived_list) > tombstone_cap:
+            excess = len(archived_list) - tombstone_cap
+            ordered_archived = sorted(
+                archived_list,
+                key=lambda item: (item.last_active_cycle, item.created_cycle, item.workspace_id),
+            )
+            to_prune_ids = {w.workspace_id for w in ordered_archived[:excess]}
+            pruned_tombstone_handles = [w.handle for w in ordered_archived[:excess]]
+            self.workspaces = [w for w in self.workspaces if w.workspace_id not in to_prune_ids]
+
+        if not self.active_workspaces() and self.workspaces:
+            self.workspaces[0].archived = False
+
+        return {
+            "auto_archived_handles": auto_archived_handles,
+            "pruned_tombstone_handles": pruned_tombstone_handles,
+        }
 
     def allowed_desk_handles(self, *, is_traveler: bool = False) -> tuple[str, ...]:
         handles = [w.handle for w in self.active_workspaces()]

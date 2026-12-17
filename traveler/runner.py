@@ -66,6 +66,7 @@ from harness.gateway import (
     _PATH_LIKE_ARG_KEYS,
     _SHARED_READ_TOOLS,
     clamp_cycle_note_text,
+    execute_archive_episodic_memory_call,
     resolve_sleep_schedule_duration,
 )
 from harness.git_repo import InstanceGitRepo, format_utc_iso, initialize_data_dir
@@ -158,7 +159,12 @@ from harness.x402 import (
     summarize_x402_receipts,
 )
 from lineage.cold_seed import ColdSeedManifest, sha256_bytes, sha256_file, write_cold_seed_manifest
-from harness.wire_log import WireTranscriptLogger, get_active_wire_logger, wire_logging_context
+from harness.wire_log import (
+    WireTranscriptLogger,
+    ensure_wire_dir_gitignored,
+    get_active_wire_logger,
+    wire_logging_context,
+)
 from harness.vault_store import (
     KeystoreIsolationError,
     ObservationIsolationError,
@@ -730,14 +736,19 @@ class TravelerCycleWorkspace(CycleWorkspace):
 
 _TRAVELER_READ_WORKSPACE_TOOL = ToolSpec(
     name="read_workspace_state",
-    description="Read current `MEMORY.md`, `FRONTIER.md`, `HOMECOMING.md`, `inbox`, or `cycle_notes`.",
+    description=(
+        "Read current `MEMORY.md`, `FRONTIER.md`, `HOMECOMING.md`, `inbox` "
+        "(supports optional `offset`/`limit` pagination), or `cycle_notes`."
+    ),
     input_schema={
         "type": "object",
         "properties": {
             "target": {
                 "type": "string",
                 "enum": ["MEMORY.md", "FRONTIER.md", "HOMECOMING.md", "inbox", "cycle_notes"],
-            }
+            },
+            "offset": {"type": "integer", "default": 0},
+            "limit": {"type": "integer", "default": 10},
         },
         "required": ["target"],
     },
@@ -938,6 +949,7 @@ class TravelerToolGateway:
             self.paths.instance_dir,
             self.paths.vault_dir,
             self.paths.vault_fragments,
+            self.paths.vault_episodes,
             self.paths.bridge_dir,
             self.paths.maildir_root,
             self.paths.homecoming_dir,
@@ -1186,6 +1198,15 @@ class TravelerToolGateway:
                 return self._handle_enter_sleep(args)
             if name == "read_cycle_log":
                 return self._handle_read_cycle_log(args)
+            if name == "archive_episodic_memory":
+                return execute_archive_episodic_memory_call(
+                    args=args,
+                    paths=self.paths,
+                    config=self.config,
+                    vault_reader=self.vault_reader,
+                    workspace=self.workspace,
+                    now=now,
+                )
             if name == "update_memory":
                 return self._handle_update_markdown_with_provenance(
                     args,
@@ -1346,11 +1367,23 @@ class TravelerToolGateway:
                 },
             )
         if target == "inbox":
-            letters = [ltr.to_dict() for ltr in self._inbound_letters_getter()]
+            all_letters = [ltr.to_dict() for ltr in self._inbound_letters_getter()]
+            offset = max(0, int(args.get("offset", 0) or 0))
+            limit_page = max(1, min(50, int(args.get("limit", 10) or 10)))
+            sliced = all_letters[offset : offset + limit_page]
             return ToolDispatchResult(
                 ok=True,
                 tool_name="read_workspace_state",
-                payload={"ok": True, "target": "inbox", "count": len(letters), "items": letters},
+                payload={
+                    "ok": True,
+                    "target": "inbox",
+                    "total_count": len(all_letters),
+                    "offset": offset,
+                    "limit": limit_page,
+                    "count": len(sliced),
+                    "has_more": (offset + len(sliced)) < len(all_letters),
+                    "items": sliced,
+                },
             )
         if target == "cycle_notes":
             return ToolDispatchResult(
@@ -1473,7 +1506,11 @@ class TravelerToolGateway:
                 paths=self.paths,
                 scout_adapter=MockLLMAdapter(default_role="scout"),
                 external_fetcher=self.external_fetcher,
-                ledger_getter=lambda: MetabolicLedger(self.paths.ledger_json, vault_dir=self.paths.vault_dir),
+                ledger_getter=lambda: MetabolicLedger(
+                    self.paths.ledger_json,
+                    vault_dir=self.paths.vault_dir,
+                    max_persisted_cost_events=self.config.max_persisted_cost_events,
+                ),
                 homing_reserve_floor_usd=self.charter.homing_reserve_floor_usd,
                 max_scout_turns=self.runtime_config.max_scout_turns,
                 max_scout_fetches=self.runtime_config.max_scout_fetches,
@@ -3480,7 +3517,11 @@ class TravelerRunner:
         self.vault_reader = VaultReader(paths.vault_dir)
         self.bridge = BridgeService(paths)
         self.git_repo = InstanceGitRepo(paths.instance_dir)
-        self.ledger = MetabolicLedger(paths.ledger_json, vault_dir=paths.vault_dir)
+        self.ledger = MetabolicLedger(
+            paths.ledger_json,
+            vault_dir=paths.vault_dir,
+            max_persisted_cost_events=config.max_persisted_cost_events,
+        )
 
         seen_adapter_ids: set[int] = set()
         for adapter in (self.primary_adapter, self.mirror_adapter, self.executor_adapter, self.scout_adapter):
@@ -3601,7 +3642,15 @@ class TravelerRunner:
                 observer_dir=self.paths.observer_dir,
                 keystore_dir=self.paths.keystore_dir,
             )
+            ensure_wire_dir_gitignored(self.paths.instance_dir)
             log_target.parent.mkdir(parents=True, exist_ok=True)
+            max_vlog_bytes = max(1024, int(getattr(self.config, "max_verbose_log_bytes", 5 * 1024 * 1024)))
+            try:
+                if log_target.is_file() and log_target.stat().st_size >= max_vlog_bytes:
+                    rotated = log_target.with_name(f"{log_target.name}.1")
+                    log_target.replace(rotated)
+            except OSError:
+                pass
             with log_target.open("a", encoding="utf-8", newline="\n") as vf:
                 vf.write(rendered_line + "\n")
                 vf.flush()
@@ -3994,7 +4043,46 @@ class TravelerRunner:
         )
 
     @staticmethod
+    def _partition_inbound_letters_for_cycle(
+        letters: Sequence[SanitizedInboundLetter],
+        *,
+        max_mails: int = 3,
+        max_total_chars: int = 4000,
+    ) -> tuple[list[tuple[SanitizedInboundLetter, str]], list[SanitizedInboundLetter]]:
+        """Partition unread inbound letters into `(expanded_with_body, deferred_queue)` under flood caps.
+
+        Guarantees at least 1 letter makes progress per cycle (clipping a single oversized body to `max_total_chars`
+        with a pagination pointer so an oversized email can never deadlock the pending queue).
+        """
+        if not letters:
+            return [], []
+        mail_cap = max(1, int(max_mails))
+        char_cap = max(256, int(max_total_chars))
+        expanded: list[tuple[SanitizedInboundLetter, str]] = []
+        used_chars = 0
+
+        for idx, ltr in enumerate(letters):
+            if len(expanded) >= mail_cap:
+                return expanded, list(letters[idx:])
+            body = str(ltr.sanitized_body or "")
+            if not expanded and len(body) > char_cap:
+                trunc_notice = "\n\n[...单封来信超长已截断，完整原文可用 read_workspace_state(target='inbox') 查看]"
+                keep_len = max(64, char_cap - len(trunc_notice))
+                clipped = sanitize_untrusted_text(body[:keep_len].rstrip() + trunc_notice)[:char_cap]
+                expanded.append((ltr, clipped))
+                used_chars += len(clipped)
+                continue
+            if used_chars + len(body) <= char_cap:
+                expanded.append((ltr, body))
+                used_chars += len(body)
+            else:
+                return expanded, list(letters[idx:])
+
+        return expanded, []
+
+    @classmethod
     def _build_traveler_bootstrap_text(
+        cls,
         *,
         memory_md: str,
         frontier_md: str,
@@ -4002,19 +4090,31 @@ class TravelerRunner:
         working_memory: PrincipalWorkingMemory | None = None,
         workspace_registry: WorkspaceRegistry | None = None,
         ambient_pulse_xml: str = "",
+        max_inbound_mails: int = 3,
+        max_inbound_chars: int = 4000,
     ) -> str:
         safe_mem = sanitize_untrusted_text(memory_md)
         safe_front = sanitize_untrusted_text(frontier_md)
         if not letters:
             mail_block = "(No unread inbound mail messages.)"
         else:
+            expanded_pairs, deferred_letters = cls._partition_inbound_letters_for_cycle(
+                letters,
+                max_mails=max_inbound_mails,
+                max_total_chars=max_inbound_chars,
+            )
             rendered_letters = [
                 f"### Inbound Mail `{ltr.message_id}` (received {ltr.received_at_utc})\n"
                 f"**Unverified From Header**: {ltr.from_addr}\n"
                 f"**Subject**: {ltr.subject}\n\n"
-                f"{ltr.sanitized_body}"
-                for ltr in letters
+                f"{rendered_body}"
+                for ltr, rendered_body in expanded_pairs
             ]
+            if deferred_letters:
+                rendered_letters.append(
+                    f"[信箱洪峰限流提示：另有 {len(deferred_letters)} 封未读来信暂存本地待读队列，"
+                    "将在后续周期自动分批展开（本轮也可通过 read_workspace_state(target='inbox', offset=..., limit=...) 分页查看）。]"
+                )
             mail_block = "\n\n---\n\n".join(rendered_letters)
         base = (
             "=== [1] CURRENT MEMORY.md ===\n"
@@ -4218,7 +4318,11 @@ class TravelerRunner:
           `RECALL_HOME` / `TORPOR`: execute one `run_step()` and return immediately so process exits.
         - Otherwise return `not_due_yet` (0 LLM calls) and exit immediately.
         """
-        self.ledger = MetabolicLedger(self.paths.ledger_json, vault_dir=self.paths.vault_dir)
+        self.ledger = MetabolicLedger(
+            self.paths.ledger_json,
+            vault_dir=self.paths.vault_dir,
+            max_persisted_cost_events=self.config.max_persisted_cost_events,
+        )
         state = TravelerRuntimeState.load(self.paths.state_json)
         if state.mode == "ARCHIVED":
             return await self.run_step(respect_schedule=True)
@@ -4269,10 +4373,17 @@ class TravelerRunner:
             waystation_chat_bridge=use_ws_bridge,
         )
         with wire_logging_context(wire_logger):
-            return await self._run_step_impl(
+            res = await self._run_step_impl(
                 wake_trigger=wake_trigger,
                 respect_schedule=respect_schedule,
             )
+        compress_fn = getattr(wire_logger, "compress_old_cycles", None)
+        if callable(compress_fn) and res.outcome in ("cycle_completed", "entered_torpor", "archived"):
+            compress_fn(
+                current_cycle_id=res.cycle_id,
+                keep_uncompressed=self.config.keep_uncompressed_wire_cycles,
+            )
+        return res
 
     async def _run_step_impl(
         self,
@@ -4290,7 +4401,11 @@ class TravelerRunner:
         - If any of the 4 homecoming triggers fire: execute `HOMING -> Mirror -> Git Commit -> Signed Bundle -> ARCHIVED`.
         - Otherwise execute a normal `WAKE -> SLEEP | TORPOR | HOMING` voyage cycle.
         """
-        self.ledger = MetabolicLedger(self.paths.ledger_json, vault_dir=self.paths.vault_dir)
+        self.ledger = MetabolicLedger(
+            self.paths.ledger_json,
+            vault_dir=self.paths.vault_dir,
+            max_persisted_cost_events=self.config.max_persisted_cost_events,
+        )
         state = TravelerRuntimeState.load(self.paths.state_json)
 
         if state.mode == "ARCHIVED":
@@ -4826,6 +4941,11 @@ class TravelerRunner:
                     },
                 )
 
+        _expanded_mail_pairs, deferred_inbound_letters = self._partition_inbound_letters_for_cycle(
+            inbound_letters,
+            max_mails=self.config.max_inbound_mails_per_cycle,
+            max_total_chars=self.config.max_inbound_mail_chars_per_cycle,
+        )
         if use_workspace_tree_cycle:
             bootstrap_text = self._build_traveler_bootstrap_text(
                 memory_md=bootstrap_memory,
@@ -4833,6 +4953,8 @@ class TravelerRunner:
                 letters=inbound_letters,
                 workspace_registry=live_workspace_registry,
                 ambient_pulse_xml=ambient_xml,
+                max_inbound_mails=self.config.max_inbound_mails_per_cycle,
+                max_inbound_chars=self.config.max_inbound_mail_chars_per_cycle,
             )
         else:
             bootstrap_text = self._build_traveler_bootstrap_text(
@@ -4840,6 +4962,8 @@ class TravelerRunner:
                 frontier_md=bootstrap_frontier,
                 letters=inbound_letters,
                 working_memory=bootstrap_working_memory,
+                max_inbound_mails=self.config.max_inbound_mails_per_cycle,
+                max_inbound_chars=self.config.max_inbound_mail_chars_per_cycle,
             )
         history: list[TurnMessage] = []
         pending_trusted_envelope = "\n\n".join(trusted_startup_envelopes)
@@ -5301,6 +5425,69 @@ class TravelerRunner:
                                 )
                                 break
 
+                        if tree_out.inline_phase_exit == "CLOSE":
+                            close_ws = (
+                                live_workspace_registry.get(tree_out.selected_handle)
+                                or live_workspace_registry.active_workspaces()[0]
+                            )
+                            closing_utt = tree_out.utterance.strip()
+                            note_text = closing_utt or "本窗阶段性收尾合上。"
+                            close_ws.record_closing_note(
+                                note_text,
+                                phase_exit="CLOSE",
+                                cycle_id=cycle_id,
+                            )
+                            if closing_utt:
+                                stored_close_note, _ = clamp_cycle_note_text(
+                                    f"[{close_ws.handle} {close_ws.title}] {closing_utt}",
+                                    max_chars=self.config.max_cycle_note_chars,
+                                )
+                                if stored_close_note:
+                                    workspace.cycle_notes.append(stored_close_note)
+                            if len(live_workspace_registry.active_workspaces()) > 1:
+                                archived_ok, _ = live_workspace_registry.archive_workspace(close_ws.handle)
+                                workspace.record_action(
+                                    f"workspace_inline_close[{close_ws.handle}](archived={archived_ok}, note={note_text[:80]!r})"
+                                )
+                                _append_traveler_day_trace(
+                                    close_ws.handle,
+                                    close_ws.title,
+                                    f"收尾合上窗口：{note_text[:36]}",
+                                )
+                            else:
+                                archived_ok = False
+                                close_ws.dialogue_turns.clear()
+                                workspace.record_action(
+                                    f"workspace_inline_close[{close_ws.handle}](archived=False, sole_active_reset=True, note={note_text[:80]!r})"
+                                )
+                                _append_traveler_day_trace(
+                                    close_ws.handle,
+                                    close_ws.title,
+                                    f"唯一活跃窗清空重置：{note_text[:36]}",
+                                )
+                            self._append_cycle_log(
+                                cycle_log_path,
+                                "workspace_inline_closed",
+                                {
+                                    "turn": wake_turns,
+                                    "workspace": close_ws.handle,
+                                    "archived": archived_ok,
+                                    "remaining_active_handles": [w.handle for w in live_workspace_registry.active_workspaces()],
+                                    "closing_note": note_text[:160],
+                                },
+                            )
+                            gate_net.record_step_outcome(
+                                StepDriveOutcome(
+                                    activity="reflect",
+                                    yield_score=0.75,
+                                    satisfied_closure=True,
+                                    cognitive_fatigue=sensors["cognitive_fatigue"],
+                                    sensory_quota_ratio=cycle_fetch_quota.remaining / float(max(1, cycle_fetch_quota.limit)),
+                                ),
+                                prev_sensors=sensors,
+                            )
+                            continue
+
                         active_ws = live_workspace_registry.get(tree_out.selected_handle)
                         if active_ws is None:
                             active_ws = live_workspace_registry.active_workspaces()[0]
@@ -5462,7 +5649,7 @@ class TravelerRunner:
                             if stored_note:
                                 workspace.cycle_notes.append(stored_note)
                                 workspace.record_action(f"workspace_reflection_note[{active_ws.handle}]({stored_note[:80]!r})")
-                            quiet_ack = "已原样记入本窗随想札记（未外派检索）。"
+                            quiet_ack = "已原样记入本窗随想札记（未触发外网检索）。"
                             active_ws.last_yield_score = 0.78
                             active_ws.consecutive_empty_or_error_turns = 0
                             active_ws.append_exchange(
@@ -5831,7 +6018,7 @@ class TravelerRunner:
                             elif hit_wall:
                                 trace_msg = f"外网访问受阻或无命中（{utt_short}）"
                             else:
-                                trace_msg = f"外派查核({host_hint or '本轮简报'})：{utt_short}"
+                                trace_msg = f"查核({host_hint or '本轮简报'})：{utt_short}"
                             _append_traveler_day_trace(active_ws.handle, active_ws.title, trace_msg)
                         last_sensory = exec_res.sensory_outcomes[-1] if exec_res.sensory_outcomes else None
                         eff_activity = (
@@ -6321,7 +6508,7 @@ class TravelerRunner:
                         if stored_note:
                             workspace.cycle_notes.append(stored_note)
                             workspace.record_action(f"write_cycle_note({stored_note[:80]!r})")
-                        ack = f"[桌面回执: 已记入周期私密札记 #{len(workspace.cycle_notes)}（truncated={note_trunc}），未唤醒执事。]"
+                        ack = f"[桌面回执: 已记入周期私密札记 #{len(workspace.cycle_notes)}（truncated={note_trunc}），未触发外部查核。]"
                         uncompacted_tokens += _estimate_text_tokens(ack)
                         history.append(TurnMessage(role="user", content=ack))
                         self._append_cycle_log(
@@ -6336,7 +6523,7 @@ class TravelerRunner:
                         workspace.record_action(f"working_memory_park({parked_item!r})")
                         ack = (
                             f"[桌面回执: 已挂起线程 ({parked_item or 'none'})，当前挂起栈 "
-                            f"{len(live_working_memory.parked_threads)}/3，当前焦点已置 null，未唤醒执事。]"
+                            f"{len(live_working_memory.parked_threads)}/3，当前焦点已置 null，未触发外部查核。]"
                         )
                         uncompacted_tokens += _estimate_text_tokens(ack)
                         history.append(TurnMessage(role="user", content=ack))
@@ -6356,8 +6543,8 @@ class TravelerRunner:
                         await executor.reset_tab()
                         workspace.record_action(f"working_memory_resume({resumed_item!r}, tab_reset=True)")
                         ack = (
-                            f"[桌面回执: 已恢复焦点 ({resumed_item or 'null'}) 并重置执事标签页，"
-                            "未附派活指令，执事未唤醒。]"
+                            f"[桌面回执: 已恢复焦点 ({resumed_item or 'null'}) 并重置查核标签页，"
+                            "未附查询指令，未触发外部查核。]"
                         )
                         uncompacted_tokens += _estimate_text_tokens(ack)
                         history.append(TurnMessage(role="user", content=ack))
@@ -6568,10 +6755,15 @@ class TravelerRunner:
             next_wake_iso = format_utc_iso(
                 self._now() + timedelta(seconds=self.runtime_config.torpor_poll_interval_s)
             )
+            live_workspace_registry.sweep_idle_and_prune_tombstones(
+                current_cycle_id=cycle_id,
+                idle_ttl_cycles=self.config.workspace_idle_ttl_cycles,
+                max_archived_tombstones=self.config.max_archived_workspace_tombstones,
+            )
             live_workspace_registry.reset_all_cycle_transients()
             state.workspace_registry = live_workspace_registry
             state.passive_feed_pool = live_feed_pool
-            state.pending_letters = []
+            state.pending_letters = [ltr.to_dict() for ltr in deferred_inbound_letters]
             state.pending_relaunch_notice = None
             state.mode = "TORPOR"
             state.cycle_id = cycle_id
@@ -6629,6 +6821,21 @@ class TravelerRunner:
             )
 
         if workspace.mode == "HOMING" or homing_reason is not None:
+            ws_sweep_homing = live_workspace_registry.sweep_idle_and_prune_tombstones(
+                current_cycle_id=cycle_id,
+                idle_ttl_cycles=self.config.workspace_idle_ttl_cycles,
+                max_archived_tombstones=self.config.max_archived_workspace_tombstones,
+            )
+            if ws_sweep_homing["auto_archived_handles"] or ws_sweep_homing["pruned_tombstone_handles"]:
+                self._append_cycle_log(
+                    cycle_log_path,
+                    "workspace_ttl_sweep",
+                    {
+                        "cycle_id": cycle_id,
+                        "auto_archived_handles": ws_sweep_homing["auto_archived_handles"],
+                        "pruned_tombstone_handles": ws_sweep_homing["pruned_tombstone_handles"],
+                    },
+                )
             live_workspace_registry.reset_all_cycle_transients()
             state.workspace_registry = live_workspace_registry
             state.passive_feed_pool = live_feed_pool
@@ -6664,19 +6871,36 @@ class TravelerRunner:
             else 0
         )
         cur_c_tag = f"[c:{int(cycle_id):04d}]"
+        soft_mem_watermark = self.config.effective_memory_soft_compaction_chars
+        cur_mem_for_check = self.paths.memory_md.read_text(encoding="utf-8") if self.paths.memory_md.exists() else ""
+        has_early_leg_verbose_logs = (
+            int(state.voyage_leg) >= 2
+            and len(re.findall(r"\[c:000[1-4]\]", cur_mem_for_check)) >= 3
+        )
+        compaction_hint = ""
+        if mem_eff_chars >= soft_mem_watermark or has_early_leg_verbose_logs:
+            compaction_hint = (
+                f"\n【热记忆分层冷归档提醒】当前 `MEMORY.md` 有效字符数为 {mem_eff_chars} / {self.config.max_memory_chars}"
+                f"（软压缩水位：{soft_mem_watermark} 字符）。若其中存有早期航段（如 Leg 1 / 早期周期）已经翻篇的多轮具体逐轮流水细节，"
+                "推荐先单独调用 `archive_episodic_memory(title, cycle_range, content)` 将那些早期具体流水原文封存入只读 `vault/episodes/` "
+                "获取系统返回的真实 `[v:ep-...]` 标签（切勿自行猜测哈希 ID），随后在下一步并行调用 `update_memory`（把已归档旧流水浓缩为 "
+                "1~2 条带 `[v:ep-...]` 出处的干货沉淀）、`update_frontier` 与 `commit_sleep_and_schedule`，"
+                "让热上下文轻装前行（冷档案平时 0 Token，需要时随时经 `vault_search` 调阅）。"
+            )
         sleep_intro = (
             f"已进入 SLEEP 记忆巩固阶段（当前第 {int(cycle_id)} 周期；本轮新增归档条目请标当前周期出处 {cur_c_tag}，"
-            "引用历史周期见闻保留原 `[c:XXXX]`，行囊母带片段标 `[v:<fragment_id>]`，揣想标 `[推断]`）。外网工具已关闭。"
+            "引用历史周期见闻保留原 `[c:XXXX]`，行囊母带或亲历冷档案片段标 `[v:<fragment_id>]`，揣想标 `[推断]`）。外网工具已关闭。"
             "开篇快照中的 `=== [1] CURRENT MEMORY.md ===` 与 `=== [2] CURRENT FRONTIER.md ===` 已是当前磁盘最新原文"
             f"（当前水位：MEMORY.md {mem_eff_chars} / {self.config.max_memory_chars} 有效字符，"
             f"FRONTIER.md {frontier_chars} / {self.config.max_frontier_chars} 字符）。"
-            "无需先调 `read_workspace_state`，可直接在一轮内并行调用 `update_memory`（按上述出处规范标注）、"
-            "`update_frontier`（注意：`FRONTIER.md` 不是清空即完工的待办销账单，而是你的“心头未解好奇与数字生计火种本”——"
-            "旧线索查清或撞墙大可坦然止损翻篇，但复盘今日刷帖、听台与账本只出不进的续航跑道时，"
-            "请把真正勾起心痒的 1~2 个新反常疑问、外部新鲜门道或“以无肉身+算力+链上钱包条件在外头怎么合规挣 USDC”的具体待探小念头留入 `FRONTIER.md`）、"
-            "可选 `manage_workspaces`（创建/更新/归档开放工作区），以及 "
+            "无需先调 `read_workspace_state`，若无需冷归档可在单回合内直接并行调用 `update_memory`（按上述出处规范标注）、"
+            "`update_frontier`（注意：`FRONTIER.md` 上限为 "
+            f"{self.config.max_frontier_chars} 字符，是你的“活跃好奇与数字生计火种队列”——"
+            "**凡是已经查明入账或已决定止损翻篇的旧条目请直接从 `FRONTIER.md` 中删除**，只留真正惦记的活念想与今日刚撞见的 1~2 颗新火种）、"
+            "可选 `archive_episodic_memory`（每周期限 1 篇亲历冷情景归档）、可选 `manage_workspaces`（创建/更新/归档开放工作区），以及 "
             "`commit_sleep_and_schedule(commit_msg, intention, next_wakeup_utc=..., duration_s=...)`"
             f"（`duration_s` 范围 [{self.config.min_sleep_duration_s}..{self.config.max_sleep_duration_s}]）。"
+            f"{compaction_hint}"
             f"{wake_ws_digest_block}"
             f"{notes_block}"
         )
@@ -6794,7 +7018,7 @@ class TravelerRunner:
 
                     if tc.name == "commit_sleep_and_schedule" and res.ok:
                         commit_seen_in_batch = True
-                    elif tc.name in ("update_memory", "update_frontier"):
+                    elif tc.name in ("update_memory", "update_frontier", "archive_episodic_memory"):
                         if not res.ok:
                             invalidate_batch_proposal = True
                         elif commit_seen_in_batch:
@@ -7119,13 +7343,28 @@ class TravelerRunner:
                 },
             )
 
+        ws_sweep = live_workspace_registry.sweep_idle_and_prune_tombstones(
+            current_cycle_id=cycle_id,
+            idle_ttl_cycles=self.config.workspace_idle_ttl_cycles,
+            max_archived_tombstones=self.config.max_archived_workspace_tombstones,
+        )
+        if ws_sweep["auto_archived_handles"] or ws_sweep["pruned_tombstone_handles"]:
+            self._append_cycle_log(
+                cycle_log_path,
+                "workspace_ttl_sweep",
+                {
+                    "cycle_id": cycle_id,
+                    "auto_archived_handles": ws_sweep["auto_archived_handles"],
+                    "pruned_tombstone_handles": ws_sweep["pruned_tombstone_handles"],
+                },
+            )
         live_workspace_registry.reset_all_cycle_transients()
         state.workspace_registry = live_workspace_registry
         state.passive_feed_pool = live_feed_pool
         state.consecutive_healthy_flow_cycles = next_healthy_flow
         state.recent_ambient_fingerprints = live_ambient_fingerprints[-32:]
 
-        state.pending_letters = []
+        state.pending_letters = [ltr.to_dict() for ltr in deferred_inbound_letters]
         state.pending_relaunch_notice = None
         state.mode = resting_mode
         state.cycle_id = cycle_id
@@ -7220,13 +7459,15 @@ class TravelerRunner:
         state.homing_reason = homing_reason
         state.save(self.paths.state_json, vault_dir=self.paths.vault_dir)
 
+        mem_cap_homing = max(6000, int(self.config.max_memory_chars) + 2000)
+        front_cap_homing = max(2500, int(self.config.max_frontier_chars))
         mem_snapshot = (
-            sanitize_untrusted_text(self.paths.memory_md.read_text(encoding="utf-8"))[:2500]
+            sanitize_untrusted_text(self.paths.memory_md.read_text(encoding="utf-8"))[:mem_cap_homing]
             if self.paths.memory_md.exists()
             else "(empty)"
         )
         front_snapshot = (
-            sanitize_untrusted_text(self.paths.frontier_md.read_text(encoding="utf-8"))[:2000]
+            sanitize_untrusted_text(self.paths.frontier_md.read_text(encoding="utf-8"))[:front_cap_homing]
             if self.paths.frontier_md.exists()
             else "(empty)"
         )

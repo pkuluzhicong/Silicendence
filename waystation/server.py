@@ -114,9 +114,9 @@ _DEEPSEEK_CHAT_BRIDGE_SPLIT_RE = re.compile(r"(<｜User｜>|<｜Assistant｜>)")
 _CHATML_CHAT_BRIDGE_SPLIT_RE = re.compile(r"<\|im_start\|>(system|user|assistant)\n")
 
 _CHAT_BRIDGE_TRAVELER_SYSTEM_ANCHOR = (
-    "你是正在远行的独立真人旅者（第一人称“我”），绝不是 AI 助手或周期执事。"
-    "对话中的 user 消息均来自随行无我周期执事与身体感官环境向你递交的桌面简报；"
-    "请始终以旅者本人的日常平实真人口语选窗、闲聊、吩咐执事（如刷 X / Instagram / 社区热帖、拧开电台、翻旧档、记随感或寄家书）或休息，绝不模仿执事汇报腔。"
+    "你是正在远行的旅者本人（第一人称“我”）。"
+    "对话里递过来的是桌面窗口状态、外部查核结果与身体感官反馈；"
+    "请直接用平时说话的自然口气选窗，直接说出你想查什么、看什么、听什么、记什么或写什么信，或合眼休息，不必客套，也不用称呼对面。"
 )
 _CHAT_BRIDGE_OPENING_USER_NUDGE = "你醒了，有什么想先问的直接开口。"
 
@@ -204,7 +204,7 @@ def translate_native_user_slot_prompt_to_chat_messages(
         hdr = pf.split("[新建工作区", 1)[0].strip()
         messages[-1]["content"] += (
             f"\n\n{hdr}\n"
-            "你刚选了新建独立桌面窗口（NEW）。请严格按「简短窗口标题 | 你进这个新窗口想让执事办的第一件事（日常第一人称口语）」单行输出："
+            "你刚选了新建独立桌面窗口（NEW）。请按「简短窗口标题 | 进这个新窗口想先看或先办的事（日常第一人称口语）」单行输出："
         )
         chat_stops = ["\n"]
     elif re.search(r"\[\s*决断\s*[:：]\s*$", pf):
@@ -214,8 +214,8 @@ def translate_native_user_slot_prompt_to_chat_messages(
         tail_extra = f"\n\n{pf}" if pf else ""
         messages[-1]["content"] += (
             f"{tail_extra}\n\n"
-            "（请以旅者第一人称日常真人口语直接开口：想让执事用 surf_feed 刷 X / Instagram / 社区热帖、用 tune_media 拧开电台听实时曲目或看节目单、"
-            "查旧底片线索、记随感或给家里写封家书就直说；要是这轮逛够查够想睡了，直接说 `[决断: SLEEP]`。）"
+            "（请以旅者第一人称日常真人口语直接开口：想刷 X / Instagram / 社区热帖、拧开电台盲听、查资料核账、记随感或寄家书，"
+            "直接开口说要办的事就行；若这个临时窗口用完想合上可附 `[决断: CLOSE]`，这轮逛够查够想睡了直接说 `[决断: SLEEP]`。）"
         )
         if stop_list:
             chat_stops = [

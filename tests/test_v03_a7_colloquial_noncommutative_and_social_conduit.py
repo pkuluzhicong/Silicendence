@@ -90,6 +90,8 @@ def _offline_sdr_fail(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProc
 FORBIDDEN_USER_SLOT_JARGON: tuple[str, ...] = (
     "[决断:",
     "[决断：",
+    "无我执事",
+    "周期执事",
     "明文基因组",
     "宿主细胞器",
     "边际求真收益",

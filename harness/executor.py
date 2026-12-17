@@ -80,16 +80,19 @@ EXECUTOR_SYSTEM_PROMPT = (
     "synthesize immediately once sufficient evidence is gathered.\n"
     "5. CONTROLLED HOME MAIL DELIVERY (`send_home_mail`): When `send_home_mail` is mounted in the active workspace "
     "and the Principal explicitly instructs you to write or send a home letter to the Mother Port, invoke "
-    "`send_home_mail(subject, body)` faithfully preserving the Principal's intended tone and verified facts "
-    "(strictly zero fabrication), and report the exact delivery receipt status, `message_id`, and "
+    "`send_home_mail(subject, body)` faithfully preserving the Principal's own first-person voice, attitude, "
+    "subjective judgments, and verified facts (if the Principal already dictated their personal stance or colloquial "
+    "phrasing, retain their first-person tone verbatim instead of rewriting it into a stiff third-party bureaucratic "
+    "bulleted report; strictly zero fabrication), and report the exact delivery receipt status, `message_id`, and "
     "`outbound_mail_status` / `cooldown` state in your briefing."
 )
 
 PI_EXECUTOR_SYSTEM_PROMPT = (
     f"{EXECUTOR_SYSTEM_PROMPT}\n\n"
     "SANDBOXED READ-ONLY STAGING WORKBENCH LAYOUT:\n"
-    "- `vault/index.jsonl`: JSONL index of all immutable Master Tape fragments (`id`, `title`, `tags`, `rel_path`).\n"
-    "- `vault/fragments/...`: Read-only markdown fragment files with YAML frontmatter.\n"
+    "- `vault/index.jsonl`: JSONL index of all immutable Master Tape & episodic archive fragments (`id`, `title`, `tags`, `rel_path`).\n"
+    "- `vault/fragments/...`: Read-only markdown Master Tape fragment files with YAML frontmatter.\n"
+    "- `vault/episodes/...`: Read-only archived episodic memory fragment files (`ep-...`) with YAML frontmatter.\n"
     "- `workspace/MEMORY.md`: Read-only snapshot of current `MEMORY.md`.\n"
     "- `workspace/FRONTIER.md`: Read-only snapshot of current `FRONTIER.md`.\n"
     "- `workspace/inbox.json`: Read-only JSON snapshot of pending inbox items.\n"
@@ -106,7 +109,10 @@ EXECUTOR_TOOLS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="vault_search",
-        description="Read-only search over the immutable Master Tape (`vault/`). Returns matching metadata and snippets.",
+        description=(
+            "Read-only search over `vault/` (both immutable Master Tape `vf-...` fragments and archived episodic "
+            "memory `ep-...` slices). Returns matching metadata and snippets."
+        ),
         input_schema={
             "type": "object",
             "properties": {
@@ -119,7 +125,7 @@ EXECUTOR_TOOLS: tuple[ToolSpec, ...] = (
                 "source_type": {
                     "type": "string",
                     "description": (
-                        "Optional source_type filter (essay, note, doc, dialogue, decision_log, bridge_reply, action_trace, voyage_log)."
+                        "Optional source_type filter (essay, note, doc, dialogue, decision_log, bridge_reply, action_trace, voyage_log, episodic_archive)."
                     ),
                 },
                 "limit": {"type": "integer", "default": 5},
@@ -129,25 +135,30 @@ EXECUTOR_TOOLS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="vault_read_fragment",
-        description="Read and SHA-256-verify an immutable fragment from `vault/` by fragment ID or rel_path.",
+        description="Read and SHA-256-verify an immutable fragment or episodic archive from `vault/` by ID (`vf-...` / `ep-...`) or rel_path.",
         input_schema={
             "type": "object",
             "properties": {
-                "fragment_id": {"type": "string", "description": "Fragment ID (e.g. 'vf-20261212-a1b2c3d4')."},
+                "fragment_id": {"type": "string", "description": "Fragment or episode ID (e.g. 'vf-20261212-a1b2c3d4' or 'ep-20261217-9c8d7e6f')."},
             },
             "required": ["fragment_id"],
         },
     ),
     ToolSpec(
         name="read_workspace_state",
-        description="Read current read-only snapshot of `MEMORY.md`, `FRONTIER.md`, `HOMECOMING.md`, `inbox`, or `cycle_notes`.",
+        description=(
+            "Read current read-only snapshot of `MEMORY.md`, `FRONTIER.md`, `HOMECOMING.md`, `inbox` "
+            "(supports optional `offset`/`limit` pagination for queued unread mail), or `cycle_notes`."
+        ),
         input_schema={
             "type": "object",
             "properties": {
                 "target": {
                     "type": "string",
                     "enum": ["MEMORY.md", "FRONTIER.md", "HOMECOMING.md", "inbox", "cycle_notes"],
-                }
+                },
+                "offset": {"type": "integer", "default": 0, "description": "Optional 0-based start index for `inbox` pagination."},
+                "limit": {"type": "integer", "default": 10, "description": "Optional page size for `inbox` pagination."},
             },
             "required": ["target"],
         },
@@ -274,7 +285,9 @@ SEND_HOME_MAIL_TOOL = ToolSpec(
     name="send_home_mail",
     description=(
         "Send one plain-text home letter (`subject`, `body`) to the verified Mother Port contact email "
-        "(`parent_contact_email`). Recipient is hardware-locked by the gateway; subject to 1-letter-per-cycle cooldown."
+        "(`parent_contact_email`). Recipient is hardware-locked by the gateway; subject to 1-letter-per-cycle cooldown. "
+        "When the Principal has stated subjective judgments or first-person colloquial phrasing, preserve their "
+        "first-person voice and attitude rather than rewriting into a stiff third-party memo list."
     ),
     input_schema={
         "type": "object",
@@ -291,7 +304,7 @@ EXECUTOR_ALLOWED_TOOL_NAMES: frozenset[str] = frozenset(
     {*(t.name for t in EXECUTOR_TOOLS), PLAY_INTERACTIVE_SESSION_STUB_TOOL.name, SEND_HOME_MAIL_TOOL.name}
 )
 
-_VAULT_ID_TOKEN_RE = re.compile(r"\b(vf-[A-Za-z0-9][A-Za-z0-9_-]*)\b")
+_VAULT_ID_TOKEN_RE = re.compile(r"\b((?:vf|ep)-[A-Za-z0-9][A-Za-z0-9_-]*)\b")
 _URL_TOKEN_RE = re.compile(r"""https?://[^\s"'\]<>)]+""")
 _IMAGE_URL_RE = re.compile(r"""https?://[^\s"'\]<>)]+\.(?:png|jpe?g|webp|gif)(?:\?[^\s"'\]<>)]*)?""", flags=re.IGNORECASE)
 _PROSE_TOKEN_SPLIT_RE = re.compile(r"""[\s'"=()\[\]<>]+""")
@@ -317,6 +330,7 @@ def _candidate_bases_for_paths(paths: DataPaths) -> tuple[Path, ...]:
         paths.instance_dir,
         paths.vault_dir,
         paths.vault_fragments,
+        paths.vault_episodes,
         paths.bridge_dir,
         paths.maildir_root,
         paths.homecoming_dir,
@@ -689,6 +703,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 backend="builtin",
             )
 
+        msg_start_idx = len(self._messages)
         self._messages.append(TurnMessage(role="user", content=clean_instruction))
         self._turn_sensory_results = []
 
@@ -1000,8 +1015,32 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     self._on_vault_reference(cited_id)
 
         clean_briefing, was_truncated = clamp_executor_briefing(final_raw_briefing, self.max_briefing_chars)
-        if self._messages and self._messages[-1].role in ("user", "tool"):
-            self._messages.append(TurnMessage(role="assistant", content=clean_briefing))
+
+        # L1 Post-Dispatch Tool Folding: keep full `role="tool"` JSON during steps 1..K of THIS dispatch,
+        # then immediately collapse `[msg_start_idx:]` into a clean `(user, assistant)` pair and apply a
+        # sliding window of at most `executor_max_folded_dispatches` pairs (default 4 pairs = 8 messages).
+        fold_meta_parts: list[str] = []
+        if referenced_ids:
+            fold_meta_parts.append("refs=" + ",".join(f"[v:{vid}]" for vid in referenced_ids))
+        if visited_urls:
+            compact_urls = [
+                f"{u.get('final_url') or u.get('url')} (HTTP {u.get('status_code')}, ok={u.get('ok')})"
+                for u in visited_urls[:8]
+            ]
+            fold_meta_parts.append("visited_urls=[" + "; ".join(compact_urls) + "]")
+        folded_summary = clean_briefing
+        if fold_meta_parts:
+            folded_summary = sanitize_untrusted_text(
+                f"{clean_briefing}\n\n[Dispatch Index: {' | '.join(fold_meta_parts)}]"
+            )
+        self._messages[msg_start_idx:] = [
+            TurnMessage(role="user", content=clean_instruction),
+            TurnMessage(role="assistant", content=folded_summary),
+        ]
+        max_folded_pairs = max(1, int(getattr(self.config, "executor_max_folded_dispatches", 4)))
+        max_folded_messages = max_folded_pairs * 2
+        if len(self._messages) > max_folded_messages:
+            self._messages = self._messages[-max_folded_messages:]
 
         sensory_xmls = tuple(sr.projection_xml for sr in self._turn_sensory_results if sr.projection_xml)
         sensory_telemetry = tuple(sr.telemetry_dict() for sr in self._turn_sensory_results)
@@ -1969,12 +2008,24 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     0.0,
                 )
             if target == "inbox":
-                items = self._inbox_items_getter()
+                all_items = list(self._inbox_items_getter())
+                offset = max(0, int(args.get("offset", 0) or 0))
+                limit_page = max(1, min(50, int(args.get("limit", 10) or 10)))
+                sliced_items = all_items[offset : offset + limit_page]
                 return (
-                    {"ok": True, "target": "inbox", "count": len(items), "items": items},
+                    {
+                        "ok": True,
+                        "target": "inbox",
+                        "total_count": len(all_items),
+                        "offset": offset,
+                        "limit": limit_page,
+                        "count": len(sliced_items),
+                        "has_more": (offset + len(sliced_items)) < len(all_items),
+                        "items": sliced_items,
+                    },
                     None,
                     None,
-                    f"read_workspace_state(inbox) -> {len(items)} item(s)",
+                    f"read_workspace_state(inbox, offset={offset}, limit={limit_page}) -> {len(sliced_items)}/{len(all_items)} item(s)",
                     0.0,
                 )
             if target == "cycle_notes":

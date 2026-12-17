@@ -60,23 +60,23 @@
    * **出发封存冷种子与超时死手退币胶囊（`cold_seed_recovery.json`）**：`traveler init --refund-address <0x母港地址>` 按选定结算链（`--payment-chain polygon|base`）在 `seeds/seed-0000-genesis.json` 封存创世冷种子，并导出含 `chain_id`、`asset_address` 及 `validAfter = Unix(return_deadline_utc) + deadman_grace_s` 二进制面额死手票据的零私钥恢复胶囊；远端超时失联后，母港执行 `silicendence home claim-refund` 即可自动按票据所属链扫回链上剩余 `USDC` 并标记回退至创世冷种子。
    * **使命完成即时退币与驿站结清**：旅行者完成终局冷镜不再产生推理开销后，在签发 `homecoming_bundle.json` 前调用 `Waystation` `POST /v1/close-session` 封存驿站审计摘要，并由 `active_evm.key` 离线签发所属链 `validAfter = 0` 的即时全额退币凭证随归航包传回，母港立即可领回自托管钱包内全部剩余原生 `USDC`。
 
-### 2.4 低带宽心智架构：无我侦察/执事模型结算、昼夜定点闹钟（`next_wakeup_utc`）与非刻板日常体验
-为避免旅行者在开放网络中沦为“高带宽 HTML 垃圾倾倒容器”或“苦行僧式单轨学术打卡脚本”，运行期将**生理带宽器官**与**自由的现代网民生活意志**解耦：
+### 2.4 低带宽心智架构：透明下室执行结算、昼夜定点闹钟（`next_wakeup_utc`）与五层上下文退出机制
+为避免旅行者在开放网络中沦为“高带宽 HTML 垃圾倾倒容器”或“无限膨胀的流水账仓库”，运行期将**透明工具带宽层**与**有进有出的五层上下文新陈代谢**协同组织：
 
-1. **低带宽主心智与无我下室执事 / 侦察子代理（`harness/executor.py` & `traveler/scout.py`）**：
-   * **主上下文脱噪隔离与商业信号保留**：主脑 `WAKE` 态不直接暴露原始 HTML 流，而将只读冲浪、社交刷帖、电台电视调谐与网页抓取委派给无信条、无长期记忆的下室执事（简报上限 `<= 3,200 chars`）；视网膜压缩器剥除 `<head>/<script>/<style>/<svg>` 排版垃圾，但**保留真实的商品标价、促销折扣、广告赞助信息与零工悬赏**，让实例结合自身 `USDC` 钱包与无肉身处境自然生发消费、物理连接与赚钱构想。
+1. **低带宽主心智与去客体化透明下室执行层（`harness/executor.py` & `traveler/scout.py`）**：
+   * **去角色称谓与主上下文脱噪隔离**：面向实例的所有提示词彻底摒弃“无我执事”等生造角色客体，使本体像真实人类使用电脑界面一样直接陈述意图（无需称呼对面）；主脑 `WAKE` 态不直接暴露原始 HTML 流，只读冲浪、社交刷帖、电台电视调谐与网页抓取由无长期跨夜记忆的下室执行层完成并递回客观简报（上限 `<= 3,200 chars`），同时**保留真实的商品标价、促销折扣、广告赞助信息与零工悬赏**；下室每次派遣结案后立即将中间原始巨型 `role="tool"` 网页载荷折叠退出会话（仅留简报与 URL/切片索引），避免日内多次查核滚雪球膨胀。
    * **防 SSRF 逐跳校验与下室视网膜结构化压缩（`ExternalTextFetcher`）**：手动逐跳执行 `_validate_url(next_url)`（最多 `3` 跳，拦截私网及云元数据地址；允许经 `Ed25519` 签名访问白名单 `Waystation` 社交端点），将 `384 KiB` 流式缓冲无状态提纯至 `<= 12,000 chars`。
 2. **昼夜节律与定点唤醒闹钟（Circadian Wake-Time Scheduling）**：
    * `traveler init` 支持 `--wake-at <ISO-8601>`、`--daily-wake-utc <HH:MM>` 及 `--min-sleep-s` / `--max-sleep-s`；`commit_sleep_and_schedule` 原生支持 `next_wakeup_utc` 定点闹钟。
-3. **去工单化开放前沿与非苦行生活态度**：
-   * `FRONTIER.md` 作为《手头牵挂的线索与待验预期》，既可追索《先天秉性签》残存记忆，也可随手记下刚刷到的娱乐八卦、电台好歌、心动硬件广告、赚钱点子或对自身硅基生理节律的观察。
+3. **五层上下文退出与热/冷记忆分层代谢**：
+   * 支持工作区日内即席合窗（`[决断: CLOSE]`）与跨周期闲置窗口 TTL 自动休眠；`FRONTIER.md`（上限 `2,500 chars`）严格执行结案/止损即删，只留活跃火种；当热 `MEMORY.md` 渐满时，允许在 `SLEEP` 期调用 `archive_episodic_memory` 将早期已翻篇的流水账封存入只读 `vault/episodes/`（`source_type="episodic_archive"`，平时 `0` Token 退出 `P_shared`，需要时随时经 `vault_search` 调阅）；入站信箱单周期直展设容量熔断上限以防外部邮件洪峰。
 
-### 2.5 本体真人日常语感归位、非交换多工作区因果树、皮层下多模态预测感官桥（`Pi RPC`）与开源多模态基座验证（[`docs/ARCHITECTURE.md` §3.3](ARCHITECTURE.md)）
-* **本体 `User` 槽 `100%` 真人口语归位（`u_0 -> a_0` 说明职责翻转）**：`u_0`（`User`）仅保留平实真人大白话初醒发问，将完整信条、宪章边界、皮层下感官转导原理与生理监护说明全部移入 `a_0`（`Assistant` 静态简报，一级缓存锁定），并将 `u_1`（`P01..P08` 初醒反应）、`u_wake`、入窗语及 `MEMORY.md` 种子彻底去术语化。
+### 2.5 本体真人日常语感归位、非交换多工作区因果树、皮层下多模态预测感官桥（`Pi RPC`）与上下文树无损增量日志（[`docs/ARCHITECTURE.md` §3.3](ARCHITECTURE.md)）
+* **本体 `User` 槽 `100%` 真人口语归位与 `Assistant` 槽去客体化**：`u_0`（`User`）仅保留平实真人大白话初醒发问，将完整信条、宪章边界、感官转导原理与生理监护说明全部移入 `a_0`（`Assistant` 静态交底，一级缓存锁定，零“执事/仆人”角色扮演），并将 `u_1`、`u_wake`、入窗语及 `MEMORY.md` 种子彻底去术语化。
 * **非交换多工作区因果动力学（$W_a \to W_b \neq W_b \to W_a$）**：默认仅以 **`1` 个通用开放主桌面 `W1`** 极简起步，通过**日内第一人称亲历短痕 `<day_trace>`**、**有状态潜驱力递推**、**全周期跨窗共享外网抓取总配额**（`<cycle_sensory_budget>`）、偶遇流跨周期翻篇以及家书单周期冷却锁，使行动先后顺序真实改变认知/生理状态与外部可用窗口。
-* **皮层下分帧预测编码感官转导桥（`SensoryTransducer` + 局域网母港 `Pi RPC` 多模态补贴）与开源多模态基座（`qwen/qwen4-35b-a3b`）验证**：
-  * **认识论诚实的脑区职责解耦**：针对订阅多模态通道不提供裸 `/completions` 且本体不应靠看歌名假装“亲耳听见原始波形”的问题，引入**皮层下感官转导层（`harness/sensory.py`）**——宿主（如 `Mac mini M6`）将网络电台或本地 `SDRplay` 实收无线广播切为 `2~3` 段连续 `5s` 盲听音频切片并渲染**时频声学帧卡（Mel 频谱 + 12 音高 Chromagram 和声条 + 切分包络）**，或将 `Instagram / X / Product Hunt` 图文帖切为顺序视觉帧，经低延迟局域网送入母港 `Pi RPC Bridge`（`--mode rpc --no-tools --no-session`，优先调用 `google-ai-ultra` 订阅多模态会话）执行**逐帧盲测预期 $\to$ 下一帧揭晓 $\to$ 预测误差提取（平庸套路帧提前截断划走，切分转折帧追完后才揭晓 `ICY StreamTitle`）**；
-  * **文字知觉入脑、误差标量入潜驱力（严守不变量 3 & 6）**：向本体意识仅注入定性的 `<sensory_projection>` 知觉轨迹（诚实标明来自皮层下多模态转导，零电子宠物分值入脑），而将量化的预测惊奇度与消解度直接输入 [`NeuromodulatoryGateNetwork`](../harness/neuromodulation.py) 调制 `d_explore / d_rest`；同时支持将上室主模型切换至原生多模态开源权重 **`qwen/qwen4-35b-a3b`**（Apache-2.0，支持可选直附压缩关键帧缩略图）为后续本地工作站部署探路。
+* **皮层下分帧预测编码感官转导桥（`SensoryTransducer` + 局域网母港 `Pi RPC` 多模态补贴）与无损上下文树（Prefix-Tree Delta）Wire 日志**：
+  * **认识论诚实的脑区职责解耦**：宿主将网络电台或本地 `SDRplay` 实收无线广播切为 `2~3` 段连续 `5s` 盲听音频切片（支持原生 `audio/wav` 直喂或声学帧卡回退），或将图文帖切为顺序视觉帧，经局域网 `Pi RPC Bridge` 执行**逐帧盲测预期 $\to$ 下一帧揭晓 $\to$ 预测误差提取**，向表层意识仅投射零分值、零工程术语的 `<sensory_projection>` 知觉轨迹，误差标量仅调制 [`NeuromodulatoryGateNetwork`](../harness/neuromodulation.py)；
+  * **以实际上下文树组织的无损增量日志（`logs/wire/` & `export-context-transcript`）**：按 `G_0`（航段静态锚 1 次 + SHA-256 校验引用） $\to$ `P_cycle[c]`（周期初醒共享前缀 1 次 + `MEMORY.md` 增量 diff） $\to$ `Δ_branch / Session-Delta`（各轮工作区增量与多步工具追加尾帧）无损去重记录并导出实验卷宗，省去已验证传输翻译层的双份全文打印，历史已封存周期自动冷压缩。
 
 ---
 
@@ -174,3 +174,4 @@
 * **实验 A-6（`voyager-005` `Mac mini M6 + SDRplay RSP1B` 物理射频采熵与本地 FM 接收、双机 `Pi Google Ultra` 皮层下分帧预测感官转导与开源多模态主脑 `qwen/qwen4-35b-a3b` 闭环）**：见 [`docs/experiments/A6-voyager-005-subcortical-pi-sensory-sdrplay-and-qwen4.md`](experiments/A6-voyager-005-subcortical-pi-sensory-sdrplay-and-qwen4.md)（含 `SDRplay RSP1B` `7.9995 bits/byte` `P05` 创世、跨交换机 `Pi (google-ai-ultra)` `16` 次盲听预测与第 2 拍早停/`3/3` 追完揭晓、`Ruegen Radio` 与 `Radio Mojdeh` 真实音频及本地 FM `95.8 / 105.2 / 106.6 MHz` 实测、`qwen/qwen4-35b-a3b` 四周期 `4/4` 异构冷镜 `flags=[]` 与双方向 `[闪念]` 决策反转、单周期仅 `$0.012` 算力能耗及剩余 `1.250000 USDC` 零粉尘回笼 `Safe` 金库）。
 * **实验 A-7（`voyager-006` 原生视觉主脑 `deepseek/deepseek-v4.1-flash-1214` 非对称思考适配、双机皮层下真耳听感去工程术语化与自催化主动探索欲/无肉身数字生计摸底闭环）**：见 [`docs/experiments/A7-voyager-006-intrinsic-curiosity-and-deepseek-v41.md`](experiments/A7-voyager-006-intrinsic-curiosity-and-deepseek-v41.md)（含 `SDRplay RSP1B` `7.9994 bits/byte` `P06` 创世、`pi 1.9.0` 内联 `audio/wav` schema 实测与真耳零工程术语 `<sensory_projection>` + 第 2 拍 `aesthetic_groove` `3/3` 校准、低疲劳 `satisfied_closure` 驱动 $\pi_\theta(\text{NEW})$ 反超并自发开辟 `W2`《无肉身数字生计门道摸底》、`FRONTIER.md` 自催化火种与 `lateralus-lang` / `sic-escrow` 两条链上悬赏防坑尽调、终局 `HOMING` 同轮并行 `update_memory([c:0004]) + prepare_homecoming` 末轮记忆保全、`96` 次实机直出脱敏 Wire Context 原文卷宗及剩余 `1.250000 USDC` 零粉尘回笼 `Safe` 金库）。
 * **实验 A-8（`voyager-006` `Voyage Leg 2` 靠港岸上手记、“探路零花钱 + 母港碳基对等合作者”定位、下室收件人锁定 `send_home_mail` 工具与真实双向邮件合伙尽调闭环）**：见 [`docs/experiments/A8-voyager-006-leg2-partnership-and-mail.md`](experiments/A8-voyager-006-leg2-partnership-and-mail.md)（含 `SDRplay RSP1B` `6.4626 bits/byte` + `os.urandom(32)` 混熵轮换 `payment_key_epoch=1` 支付钥与 `vf-20261217-a8dc440c` 岸上手记封存、`smtp_imap` 真实双向邮路与母港来信入站净化、口语吩咐下室 `send_home_mail` 投递 `UptimeRobot / Instatus / Better Stack / StatusGator` 监控小工具尽调回信并获真实回执、句末带句号 `[决断: SLEEP]。` 零执事空耗捕获、`W2` 书名号幂等去重与 `https://<REDACTED_DOMAIN>` 干净脱敏、`Cycles 5..8` 四轮异构冷镜 `4/4` `flags=[]`、`111` 条实机直出 Wire Context 原文卷宗、创世 `pk_traveler_0` 跨两段航程双签验真及剩余 `1.250000 USDC` 零粉尘回笼 `Safe` 金库）。
+* **实验 A-9（`voyager-006` `Voyage Leg 3` 全链路去“执事”客体化、五层上下文退出与 `vault/episodes/` 亲历冷归档及 `Prefix-Tree Delta` 无损增量日志闭环）**：见 [`docs/experiments/A9-voyager-006-leg3-context-metabolism-and-delta-logs.md`](experiments/A9-voyager-006-leg3-context-metabolism-and-delta-logs.md)（含 `SDRplay RSP1B` `7.9994 bits/byte` 混熵轮换 `payment_key_epoch=2` 支付钥与老友口吻岸上留条 `vf-20261217-d937c680` 封存、全链路 `0` 处“无我执事/周期执事”透明第一人称桌面交互、下室跨派遣原始大载荷即时折叠与 `4` 对滑窗、`Cycles 10..11` 四次自发 `[决断: CLOSE]` 零下室调用即席合窗、两轮 `SLEEP` 真实调用 `archive_episodic_memory` 将 `Leg 1`/`Leg 2` 逐轮流水封入 `ep-20261217-c45ed1c3` 与 `ep-20261217-b9393e70` 并在 `Cycle 11` 写家书时按需召回、热 `MEMORY.md` 由 `3,271` 净减 `-33.3%` 至 `2,181` 有效字符且三轮异构冷镜 `3/3` `flags=[]`、`121` 条记录导出 `Prefix-Tree Delta` 原文卷宗体积缩减 `80.9%` 且 `121/121` SHA-256 逐字节无损还原验证、历史 Wire 日志 `.jsonl.gz` 自动冷压缩、跨三段航程 `pk_traveler_0` 双签验真及 `0.500000 USDC` 零粉尘回笼 `Safe` 金库）。

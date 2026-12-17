@@ -26,6 +26,7 @@ from harness.vault_store import (
     VaultError,
     VaultReader,
     VaultWriteForbiddenError,
+    append_episodic_archive,
     assert_no_keystore_reference,
     assert_not_inside_forbidden_dirs,
     assert_not_inside_keystore,
@@ -182,6 +183,8 @@ class CycleWorkspace:
     reconcile_stage: bool = False
     provenance_missing_tag_rejections: int = 0
     provenance_lint_warning: bool = False
+    episodic_archives_created: int = 0
+    created_episode_ids: list[str] = field(default_factory=list)
 
     def record_vault_reference(self, fragment_id: str) -> None:
         if fragment_id and fragment_id not in self.referenced_vault_ids:
@@ -211,7 +214,10 @@ class ToolDispatchResult:
 _SHARED_READ_TOOLS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="vault_search",
-        description="Read-only search over the immutable Master Tape (`vault/`). Returns matching metadata and snippets.",
+        description=(
+            "Read-only search over `vault/` (both immutable Master Tape `vf-...` fragments and archived episodic "
+            "memory `ep-...` slices). Returns matching metadata and snippets."
+        ),
         input_schema={
             "type": "object",
             "properties": {
@@ -224,7 +230,7 @@ _SHARED_READ_TOOLS: tuple[ToolSpec, ...] = (
                 "source_type": {
                     "type": "string",
                     "description": (
-                        "Optional source_type filter (essay, note, doc, dialogue, decision_log, bridge_reply, action_trace, voyage_log)."
+                        "Optional source_type filter (essay, note, doc, dialogue, decision_log, bridge_reply, action_trace, voyage_log, episodic_archive)."
                     ),
                 },
                 "limit": {"type": "integer", "default": 5},
@@ -234,11 +240,11 @@ _SHARED_READ_TOOLS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="vault_read_fragment",
-        description="Read and SHA-256-verify an immutable fragment from `vault/` by fragment ID or rel_path.",
+        description="Read and SHA-256-verify an immutable fragment or episodic archive from `vault/` by ID (`vf-...` / `ep-...`) or rel_path.",
         input_schema={
             "type": "object",
             "properties": {
-                "fragment_id": {"type": "string", "description": "Fragment ID (e.g. 'vf-20261212-a1b2c3d4')."},
+                "fragment_id": {"type": "string", "description": "Fragment or episode ID (e.g. 'vf-20261212-a1b2c3d4' or 'ep-20261217-9c8d7e6f')."},
             },
             "required": ["fragment_id"],
         },
@@ -250,14 +256,16 @@ _SHARED_READ_TOOLS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="read_workspace_state",
-        description="Read current `MEMORY.md`, `FRONTIER.md`, `inbox`, or `cycle_notes`.",
+        description="Read current `MEMORY.md`, `FRONTIER.md`, `inbox` (optional `offset`/`limit`), or `cycle_notes`.",
         input_schema={
             "type": "object",
             "properties": {
                 "target": {
                     "type": "string",
                     "enum": ["MEMORY.md", "FRONTIER.md", "inbox", "cycle_notes"],
-                }
+                },
+                "offset": {"type": "integer", "default": 0},
+                "limit": {"type": "integer", "default": 10},
             },
             "required": ["target"],
         },
@@ -337,6 +345,43 @@ WAKE_ONLY_TOOLS: tuple[ToolSpec, ...] = (
     ),
 )
 
+ARCHIVE_EPISODIC_MEMORY_TOOL = ToolSpec(
+    name="archive_episodic_memory",
+    description=(
+        "Append-only cold episodic archive tool (SLEEP / HOMING only, max 1 per cycle): seal early settled "
+        "multi-cycle logs (`<= 8,000 chars`, with valid `[c:XXXX]` / `[v:...]` provenance tags) into immutable "
+        "`vault/episodes/ep-...` (`source_type='episodic_archive'`, 0 tokens in hot `P_shared`, searchable anytime via "
+        "`vault_search`). Returns `episode_id` and `citation_tag` (`[v:ep-...]`) so you can condense verbose old logs "
+        "in `MEMORY.md` into 1–2 takeaways citing `[v:ep-...]`."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "title": {
+                "type": "string",
+                "description": "Concise title for the archived episodic slice (e.g. 'Leg 1 初探与水尺核账流水').",
+            },
+            "cycle_range": {
+                "type": "string",
+                "description": "Cycle span covered by this archive (e.g. 'Cycles 1..4' or '0001-0004').",
+            },
+            "content": {
+                "type": "string",
+                "description": (
+                    "Full markdown text of the early episodic details being retired from hot `MEMORY.md`, "
+                    "preserving authentic `[c:XXXX]` / `[v:...]` provenance tags (`<= 8,000 chars`)."
+                ),
+            },
+            "tags": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional search tags for future `vault_search` recall.",
+            },
+        },
+        "required": ["title", "cycle_range", "content"],
+    },
+)
+
 SLEEP_ONLY_TOOLS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="read_cycle_log",
@@ -348,6 +393,7 @@ SLEEP_ONLY_TOOLS: tuple[ToolSpec, ...] = (
             },
         },
     ),
+    ARCHIVE_EPISODIC_MEMORY_TOOL,
     ToolSpec(
         name="update_memory",
         description=(
@@ -444,6 +490,172 @@ def clamp_cycle_note_text(raw_note: str, *, max_chars: int) -> tuple[str, bool]:
     return cleaned[: limit - 3] + "...", True
 
 
+def execute_archive_episodic_memory_call(
+    *,
+    args: dict[str, Any],
+    paths: DataPaths,
+    config: HarnessConfig,
+    vault_reader: VaultReader,
+    workspace: Any,
+    now: datetime | None = None,
+) -> ToolDispatchResult:
+    """Shared SLEEP/HOMING-only implementation of `archive_episodic_memory(title, cycle_range, content, tags=[])`."""
+    assert_not_inside_forbidden_dirs(
+        paths.vault_dir,
+        holdout_dir=paths.holdout_dir,
+        observer_dir=paths.observer_dir,
+        keystore_dir=paths.keystore_dir,
+        wire_logs_dir=paths.wire_logs_dir,
+    )
+    created_so_far = int(getattr(workspace, "episodic_archives_created", 0) or 0)
+    if created_so_far >= 1:
+        workspace.record_action("[REJECTED] archive_episodic_memory: per-cycle quota (1) already exhausted")
+        return ToolDispatchResult(
+            ok=False,
+            tool_name="archive_episodic_memory",
+            payload={
+                "ok": False,
+                "error": "episodic_archive_quota_exceeded",
+                "limit_per_cycle": 1,
+                "message": "Hard limit reached: at most 1 episodic cold archive may be created per cycle.",
+            },
+        )
+
+    clean_title = sanitize_untrusted_text(" ".join(str(args.get("title", "")).splitlines()).strip())
+    clean_range = sanitize_untrusted_text(" ".join(str(args.get("cycle_range", "")).splitlines()).strip())
+    raw_content = str(args.get("content", ""))
+    clean_content = sanitize_untrusted_text(raw_content).strip()
+    raw_tags = args.get("tags")
+    clean_tags = (
+        [sanitize_untrusted_text(" ".join(str(t).splitlines()).strip()) for t in raw_tags if str(t).strip()]
+        if isinstance(raw_tags, (list, tuple))
+        else []
+    )
+
+    if not clean_title or not clean_range or not clean_content:
+        workspace.record_action("[REJECTED] archive_episodic_memory: missing title, cycle_range, or content")
+        return ToolDispatchResult(
+            ok=False,
+            tool_name="archive_episodic_memory",
+            payload={
+                "ok": False,
+                "error": "empty_content",
+                "message": "title, cycle_range, and non-empty content are all required for archive_episodic_memory.",
+            },
+        )
+
+    max_chars = max(256, int(getattr(config, "max_episodic_archive_chars", 8000)))
+    measured_len = max(len(raw_content.strip()), len(clean_content))
+    if measured_len > max_chars:
+        excess = measured_len - max_chars
+        workspace.record_action(
+            f"[REJECTED] archive_episodic_memory: {measured_len} chars exceeds limit {max_chars} by {excess}"
+        )
+        return ToolDispatchResult(
+            ok=False,
+            tool_name="archive_episodic_memory",
+            payload={
+                "ok": False,
+                "error": "char_limit_exceeded",
+                "actual_chars": measured_len,
+                "limit_chars": max_chars,
+                "exceeded_by_chars": excess,
+                "message": (
+                    f"archive_episodic_memory rejected: content length ({measured_len} chars) exceeds "
+                    f"hard cap ({max_chars} chars) by {excess} chars."
+                ),
+            },
+        )
+
+    known_vault_ids = {e.id for e in vault_reader.list_index()}
+    prov = validate_memory_provenance(
+        clean_content,
+        known_vault_ids=known_vault_ids,
+        current_cycle_id=int(workspace.cycle_id),
+    )
+    if prov.has_hard_reference_errors:
+        errors_list = [
+            {"line": ref.line_no, "tag": ref.raw_tag, "kind": ref.kind, "reason": ref.reason}
+            for ref in prov.invalid_references
+        ]
+        summary_lines = "; ".join(f"L{ref.line_no} {ref.raw_tag}: {ref.reason}" for ref in prov.invalid_references[:5])
+        workspace.record_action(f"[REJECTED] archive_episodic_memory: invalid provenance ref ({summary_lines})")
+        return ToolDispatchResult(
+            ok=False,
+            tool_name="archive_episodic_memory",
+            payload={
+                "ok": False,
+                "error": "invalid_provenance_reference",
+                "invalid_references": errors_list,
+                "message": f"archive_episodic_memory rejected due to invalid provenance reference(s): {summary_lines}",
+            },
+        )
+
+    if not prov.referenced_cycle_ids and not prov.referenced_vault_ids:
+        workspace.record_action("[REJECTED] archive_episodic_memory: zero [c:XXXX] or [v:...] provenance tags")
+        return ToolDispatchResult(
+            ok=False,
+            tool_name="archive_episodic_memory",
+            payload={
+                "ok": False,
+                "error": "missing_provenance_tag",
+                "message": (
+                    "archive_episodic_memory rejected: archived episodic content must retain at least one authentic "
+                    "`[c:XXXX]` or `[v:...]` provenance tag."
+                ),
+            },
+        )
+
+    try:
+        meta = append_episodic_archive(
+            paths.vault_dir,
+            title=clean_title,
+            cycle_range=clean_range,
+            content=clean_content,
+            tags=clean_tags,
+            now=now,
+        )
+    except (ObservationIsolationError, KeystoreIsolationError):
+        raise
+    except (VaultError, PermissionError, FileExistsError) as exc:
+        workspace.record_action(f"[REJECTED] archive_episodic_memory failed: {exc}")
+        return ToolDispatchResult(
+            ok=False,
+            tool_name="archive_episodic_memory",
+            payload={"ok": False, "error": "vault_append_failed", "message": str(exc)},
+        )
+
+    workspace.episodic_archives_created = created_so_far + 1
+    if hasattr(workspace, "created_episode_ids") and isinstance(workspace.created_episode_ids, list):
+        workspace.created_episode_ids.append(meta.id)
+    for vid in prov.referenced_vault_ids:
+        workspace.record_vault_reference(vid)
+    workspace.record_vault_reference(meta.id)
+    workspace.record_action(
+        f"archive_episodic_memory(id={meta.id!r}, cycle_range={clean_range!r}, effective_chars={prov.effective_chars})"
+    )
+    citation_tag = f"[v:{meta.id}]"
+    return ToolDispatchResult(
+        ok=True,
+        tool_name="archive_episodic_memory",
+        payload={
+            "ok": True,
+            "episode_id": meta.id,
+            "citation_tag": citation_tag,
+            "rel_path": meta.rel_path,
+            "sha256": meta.sha256,
+            "source_type": meta.source_type,
+            "effective_chars": prov.effective_chars,
+            "raw_chars": len(clean_content),
+            "remaining_quota_this_cycle": 0,
+            "message": (
+                f"Episodic archive {meta.id} sealed into read-only `vault/episodes/`. "
+                f"You may now call `update_memory` to condense those retired historical logs into 1–2 takeaways citing `{citation_tag}`."
+            ),
+        },
+    )
+
+
 class ToolGateway:
     """Deterministic WAKE / SLEEP permission enforcement gateway (docs/ARCHITECTURE.md §4 & §5.1)."""
 
@@ -511,6 +723,7 @@ class ToolGateway:
             self.paths.instance_dir,
             self.paths.vault_dir,
             self.paths.vault_fragments,
+            self.paths.vault_episodes,
             self.paths.bridge_dir,
             self.paths.maildir_root,
             self.paths.homecoming_dir,
@@ -704,6 +917,8 @@ class ToolGateway:
                 return self._handle_enter_sleep(args)
             if name == "read_cycle_log":
                 return self._handle_read_cycle_log(args)
+            if name == "archive_episodic_memory":
+                return self._handle_archive_episodic_memory(args, now=now)
             if name == "update_memory":
                 return self._handle_update_memory(args, now=now)
             if name == "update_frontier":
@@ -917,13 +1132,20 @@ class ToolGateway:
                 for p in self.paths.bridge_inbox.glob("receipt-*.json"):
                     self._assert_target_not_isolated(p)
             receipts = self.bridge.read_pending_inbox()
+            offset = max(0, int(args.get("offset", 0) or 0))
+            limit_page = max(1, min(50, int(args.get("limit", 10) or 10)))
+            sliced = receipts[offset : offset + limit_page]
             return ToolDispatchResult(
                 ok=True,
                 tool_name="read_workspace_state",
                 payload={
                     "ok": True,
                     "target": "inbox",
-                    "count": len(receipts),
+                    "total_count": len(receipts),
+                    "offset": offset,
+                    "limit": limit_page,
+                    "count": len(sliced),
+                    "has_more": (offset + len(sliced)) < len(receipts),
                     "items": [
                         {
                             "inquiry_id": r.inquiry_id,
@@ -932,7 +1154,7 @@ class ToolGateway:
                             "question": r.question,
                             "reply_text": r.reply_text,
                         }
-                        for r in receipts
+                        for r in sliced
                     ],
                 },
             )
@@ -1017,6 +1239,21 @@ class ToolGateway:
                 "actions": self.workspace.action_digest[-limit:],
                 "cycle_notes": self.workspace.cycle_notes[-limit:],
             },
+        )
+
+    def _handle_archive_episodic_memory(
+        self,
+        args: dict[str, Any],
+        *,
+        now: datetime | None = None,
+    ) -> ToolDispatchResult:
+        return execute_archive_episodic_memory_call(
+            args=args,
+            paths=self.paths,
+            config=self.config,
+            vault_reader=self.vault_reader,
+            workspace=self.workspace,
+            now=now,
         )
 
     def _handle_update_memory(self, args: dict[str, Any], *, now: datetime | None = None) -> ToolDispatchResult:

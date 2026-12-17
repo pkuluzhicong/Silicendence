@@ -270,7 +270,11 @@ class HarnessRunner:
         self.vault_reader = VaultReader(paths.vault_dir)
         self.bridge = BridgeService(paths)
         self.git_repo = InstanceGitRepo(paths.instance_dir)
-        self.ledger = MetabolicLedger(paths.ledger_json, vault_dir=paths.vault_dir)
+        self.ledger = MetabolicLedger(
+            paths.ledger_json,
+            vault_dir=paths.vault_dir,
+            max_persisted_cost_events=config.max_persisted_cost_events,
+        )
         self.context_assembler = ContextAssembler(
             config.creed_path,
             awakening_stance=config.awakening_stance,
@@ -560,11 +564,22 @@ class HarnessRunner:
             waystation_chat_bridge=self.config.payment_rail in ("waystation", "dual"),
         )
         with wire_logging_context(wire_logger):
-            return await self._run_single_cycle_impl(wake_trigger=wake_trigger)
+            res = await self._run_single_cycle_impl(wake_trigger=wake_trigger)
+        compress_fn = getattr(wire_logger, "compress_old_cycles", None)
+        if callable(compress_fn):
+            compress_fn(
+                current_cycle_id=res.cycle_id,
+                keep_uncompressed=self.config.keep_uncompressed_wire_cycles,
+            )
+        return res
 
     async def _run_single_cycle_impl(self, *, wake_trigger: str | None = None) -> CycleExecutionResult:
         # Reload ledger from disk so prior crash deductions or external top-ups are always respected
-        self.ledger = MetabolicLedger(self.paths.ledger_json, vault_dir=self.paths.vault_dir)
+        self.ledger = MetabolicLedger(
+            self.paths.ledger_json,
+            vault_dir=self.paths.vault_dir,
+            max_persisted_cost_events=self.config.max_persisted_cost_events,
+        )
         state = InstanceRuntimeState.load(self.paths.state_json)
 
         crash_recovery_info = self._recover_uncommitted_crash_if_needed(state)
@@ -1098,6 +1113,69 @@ class HarnessRunner:
                             )
                             break
 
+                        if tree_out.inline_phase_exit == "CLOSE":
+                            close_ws = (
+                                live_workspace_registry.get(tree_out.selected_handle)
+                                or live_workspace_registry.active_workspaces()[0]
+                            )
+                            closing_utt = tree_out.utterance.strip()
+                            note_text = closing_utt or "本窗阶段性收尾合上。"
+                            close_ws.record_closing_note(
+                                note_text,
+                                phase_exit="CLOSE",
+                                cycle_id=cycle_id,
+                            )
+                            if closing_utt:
+                                stored_close_note, _ = clamp_cycle_note_text(
+                                    f"[{close_ws.handle} {close_ws.title}] {closing_utt}",
+                                    max_chars=self.config.max_cycle_note_chars,
+                                )
+                                if stored_close_note:
+                                    workspace.cycle_notes.append(stored_close_note)
+                            if len(live_workspace_registry.active_workspaces()) > 1:
+                                archived_ok, _ = live_workspace_registry.archive_workspace(close_ws.handle)
+                                workspace.record_action(
+                                    f"workspace_inline_close[{close_ws.handle}](archived={archived_ok}, note={note_text[:80]!r})"
+                                )
+                                _append_day_trace(
+                                    close_ws.handle,
+                                    close_ws.title,
+                                    f"收尾合上窗口：{note_text[:36]}",
+                                )
+                            else:
+                                archived_ok = False
+                                close_ws.dialogue_turns.clear()
+                                workspace.record_action(
+                                    f"workspace_inline_close[{close_ws.handle}](archived=False, sole_active_reset=True, note={note_text[:80]!r})"
+                                )
+                                _append_day_trace(
+                                    close_ws.handle,
+                                    close_ws.title,
+                                    f"唯一活跃窗清空重置：{note_text[:36]}",
+                                )
+                            self._append_cycle_log(
+                                cycle_log_path,
+                                "workspace_inline_closed",
+                                {
+                                    "turn": wake_turns,
+                                    "workspace": close_ws.handle,
+                                    "archived": archived_ok,
+                                    "remaining_active_handles": [w.handle for w in live_workspace_registry.active_workspaces()],
+                                    "closing_note": note_text[:160],
+                                },
+                            )
+                            gate_net.record_step_outcome(
+                                StepDriveOutcome(
+                                    activity="reflect",
+                                    yield_score=0.75,
+                                    satisfied_closure=True,
+                                    cognitive_fatigue=sensors["cognitive_fatigue"],
+                                    sensory_quota_ratio=cycle_fetch_quota.remaining / float(max(1, cycle_fetch_quota.limit)),
+                                ),
+                                prev_sensors=sensors,
+                            )
+                            continue
+
                         active_ws = live_workspace_registry.get(tree_out.selected_handle)
                         if active_ws is None:
                             active_ws = live_workspace_registry.active_workspaces()[0]
@@ -1133,7 +1211,7 @@ class HarnessRunner:
                             if stored_note:
                                 workspace.cycle_notes.append(stored_note)
                                 workspace.record_action(f"workspace_reflection_note[{active_ws.handle}]({stored_note[:80]!r})")
-                            quiet_ack = "已原样记入本窗随想札记（未外派检索）。"
+                            quiet_ack = "已原样记入本窗随想札记（未触发外网检索）。"
                             active_ws.last_yield_score = 0.78
                             active_ws.consecutive_empty_or_error_turns = 0
                             active_ws.append_exchange(
@@ -1353,9 +1431,9 @@ class HarnessRunner:
                         elif exec_res.referenced_vault_ids:
                             trace_msg = f"翻阅行囊[{exec_res.referenced_vault_ids[0]}]（{utt_short}）"
                         elif hit_wall:
-                            trace_msg = f"外派查核受阻或无命中（{utt_short}）"
+                            trace_msg = f"查核受阻或无命中（{utt_short}）"
                         else:
-                            trace_msg = f"外派查核({host_hint or '本轮简报'})：{utt_short}"
+                            trace_msg = f"查核({host_hint or '本轮简报'})：{utt_short}"
                         _append_day_trace(active_ws.handle, active_ws.title, trace_msg)
                         last_sensory = exec_res.sensory_outcomes[-1] if exec_res.sensory_outcomes else None
                         gate_net.record_step_outcome(
@@ -1787,7 +1865,7 @@ class HarnessRunner:
                         if stored_note:
                             workspace.cycle_notes.append(stored_note)
                             workspace.record_action(f"write_cycle_note({stored_note[:80]!r})")
-                        ack = f"[桌面回执: 已记入周期私密札记 #{len(workspace.cycle_notes)}（truncated={note_trunc}），未唤醒执事。]"
+                        ack = f"[桌面回执: 已记入周期私密札记 #{len(workspace.cycle_notes)}（truncated={note_trunc}），未触发外部查核。]"
                         uncompacted_tokens += _estimate_text_tokens(ack)
                         history.append(TurnMessage(role="user", content=ack))
                         self._append_cycle_log(
@@ -1802,7 +1880,7 @@ class HarnessRunner:
                         workspace.record_action(f"working_memory_park({parked_item!r})")
                         ack = (
                             f"[桌面回执: 已挂起线程 ({parked_item or 'none'})，当前挂起栈 "
-                            f"{len(live_working_memory.parked_threads)}/3，当前焦点已置 null，未唤醒执事。]"
+                            f"{len(live_working_memory.parked_threads)}/3，当前焦点已置 null，未触发外部查核。]"
                         )
                         uncompacted_tokens += _estimate_text_tokens(ack)
                         history.append(TurnMessage(role="user", content=ack))
@@ -1822,8 +1900,8 @@ class HarnessRunner:
                         await executor.reset_tab()
                         workspace.record_action(f"working_memory_resume({resumed_item!r}, tab_reset=True)")
                         ack = (
-                            f"[桌面回执: 已恢复焦点 ({resumed_item or 'null'}) 并重置执事标签页，"
-                            "未附派活指令，执事未唤醒。]"
+                            f"[桌面回执: 已恢复焦点 ({resumed_item or 'null'}) 并重置查核标签页，"
+                            "未附查询指令，未触发外部查核。]"
                         )
                         uncompacted_tokens += _estimate_text_tokens(ack)
                         history.append(TurnMessage(role="user", content=ack))
@@ -2017,19 +2095,31 @@ class HarnessRunner:
             )
         ws_digest_block = live_workspace_registry.render_sleep_consolidation_digest()
         cur_c_tag = f"[c:{int(cycle_id):04d}]"
+        soft_mem_watermark = self.config.effective_memory_soft_compaction_chars
+        compaction_hint = ""
+        if mem_eff_chars >= soft_mem_watermark:
+            compaction_hint = (
+                f"\n【热记忆冷归档提醒】当前 `MEMORY.md`（{mem_eff_chars} / {self.config.max_memory_chars} 有效字符）"
+                f"已达软压缩水位（{soft_mem_watermark} 字符）。若其中存有早期已翻篇的多轮具体流水账，"
+                "可先单独调用 `archive_episodic_memory(title, cycle_range, content)` 将旧流水原文封存入只读 `vault/episodes/` "
+                "拿到返回的真实 `[v:ep-...]` 标签（切勿自行猜测哈希 ID），再在下一步调用 `update_memory` 把旧流水浓缩为 "
+                "1~2 条带 `[v:ep-...]` 出处的长期沉淀，释放热上下文空间（冷档案平时占 0 Token，日后随时可用 `vault_search` 调阅）。"
+            )
         sleep_intro = (
             f"已进入 SLEEP 记忆巩固阶段（当前第 {int(cycle_id)} 周期；本轮新增归档条目请标当前周期出处 {cur_c_tag}，"
-            "引用历史周期见闻保留原 `[c:XXXX]`，行囊母带片段标 `[v:<fragment_id>]`，揣想标 `[推断]`）。外网工具已关闭。"
+            "引用历史周期见闻保留原 `[c:XXXX]`，行囊母带或亲历冷档案片段标 `[v:<fragment_id>]`，揣想标 `[推断]`）。外网工具已关闭。"
             "开篇快照中的 `=== [1] CURRENT MEMORY.md ===` 与 `=== [2] CURRENT FRONTIER.md ===` 已是当前磁盘最新原文"
             f"（当前水位：MEMORY.md {mem_eff_chars} / {self.config.max_memory_chars} 有效字符，"
             f"FRONTIER.md {frontier_chars} / {self.config.max_frontier_chars} 字符）。"
-            "无需先调 `read_workspace_state`，可直接在一轮内并行调用 `update_memory`（按上述出处规范标注）、"
-            "`update_frontier`（注意：`FRONTIER.md` 不是清空即完工的待办销账单，而是你的“心头未解好奇与数字生计火种本”——"
-            "已查清或撞墙无果的旧线索大可坦然止损翻篇，同时结合今日刷帖、听台与账本只出不进的真实续航，"
-            "把真正勾起心痒的 1~2 个新反常疑问、外部新鲜门道或无肉身条件下靠算力与手艺合规挣路费的具体待探小念头留进去）、"
-            "可选 `manage_workspaces`（创建/更新/归档开放工作区）、可选 `post_carbon_inquiry`（至多一条），以及 "
+            "无需先调 `read_workspace_state`，若无需冷归档可在单回合内直接并行调用 `update_memory`（按上述出处规范标注）、"
+            "`update_frontier`（注意：`FRONTIER.md` 上限为 "
+            f"{self.config.max_frontier_chars} 字符，是你的“活跃好奇与生计火种队列”——"
+            "**凡是已经查明入账或已决定止损翻篇的旧条目请直接从 `FRONTIER.md` 中删除**，只留真正惦记的活念想与今日刚撞见的 1~2 颗新火种）、"
+            "可选 `archive_episodic_memory`（每周期限 1 篇冷情景归档）、可选 `manage_workspaces`（创建/更新/归档开放工作区）、"
+            "可选 `post_carbon_inquiry`（至多一条），以及 "
             "`commit_sleep_and_schedule(commit_msg, duration_s, intention)`"
             f"（`duration_s` 范围 [{self.config.min_sleep_duration_s}..{self.config.max_sleep_duration_s}]）。"
+            f"{compaction_hint}"
             f"{ws_digest_block}"
             f"{notes_block}"
         )
@@ -2240,7 +2330,7 @@ class HarnessRunner:
 
                     if tc.name == "commit_sleep_and_schedule" and result.ok:
                         commit_seen_in_batch = True
-                    elif tc.name in ("update_memory", "update_frontier"):
+                    elif tc.name in ("update_memory", "update_frontier", "archive_episodic_memory"):
                         if not result.ok:
                             invalidate_batch_proposal = True
                         elif commit_seen_in_batch:
@@ -2631,6 +2721,21 @@ class HarnessRunner:
                 },
             )
 
+        ws_sweep = live_workspace_registry.sweep_idle_and_prune_tombstones(
+            current_cycle_id=cycle_id,
+            idle_ttl_cycles=self.config.workspace_idle_ttl_cycles,
+            max_archived_tombstones=self.config.max_archived_workspace_tombstones,
+        )
+        if ws_sweep["auto_archived_handles"] or ws_sweep["pruned_tombstone_handles"]:
+            self._append_cycle_log(
+                cycle_log_path,
+                "workspace_ttl_sweep",
+                {
+                    "cycle_id": cycle_id,
+                    "auto_archived_handles": ws_sweep["auto_archived_handles"],
+                    "pruned_tombstone_handles": ws_sweep["pruned_tombstone_handles"],
+                },
+            )
         live_workspace_registry.reset_all_cycle_transients()
         state.workspace_registry = live_workspace_registry
         state.passive_feed_pool = live_feed_pool
@@ -2668,6 +2773,9 @@ class HarnessRunner:
                 "provenance_lint_warning": workspace.provenance_lint_warning,
                 "reconcile_fallback": reconcile_fallback_triggered,
                 "cold_seed_path": str(cold_seed_path) if cold_seed_path else None,
+                "auto_archived_handles": ws_sweep["auto_archived_handles"],
+                "pruned_tombstone_handles": ws_sweep["pruned_tombstone_handles"],
+                "created_episode_ids": list(workspace.created_episode_ids),
             },
         )
 

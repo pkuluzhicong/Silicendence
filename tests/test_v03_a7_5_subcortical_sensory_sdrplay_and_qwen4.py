@@ -852,7 +852,8 @@ def test_wire_log_records_all_five_kinds_summarizes_images_and_blocks_secrets(tm
         "subcortical_pi_sensory",
         "cross_model_mirror",
     ]
-    assert isinstance(records[0]["translated_messages"], list) and len(records[0]["translated_messages"]) >= 2
+    assert records[0]["bridge_check"]["role_alternation"] == "ok" and records[0]["bridge_check"]["msg_count"] >= 2
+    assert "translated_messages" not in records[0]
     assert records[0]["params"]["Authorization"] == "<REDACTED_TOKEN>"
 
     # Physical isolation: LLM/Executor tools cannot target logs/wire/

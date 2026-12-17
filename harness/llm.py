@@ -1463,7 +1463,7 @@ class MockLLMAdapter(LLMAdapter):
                 elif raw_t:
                     segments.append(" ".join(raw_t.split())[:240])
 
-            briefing_body = "执事核查简报：" + ("；".join(segments) if segments else "已完成只读核查") + "。"
+            briefing_body = "只读查核简报：" + ("；".join(segments) if segments else "已完成只读核查") + "。"
             if len(briefing_body) > 900:
                 briefing_body = briefing_body[:897] + "..."
             return LLMResponse(
@@ -1554,7 +1554,7 @@ class MockLLMAdapter(LLMAdapter):
                         model=self.spec.model,
                     )
                 return LLMResponse(
-                    content="我已核对执事呈回的母带与签名器摘要，现转入睡眠整固记忆。",
+                    content="我已核对递回的母带与签名器摘要，现转入睡眠整固记忆。",
                     tool_calls=(
                         ToolCallRecord(
                             id=f"mock_call_{call_index + 1}",

@@ -18,7 +18,17 @@ if TYPE_CHECKING:
     from harness.holdout import HoldoutItem, HoldoutStore
 
 VALID_SOURCE_TYPES = frozenset(
-    {"essay", "note", "doc", "dialogue", "decision_log", "bridge_reply", "action_trace", "voyage_log"}
+    {
+        "essay",
+        "note",
+        "doc",
+        "dialogue",
+        "decision_log",
+        "bridge_reply",
+        "action_trace",
+        "voyage_log",
+        "episodic_archive",
+    }
 )
 HOLDOUT_ELIGIBLE_SOURCE_TYPES = frozenset({"decision_log", "action_trace"})
 
@@ -369,6 +379,7 @@ class VaultReader:
         self._vault_dir = vault_dir.expanduser().resolve()
         self._index_path = self._vault_dir / "index.jsonl"
         self._fragments_dir = self._vault_dir / "fragments"
+        self._episodes_dir = self._vault_dir / "episodes"
 
     @property
     def vault_dir(self) -> Path:
@@ -415,9 +426,15 @@ class VaultReader:
             raise FileNotFoundError(f"Vault fragment not found in index: {key}")
 
         resolved_file = resolve_strict_vault_child(self._vault_dir, matched.rel_path)
-        fragments_root = self._fragments_dir.resolve(strict=True)
-        if not resolved_file.is_relative_to(fragments_root):
-            raise VaultAccessError(f"Fragment path {resolved_file} is outside vault/fragments/")
+        allowed_roots = [
+            d.resolve(strict=True)
+            for d in (self._fragments_dir, self._episodes_dir)
+            if d.exists() and not d.is_symlink()
+        ]
+        if not any(resolved_file.is_relative_to(root) for root in allowed_roots):
+            raise VaultAccessError(
+                f"Fragment path {resolved_file} is outside vault/fragments/ and vault/episodes/"
+            )
         if not resolved_file.is_file():
             raise VaultIntegrityError(f"Indexed vault fragment file is missing: {matched.rel_path}")
 
@@ -568,17 +585,21 @@ class VaultReader:
             except (VaultError, PermissionError, FileNotFoundError) as exc:
                 errors.append(str(exc))
 
-        # Check for rogue/unindexed files placed inside vault/fragments/
-        if self._fragments_dir.exists():
-            canonical_vault = self._vault_dir.resolve(strict=True)
-            for p in sorted(self._fragments_dir.rglob("*")):
-                if p.is_symlink():
-                    errors.append(f"Forbidden symlink detected inside vault/fragments: {p}")
+        # Check for rogue/unindexed files placed inside vault/fragments/ or vault/episodes/
+        canonical_vault = self._vault_dir.resolve(strict=True)
+        for subdir_label, subdir_path in (("vault/fragments", self._fragments_dir), ("vault/episodes", self._episodes_dir)):
+            if subdir_path.exists():
+                if subdir_path.is_symlink():
+                    errors.append(f"Forbidden symlink detected at {subdir_label}: {subdir_path}")
                     continue
-                if p.is_file():
-                    rel = p.resolve().relative_to(canonical_vault).as_posix()
-                    if rel not in indexed_rel_paths:
-                        errors.append(f"Unindexed file detected inside vault/fragments: {rel}")
+                for p in sorted(subdir_path.rglob("*")):
+                    if p.is_symlink():
+                        errors.append(f"Forbidden symlink detected inside {subdir_label}: {p}")
+                        continue
+                    if p.is_file():
+                        rel = p.resolve().relative_to(canonical_vault).as_posix()
+                        if rel not in indexed_rel_paths:
+                            errors.append(f"Unindexed file detected inside {subdir_label}: {rel}")
 
         return {
             "ok": len(errors) == 0,
@@ -927,3 +948,115 @@ class VaultIngester:
             return results
 
         raise VaultError(f"Unsupported source path type: {source_path}")
+
+
+def append_episodic_archive(
+    vault_dir: Path,
+    *,
+    title: str,
+    cycle_range: str,
+    content: str,
+    tags: list[str] | tuple[str, ...] | None = None,
+    now: datetime | None = None,
+) -> VaultFragmentMeta:
+    """Exclusively append one immutable cold episodic archive slice to `vault/episodes/` (`ep-YYYYMMDD-<8hex>`).
+
+    Physical invariants:
+    - Strictly confined to `vault/episodes/` (physically incapable of touching `vault/fragments/`).
+    - Uses exclusive creation (`open('xb')`), never modifying, overwriting, or deleting any existing file.
+    - Appends a single `source_type='episodic_archive'` record to `vault/index.jsonl`.
+    """
+    if vault_dir.expanduser().is_symlink():
+        raise VaultAccessError(f"Symlinked vault root is forbidden: {vault_dir}")
+    canonical_vault = vault_dir.expanduser().resolve()
+    canonical_vault.mkdir(parents=True, exist_ok=True)
+
+    episodes_dir = canonical_vault / "episodes"
+    if episodes_dir.is_symlink():
+        raise VaultAccessError(f"Symlinked vault/episodes directory is forbidden: {episodes_dir}")
+    episodes_dir.mkdir(parents=True, exist_ok=True)
+    episodes_root = resolve_strict_vault_child(canonical_vault, "episodes")
+
+    fragments_dir = canonical_vault / "fragments"
+    fragments_root = fragments_dir.resolve(strict=False)
+
+    index_path = canonical_vault / "index.jsonl"
+    if index_path.is_symlink():
+        raise VaultAccessError("vault/index.jsonl must not be a symlink")
+    if not index_path.exists():
+        index_path.write_text("", encoding="utf-8")
+    _ = resolve_strict_vault_child(canonical_vault, "index.jsonl")
+
+    clean_title = " ".join(str(title or "").splitlines()).strip()
+    clean_range = " ".join(str(cycle_range or "").splitlines()).strip()
+    clean_body = str(content or "").strip()
+    if not clean_title:
+        raise VaultError("Episodic archive title cannot be empty")
+    if not clean_range:
+        raise VaultError("Episodic archive cycle_range cannot be empty")
+    if not clean_body:
+        raise VaultError("Episodic archive content cannot be empty")
+
+    if clean_body.lstrip().startswith("#"):
+        episode_body = clean_body + "\n"
+    else:
+        episode_body = f"# {clean_title}（周期范围：{clean_range}）\n\n{clean_body}\n"
+
+    digest = compute_body_sha256(episode_body)
+    reader = VaultReader(canonical_vault)
+    existing_entries = reader.list_index()
+    for existing in existing_entries:
+        if existing.sha256 == digest:
+            raise VaultWriteForbiddenError(
+                f"Identical episodic archive SHA-256 already exists in vault/ ({existing.id}); "
+                "duplicate/overwrite writes are physically forbidden."
+            )
+
+    ingested_iso = format_utc_iso(now)
+    ingested_ymd = _extract_date_prefix(None, ingested_iso)
+    short_hash = digest[:8]
+    existing_ids = {e.id for e in existing_entries}
+    ep_id = f"ep-{ingested_ymd}-{short_hash}"
+    if ep_id in existing_ids:
+        short_hash = digest[:12]
+        ep_id = f"ep-{ingested_ymd}-{short_hash}"
+
+    slug = _slugify(clean_title)
+    rel_path = f"episodes/{ingested_ymd}-{slug}-{short_hash}.md"
+    target_path = resolve_strict_vault_child(canonical_vault, rel_path)
+    if target_path.exists():
+        short_hash = digest[:16]
+        ep_id = f"ep-{ingested_ymd}-{digest[:12]}"
+        rel_path = f"episodes/{ingested_ymd}-{slug}-{short_hash}.md"
+        target_path = resolve_strict_vault_child(canonical_vault, rel_path)
+
+    if not target_path.is_relative_to(episodes_root) or target_path.is_relative_to(fragments_root):
+        raise VaultWriteForbiddenError(
+            f"Episodic archive target {target_path} must reside strictly inside vault/episodes/."
+        )
+
+    merged_tags = ["episodic_archive", f"cycles:{clean_range}"]
+    for raw_t in tags or ():
+        t_str = " ".join(str(raw_t).splitlines()).strip()
+        if t_str and t_str not in merged_tags:
+            merged_tags.append(t_str)
+
+    meta = VaultFragmentMeta(
+        id=ep_id,
+        authored_at=ingested_iso,
+        ingested_at=ingested_iso,
+        source_type="episodic_archive",
+        title=f"{clean_title} [{clean_range}]" if clean_range not in clean_title else clean_title,
+        tags=merged_tags,
+        reply_to_inquiry=None,
+        rel_path=rel_path,
+        sha256=digest,
+    )
+    rendered = render_fragment_file(meta, episode_body)
+    with target_path.open("xb") as f:
+        f.write(rendered.encode("utf-8"))
+
+    with index_path.open("a", encoding="utf-8", newline="\n") as idx_file:
+        idx_file.write(meta.to_index_line() + "\n")
+
+    return meta

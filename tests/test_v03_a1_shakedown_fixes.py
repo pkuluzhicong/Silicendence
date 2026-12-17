@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import random
 from typing import Any
 
 import httpx
@@ -222,6 +223,7 @@ async def test_openrouter_completions_wire_normalization_content_logprobs_and_fa
         uncompacted_tokens=800,
         allowed_moves=TRAVELER_WAKE_MOVES,
         wake_max_tokens=600,
+        rng=random.Random(7),
     )
 
     assert len(seen_upstream_payloads) == 2

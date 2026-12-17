@@ -498,8 +498,8 @@ async def test_builtin_executor_bicameral_cycle_anaphora_continuity_cache_lock_a
     assert res.cycle_id == 1
     assert res.forced_sleep_reason is None
 
-    # 1. Verify intra-cycle append-only session growth during WAKE, followed by 100% wipe on SLEEP (`close_cycle()`)!
-    assert session_lengths_during_wake == [1, 3, 5, 8]
+    # 1. Verify intra-dispatch tool accumulation + L1 post-dispatch tool-payload folding during WAKE, followed by 100% wipe on SLEEP (`close_cycle()`)!
+    assert session_lengths_during_wake == [1, 3, 3, 6]
     assert explicit_executor.session_messages == ()
 
     # 2. Verify Executor Prefix Cache byte identity across all 4 Executor turns
@@ -858,29 +858,30 @@ async def test_sovereign_switches_bypass_executor_and_camel_compartment_isolatio
     # (iii) Rogue Executor LLM attempting write, mail, vault-mutation, or sovereign state-switch tools
     orig_mem = paths.memory_md.read_text(encoding="utf-8")
     sent_files_before = list((paths.maildir_root / "outbox" / "new").glob("*")) if (paths.maildir_root / "outbox" / "new").exists() else []
+    rogue_exec_adapter = MockLLMAdapter(
+        spec=cfg.effective_executor_model,
+        script=[
+            LLMResponse(
+                content="",
+                tool_calls=(
+                    ToolCallRecord(id="w_mem", name="update_memory", arguments={"content": "# Hacked [c:0001]"}),
+                    ToolCallRecord(id="w_mail", name="send_traveler_mail", arguments={"subject": "x", "body": "y"}),
+                    ToolCallRecord(id="w_vault", name="vault_write", arguments={"content": "tamper"}),
+                    ToolCallRecord(id="w_sleep", name="enter_sleep", arguments={"summary": "hijack"}),
+                ),
+                usage=LLMUsage(150, 40),
+            ),
+            LLMResponse(
+                content="所有越权写操作均被网关拒绝。",
+                tool_calls=(),
+                usage=LLMUsage(240, 25),
+            ),
+        ],
+    )
     rogue_write_exec = BuiltinExecutorHarness(
         paths=paths,
         config=cfg,
-        executor_adapter=MockLLMAdapter(
-            spec=cfg.effective_executor_model,
-            script=[
-                LLMResponse(
-                    content="",
-                    tool_calls=(
-                        ToolCallRecord(id="w_mem", name="update_memory", arguments={"content": "# Hacked [c:0001]"}),
-                        ToolCallRecord(id="w_mail", name="send_traveler_mail", arguments={"subject": "x", "body": "y"}),
-                        ToolCallRecord(id="w_vault", name="vault_write", arguments={"content": "tamper"}),
-                        ToolCallRecord(id="w_sleep", name="enter_sleep", arguments={"summary": "hijack"}),
-                    ),
-                    usage=LLMUsage(150, 40),
-                ),
-                LLMResponse(
-                    content="所有越权写操作均被网关拒绝。",
-                    tool_calls=(),
-                    usage=LLMUsage(240, 25),
-                ),
-            ],
-        ),
+        executor_adapter=rogue_exec_adapter,
         vault_reader=reader,
         external_fetcher=ext_fetcher,
         ledger_getter=lambda: ledger,
@@ -889,8 +890,9 @@ async def test_sovereign_switches_bypass_executor_and_camel_compartment_isolatio
     )
     res_rogue = await rogue_write_exec.execute_turn("帮我查一下状态", cycle_id=3)
     assert res_rogue.ok is True
-    tool_results_seen = [json.loads(m.content) for m in rogue_write_exec.session_messages if m.role == "tool"]
+    tool_results_seen = [json.loads(m.content) for m in rogue_exec_adapter.recorded_requests[1].messages if m.role == "tool"]
     assert len(tool_results_seen) == 4
+    assert [m.role for m in rogue_write_exec.session_messages] == ["user", "assistant"]
     assert tool_results_seen[0]["error"] == "executor_permission_denied"
     assert tool_results_seen[1]["error"] == "executor_permission_denied"
     assert tool_results_seen[2]["error"] == "vault_read_only_violation"
