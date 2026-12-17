@@ -1063,9 +1063,35 @@ class HarnessRunner:
                             break
 
                         if tree_out.selected_handle == "SLEEP" or tree_out.inline_phase_exit == "SLEEP":
+                            closing_utt = tree_out.utterance.strip()
+                            exit_ws = (
+                                live_workspace_registry.get(tree_out.selected_handle)
+                                if tree_out.inline_phase_exit == "SLEEP"
+                                else None
+                            )
+                            if exit_ws is not None and closing_utt:
+                                exit_ws.record_closing_note(
+                                    closing_utt,
+                                    phase_exit="SLEEP",
+                                    cycle_id=cycle_id,
+                                )
+                                stored_closing, _ = clamp_cycle_note_text(
+                                    f"[{exit_ws.handle} {exit_ws.title}] {closing_utt}",
+                                    max_chars=self.config.max_cycle_note_chars,
+                                )
+                                if stored_closing:
+                                    workspace.cycle_notes.append(stored_closing)
+                                workspace.record_action(
+                                    f"workspace_inline_exit_note[{exit_ws.handle}->SLEEP]({closing_utt[:80]!r})"
+                                )
+                                _append_day_trace(
+                                    exit_ws.handle,
+                                    exit_ws.title,
+                                    f"收尾合窗转入SLEEP：{closing_utt[:36]}",
+                                )
                             workspace.mode = "SLEEP"
                             workspace.entered_sleep_summary = (
-                                tree_out.utterance or "Voluntary Desk Hub transition to SLEEP."
+                                closing_utt or "Voluntary Desk Hub transition to SLEEP."
                             )
                             workspace.record_action(
                                 f"desk_sleep(summary={workspace.entered_sleep_summary[:80]!r})"
@@ -1157,6 +1183,8 @@ class HarnessRunner:
                                 allow_external_fetch=active_ws.capabilities.allow_external_fetch,
                                 allow_vault_read=active_ws.capabilities.allow_vault_read,
                                 allow_interactive_media=active_ws.capabilities.allow_interactive_media,
+                                workspace_handle=active_ws.handle,
+                                dispatch_index=executor_dispatches,
                             )
                         except (KeystoreIsolationError, ObservationIsolationError) as exc:
                             err_kind = (

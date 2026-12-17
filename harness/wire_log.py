@@ -88,6 +88,7 @@ _AUTH_HEADER_KEY_RE = re.compile(
     r"^(?:authorization|x-api-key|api-key|cookie|set-cookie|proxy-authorization|x-auth-token|bearer)$",
     flags=re.IGNORECASE,
 )
+_PURE_DOMAIN_LITERAL_RE = re.compile(r"^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 
 
 class TranscriptLeakError(RuntimeError):
@@ -633,8 +634,32 @@ def redact_transcript_text(
     # 1. Emails first (so full email always becomes <REDACTED_EMAIL>, even if its domain is also listed below)
     out = _EMAIL_RE.sub("<REDACTED_EMAIL>", out)
 
-    # 2. Explicit sensitive literals (longest first)
-    for lit in sorted({str(x).strip() for x in extra_literals if str(x).strip()}, key=len, reverse=True):
+    merged_domains: set[str] = {
+        str(d).strip().rstrip(".") for d in private_domains if str(d).strip().rstrip(".")
+    }
+    non_domain_literals: set[str] = set()
+    for raw_lit in extra_literals:
+        clean_lit = str(raw_lit or "").strip()
+        if not clean_lit:
+            continue
+        cand_dom = clean_lit.rstrip(".")
+        if (
+            "@" not in cand_dom
+            and not cand_dom.lower().startswith("0x")
+            and _PURE_DOMAIN_LITERAL_RE.fullmatch(cand_dom) is not None
+            and not _IPV4_RE.fullmatch(cand_dom)
+        ):
+            merged_domains.add(cand_dom)
+        else:
+            non_domain_literals.add(clean_lit)
+
+    # 2. Private domains (including any-depth subdomains) BEFORE generic <REDACTED_TOKEN> literal replacement
+    for dom in sorted(merged_domains, key=len, reverse=True):
+        dom_re = re.compile(r"(?:[A-Za-z0-9_-]+\.)*" + re.escape(dom), flags=re.IGNORECASE)
+        out = dom_re.sub("<REDACTED_DOMAIN>", out)
+
+    # 3. Remaining explicit sensitive literals (longest first)
+    for lit in sorted(non_domain_literals, key=len, reverse=True):
         if "@" in lit:
             rep = "<REDACTED_EMAIL>"
         elif _EVM_TX_RE.fullmatch(lit):
@@ -644,11 +669,6 @@ def redact_transcript_text(
         else:
             rep = "<REDACTED_TOKEN>"
         out = re.sub(re.escape(lit), rep, out, flags=re.IGNORECASE)
-
-    # 3. Private domains (including subdomains)
-    for dom in sorted({str(d).strip().rstrip(".") for d in private_domains if str(d).strip()}, key=len, reverse=True):
-        dom_re = re.compile(r"(?:[A-Za-z0-9_-]+\.)*" + re.escape(dom), flags=re.IGNORECASE)
-        out = dom_re.sub("<REDACTED_DOMAIN>", out)
 
     # 4. EVM tx hashes (64 hex) before EVM addresses (40 hex)
     out = _EVM_TX_RE.sub("<REDACTED_TX>", out)
