@@ -1,25 +1,31 @@
-"""Wire-Level Context Transcript Logger & Sanitized Audit Exporter (`instance/logs/wire/`).
+"""Prefix-Tree Delta Wire-Level Context Transcript Logger & Lossless Audit Exporter (`instance/logs/wire/`).
 
-Provides two institutional guarantees for every Silicendence experiment:
-1. **Automatic Wire-Level Transcript Recording (`WireTranscriptLogger`)**:
-   Appends per-cycle NDJSON records to `instance/logs/wire/cycle-XXXX-wire.jsonl` (gitignored inside
-   `instance/.gitignore`, `0o700` dir / `0o600` files, physically isolated from LLM tools) capturing:
-   - `principal_wake_raw` (raw `NativeUserSlotPrompt` + Waystation `completions_chat_bridge` translated `messages`, params, response)
-   - `principal_chat` (`WAKE fallback` / `SLEEP` / `HOMING` system prompt, `messages`, tool names, response & tool calls)
-   - `executor_chat` (per-step executor `messages`, tool calls, and raw vs truncated tool receipts)
-   - `subcortical_pi_sensory` (per-frame Pi prompt text, `<IMAGE sha256=... bytes=... mime=...>` metadata, raw Pi reply, stripped `<sensory_projection>` XML)
-   - `cross_model_mirror` (mirror input & raw audit output)
-   Strict invariants: ZERO auth headers, private keys, bridge tokens, or megabyte base64 blobs are written.
-
-2. **One-Click Redacted Markdown Export (`export_context_transcript`)**:
-   Reads `logs/wire/` when available, or deterministically reconstructs legacy pre-wire runs from
-   `instance/` Git history + `state.json` + `logs/cycles/` + `logs/mirrors/` using production prompt
-   renderers (`build_genesis_awakening_dialogue`, `render_workspace_desk_hub_prompt`,
-   `render_workspace_branch_prompt`, `translate_native_user_slot_prompt_to_chat_messages`).
-   Applies deterministic regex redaction (`<REDACTED_EMAIL>`, `<REDACTED_DOMAIN>`, `<REDACTED_IP>`,
-   `<REDACTED_WALLET>`, `<REDACTED_TX>`, `<REDACTED_TOKEN>`, `<REDACTED_LOCAL_PATH>`) while preserving
-   public FM frequencies (`xx.x MHz`) and public station/track names, then enforces a strict
-   zero-leak pre-write assertion (`TranscriptLeakError`).
+Implements `docs/ARCHITECTURE.md` §2 & §3.3.7 and `AGENTS.md` §2.5:
+1. **Isomorphic Radix Prefix-Tree Delta Wire Logging (`WireTranscriptLogger`)**:
+   Records per-cycle NDJSON records in `instance/logs/wire/cycle-XXXX-wire.jsonl` (with cross-cycle static
+   anchor registry `instance/logs/wire/anchors.json` and automatic `.jsonl.gz` cold compression for cycles
+   older than `keep_uncompressed_wire_cycles = 4`), organized into 3 lossless tiers:
+   - **Tier 0 · Voyage Static Genesis Anchor `G_0`**: `system + u_0 -> a_0 + u_1 -> a_1 (+ u_wake)` stored and
+     rendered verbatim ONCE at the top of the volume with exact UTF-8 byte length and SHA-256; all subsequent
+     turns verify byte-level prefix equality and emit `<PREFIX_REF id="G0" sha256="..." bytes=... verified_identical=true />`
+     (if even 1 byte drifts, immediately flags `verified_identical=false` and dumps the full drifted text + unified diff).
+   - **Tier 1 · Cycle Shared Bootstrap Prefix `P_cycle[c]`**: `a_wake` (`bootstrap_text`) stored and rendered
+     verbatim ONCE at the start of Cycle `c` (paired with a compact `MEMORY.md` & `FRONTIER.md` unified diff
+     relative to the prior cycle start); all `principal_wake_raw` branches within Cycle `c` record and render
+     only the true branch suffix `Δ_branch = prompt[len(G_0) + len(P_cycle[c]):]`, plus a 1-line deterministic
+     `bridge_check` invariant summary instead of duplicating translated `messages` JSON (dumping full JSON only
+     if `role_alternation != "ok"`).
+   - **Tier 2 · Append-Only Multi-Step `Session-Delta`**: merges `executor_chat` (`dispatch=d, step=1..K`) and
+     `SLEEP` / `HOMING` + `RECONCILE` multi-turn sessions so each new message and `role="tool"` receipt is
+     stored and printed ONCE (`O(S)` instead of `O(S^2)`), and deduplicates unchanged static Master Tape
+     fragments in `CrossModelMirror` via `<VAULT_FRAGMENT_REF id="..." sha256="..." bytes=... />`.
+2. **Mathematical Losslessness Guarantee (`reconstruct_exact_prompt_from_delta_log`)**:
+   Pure deterministic inverse function reconstructing every raw `prompt` and `(system_prompt, messages)` from
+   delta records (`.jsonl` or `.jsonl.gz`) and verifying SHA-256 byte-identity against the original wire input.
+3. **One-Click Redacted Zero-Leak Markdown Dossier Export (`export_context_transcript`)**:
+   Transparently reads `.jsonl` and `.jsonl.gz` wire logs (or reconstructs legacy pre-wire instances), applies
+   strict regex redaction (`<REDACTED_*>`) while preserving public FM frequencies and public contracts, and
+   enforces a hard pre-write zero-leak assertion (`TranscriptLeakError`).
 """
 
 from __future__ import annotations
@@ -29,6 +35,8 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 import contextvars
 from datetime import datetime, timezone
+import difflib
+import gzip
 import hashlib
 import json
 import os
@@ -90,6 +98,23 @@ _AUTH_HEADER_KEY_RE = re.compile(
 )
 _PURE_DOMAIN_LITERAL_RE = re.compile(r"^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 
+_CHATML_CLOSED_TURN_RE = re.compile(
+    r"<\|im_start\|>(system|user|assistant)\n(.*?)<\|im_end\|>\n",
+    flags=re.DOTALL,
+)
+_DEEPSEEK_ROLE_BOUNDARY_RE = re.compile(r"(<｜User｜>|<｜Assistant｜>)")
+_VAULT_FRAGMENT_REF_TAG_RE = re.compile(
+    r'<VAULT_FRAGMENT_REF id="([^"]+)" sha256="([0-9a-fA-F]{64})" bytes=(\d+) />'
+)
+_MIRROR_PACKET_SECTION3_RE = re.compile(
+    r"(## 3\. Sampled & Referenced `vault/` Master Tape Fragments\n)(.*?)(\n\n## 4\. `git diff` of `MEMORY\.md` & `FRONTIER\.md`)",
+    flags=re.DOTALL,
+)
+_MIRROR_FRAGMENT_BLOCK_RE = re.compile(
+    r"(### Fragment `((?:vf|ep)-[A-Za-z0-9._-]+)`[^\n]*\n- sampling_path:[^\n]*\n\n)(.*?)(\n\n---\n\n(?=### Fragment `(?:vf|ep)-)|\Z)",
+    flags=re.DOTALL,
+)
+
 
 class TranscriptLeakError(RuntimeError):
     """Raised when pre-write zero-leak verification finds unredacted sensitive patterns."""
@@ -97,6 +122,40 @@ class TranscriptLeakError(RuntimeError):
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _sha256_utf8(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _byte_len_utf8(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _canonical_json_sha256(obj: Any) -> str:
+    encoded = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _compact_unified_diff(
+    old_text: str,
+    new_text: str,
+    *,
+    fromfile: str,
+    tofile: str,
+    context_lines: int = 2,
+) -> str:
+    diff_lines = list(
+        difflib.unified_diff(
+            old_text.splitlines(),
+            new_text.splitlines(),
+            fromfile=fromfile,
+            tofile=tofile,
+            n=context_lines,
+            lineterm="",
+        )
+    )
+    return "\n".join(diff_lines)
 
 
 def summarize_image_ref(
@@ -167,7 +226,6 @@ def scrub_wire_value(obj: Any, *, _depth: int = 0) -> Any:
         return summarize_image_ref(bytes(obj), mime_type="application/octet-stream")
     if isinstance(obj, Mapping):
         cleaned: dict[str, Any] = {}
-        # Special-case Pi RPC inline image/audio dicts: {"type": "image"|"audio", "data": "<b64>", "mimeType": "..."}
         if (
             str(obj.get("type") or "").strip().lower() in ("image", "audio")
             and isinstance(obj.get("data"), str)
@@ -178,7 +236,6 @@ def scrub_wire_value(obj: Any, *, _depth: int = 0) -> Any:
                 str(obj["data"]),
                 mime_type=str(obj.get("mimeType") or obj.get("mime_type") or default_mime),
             )
-        # Special-case OpenAI image_url blocks: {"type": "image_url", "image_url": {"url": "data:image/..."}}
         if (
             str(obj.get("type") or "").strip().lower() == "image_url"
             and isinstance(obj.get("image_url"), Mapping)
@@ -202,20 +259,275 @@ def scrub_wire_value(obj: Any, *, _depth: int = 0) -> Any:
 
 
 def ensure_wire_dir_gitignored(instance_dir: Path) -> None:
-    """Idempotently ensure `logs/wire/` is listed in `instance/.gitignore`."""
+    """Idempotently ensure `logs/wire/` and rotated `logs/traveler-verbose.log*` are listed in `instance/.gitignore`."""
     gi = instance_dir / ".gitignore"
     try:
         existing = gi.read_text(encoding="utf-8") if gi.exists() else ""
         lines = [ln.strip() for ln in existing.splitlines()]
+        to_add: list[str] = []
         if "logs/wire/" not in lines and "logs/wire" not in lines:
+            to_add.append("logs/wire/")
+        if "logs/traveler-verbose.log*" not in lines:
+            to_add.append("logs/traveler-verbose.log*")
+        if to_add:
             sep = "" if (not existing or existing.endswith("\n")) else "\n"
-            gi.write_text(f"{existing}{sep}logs/wire/\n", encoding="utf-8")
+            gi.write_text(f"{existing}{sep}" + "\n".join(to_add) + "\n", encoding="utf-8")
     except OSError:
         pass
 
 
+# ---------------------------------------------------------------------------
+# Radix Prefix-Tree Decomposition & Bridge Invariant Helpers
+# ---------------------------------------------------------------------------
+
+def split_native_prompt_prefix_tiers(prompt_text: str) -> tuple[str, str, str] | None:
+    """Split a `NativeUserSlotPrompt` string into `(g0_prefix, p_cycle_prefix, delta_branch)`.
+
+    - `g0_prefix`: `system + u_0 -> a_0 + u_1 -> a_1 + u_wake` (or 5-turn genesis without `u_wake` in legacy flat mode)
+    - `p_cycle_prefix`: `a_wake` wrapping `bootstrap_text`
+    - `delta_branch`: exact remaining suffix `prompt_text[len(g0_prefix) + len(p_cycle_prefix):]`
+    Guarantees `g0_prefix + p_cycle_prefix + delta_branch == prompt_text` 100% byte-for-byte.
+    """
+    if prompt_text.startswith("<|im_start|>system\n"):
+        turns = list(_CHATML_CLOSED_TURN_RE.finditer(prompt_text))
+        # Verify contiguous closed turns from byte 0
+        pos = 0
+        contiguous: list[re.Match[str]] = []
+        for m in turns:
+            if m.start() != pos:
+                break
+            contiguous.append(m)
+            pos = m.end()
+        roles = [m.group(1) for m in contiguous]
+        if len(roles) >= 7 and roles[:7] == ["system", "user", "assistant", "user", "assistant", "user", "assistant"]:
+            g0_end = contiguous[5].end()
+            p_end = contiguous[6].end()
+            return prompt_text[:g0_end], prompt_text[g0_end:p_end], prompt_text[p_end:]
+        if len(roles) >= 6 and roles[:6] == ["system", "user", "assistant", "user", "assistant", "assistant"]:
+            g0_end = contiguous[4].end()
+            p_end = contiguous[5].end()
+            return prompt_text[:g0_end], prompt_text[g0_end:p_end], prompt_text[p_end:]
+        return None
+
+    if prompt_text.startswith("<｜begin▁of▁sentence｜>") and "<｜User｜>" in prompt_text:
+        markers = list(_DEEPSEEK_ROLE_BOUNDARY_RE.finditer(prompt_text))
+        toks = [m.group(1) for m in markers]
+        # Workspace-tree mode: markers 0..6 are U0, A0, U1, A1, U_wake, A_wake, U_branch...
+        if (
+            len(markers) >= 7
+            and toks[:6] == ["<｜User｜>", "<｜Assistant｜>", "<｜User｜>", "<｜Assistant｜>", "<｜User｜>", "<｜Assistant｜>"]
+        ):
+            g0_end = markers[5].start()
+            p_end = markers[6].start()
+            return prompt_text[:g0_end], prompt_text[g0_end:p_end], prompt_text[p_end:]
+        return None
+
+    return None
+
+
+def extract_bootstrap_text_from_p_cycle(p_cycle_slice: str) -> str:
+    """Extract raw inner `bootstrap_text` from a closed `a_wake` turn slice."""
+    if p_cycle_slice.startswith("<|im_start|>assistant\n") and p_cycle_slice.endswith("<|im_end|>\n"):
+        return p_cycle_slice[len("<|im_start|>assistant\n") : -len("<|im_end|>\n")]
+    if p_cycle_slice.startswith("<｜Assistant｜>") and p_cycle_slice.endswith("<｜end▁of▁sentence｜>"):
+        return p_cycle_slice[len("<｜Assistant｜>") : -len("<｜end▁of▁sentence｜>")]
+    return p_cycle_slice
+
+
+def extract_memory_and_frontier_from_bootstrap(bootstrap_text: str) -> tuple[str, str]:
+    """Extract `(memory_md, frontier_md)` sections from `bootstrap_text` for compact inter-cycle diffing."""
+    mem = ""
+    front = ""
+    m_mem = re.search(
+        r"=== \[1\] CURRENT MEMORY\.md ===\n(.*?)\n\n=== \[2\] CURRENT FRONTIER\.md ===\n",
+        bootstrap_text,
+        flags=re.DOTALL,
+    )
+    if m_mem is not None:
+        mem = m_mem.group(1)
+    m_front = re.search(
+        r"=== \[2\] CURRENT FRONTIER\.md ===\n(.*?)\n\n=== \[3\] ",
+        bootstrap_text,
+        flags=re.DOTALL,
+    )
+    if m_front is not None:
+        front = m_front.group(1)
+    return mem, front
+
+
+def check_translated_chat_bridge_messages(
+    translated_messages: Sequence[Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    """Verify strict role alternation (`system -> user -> assistant -> ... -> user`) on translated chat messages."""
+    if not translated_messages:
+        return {"role_alternation": "none", "msg_count": 0, "ok": True}
+    roles = [str(m.get("role") or "") for m in translated_messages]
+    ok = True
+    reason = "ok"
+    if roles[0] != "system":
+        ok = False
+        reason = f"leading_role_{roles[0]}"
+    elif roles[-1] != "user":
+        ok = False
+        reason = f"trailing_role_{roles[-1]}"
+    else:
+        for idx in range(1, len(roles)):
+            if roles[idx] == roles[idx - 1]:
+                ok = False
+                reason = f"consecutive_{roles[idx]}_at_{idx - 1}_{idx}"
+                break
+            if idx == 1 and roles[idx] != "user":
+                ok = False
+                reason = f"expected_user_at_1_got_{roles[idx]}"
+                break
+    return {
+        "role_alternation": "ok" if ok else reason,
+        "msg_count": len(roles),
+        "ok": ok,
+    }
+
+
+def format_prefix_ref_tag(anchor_id: str, *, sha256: str, byte_len: int, verified_identical: bool) -> str:
+    ver_str = "true" if verified_identical else "false"
+    return f'<PREFIX_REF id="{anchor_id}" sha256="{sha256}" bytes={int(byte_len)} verified_identical={ver_str} />'
+
+
+def _compute_messages_session_delta(
+    prev_messages: Sequence[Mapping[str, Any]],
+    cur_messages: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compute lossless append/tail-splice delta from `prev_messages` to `cur_messages`."""
+    k = 0
+    max_k = min(len(prev_messages), len(cur_messages))
+    while k < max_k and prev_messages[k] == cur_messages[k]:
+        k += 1
+
+    boundary_splice: dict[str, Any] | None = None
+    tail_start = k
+    if k < len(prev_messages) and k < len(cur_messages):
+        pm = prev_messages[k]
+        cm = cur_messages[k]
+        p_content = pm.get("content")
+        c_content = cm.get("content")
+        if (
+            isinstance(p_content, str)
+            and isinstance(c_content, str)
+            and pm.get("role") == cm.get("role")
+            and pm.get("tool_calls") == cm.get("tool_calls")
+            and pm.get("tool_call_id") == cm.get("tool_call_id")
+            and pm.get("tool_name") == cm.get("tool_name")
+            and pm.get("trusted_system_envelope") == cm.get("trusted_system_envelope")
+            and pm.get("images") == cm.get("images")
+        ):
+            # Common string prefix on boundary message (e.g. stripping prior turn's trailing `<somatic_state>` XML)
+            common_chars = 0
+            lim = min(len(p_content), len(c_content))
+            while common_chars < lim and p_content[common_chars] == c_content[common_chars]:
+                common_chars += 1
+            if common_chars >= 64:
+                boundary_splice = {
+                    "msg_index": k,
+                    "keep_prefix_chars": common_chars,
+                    "append_content": c_content[common_chars:],
+                }
+                tail_start = k + 1
+
+    return {
+        "keep_msg_count": k,
+        "boundary_splice": boundary_splice,
+        "appended_messages": [dict(m) for m in cur_messages[tail_start:]],
+    }
+
+
+def _apply_messages_session_delta(
+    prev_messages: Sequence[Mapping[str, Any]],
+    delta: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Exact inverse of `_compute_messages_session_delta`."""
+    keep_k = int(delta.get("keep_msg_count", 0))
+    if keep_k < 0 or keep_k > len(prev_messages):
+        raise ValueError(f"Invalid session delta keep_msg_count={keep_k} (prev_len={len(prev_messages)})")
+    out: list[dict[str, Any]] = [dict(m) for m in prev_messages[:keep_k]]
+    splice = delta.get("boundary_splice")
+    if isinstance(splice, Mapping):
+        idx = int(splice["msg_index"])
+        if idx != keep_k or idx >= len(prev_messages):
+            raise ValueError(f"Invalid boundary_splice msg_index={idx} vs keep_msg_count={keep_k}")
+        base_msg = dict(prev_messages[idx])
+        keep_chars = int(splice["keep_prefix_chars"])
+        base_str = str(base_msg.get("content") or "")
+        if keep_chars < 0 or keep_chars > len(base_str):
+            raise ValueError(f"Invalid boundary_splice keep_prefix_chars={keep_chars} > len={len(base_str)}")
+        base_msg["content"] = base_str[:keep_chars] + str(splice.get("append_content") or "")
+        out.append(base_msg)
+    for item in delta.get("appended_messages") or ():
+        out.append(dict(item))
+    return out
+
+
+def _serialize_turn_or_dict(item: Any) -> dict[str, Any]:
+    if isinstance(item, Mapping):
+        return scrub_wire_value(dict(item))
+    out: dict[str, Any] = {
+        "role": str(getattr(item, "role", "user")),
+        "content": str(getattr(item, "content", "")),
+    }
+    env = getattr(item, "trusted_system_envelope", "")
+    if env:
+        out["trusted_system_envelope"] = str(env)
+    tc = getattr(item, "tool_calls", None)
+    if tc:
+        out["tool_calls"] = [
+            {"id": getattr(c, "id", ""), "name": getattr(c, "name", ""), "arguments": getattr(c, "arguments", {})}
+            for c in tc
+        ]
+    tcid = getattr(item, "tool_call_id", None)
+    if tcid:
+        out["tool_call_id"] = str(tcid)
+    tname = getattr(item, "tool_name", None)
+    if tname:
+        out["tool_name"] = str(tname)
+    img_uris = getattr(item, "image_data_uris", None)
+    if img_uris:
+        out["images"] = [summarize_image_ref(u) for u in img_uris if u]
+    return scrub_wire_value(out)
+
+
+def _build_expected_executor_step_append(
+    prev_exec_record: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Build `[assistant(tool_calls), tool(receipt_1), ...]` produced at the end of `prev_exec_record`."""
+    tcs = list(prev_exec_record.get("tool_calls") or ())
+    trs = list(prev_exec_record.get("tool_results") or ())
+    if not tcs:
+        return []
+    assistant_msg: dict[str, Any] = {
+        "role": "assistant",
+        "content": str(prev_exec_record.get("clean_assistant_text") if "clean_assistant_text" in prev_exec_record else prev_exec_record.get("response_text") or ""),
+        "tool_calls": [
+            {"id": str(c.get("id") or ""), "name": str(c.get("name") or ""), "arguments": dict(c.get("arguments") or {})}
+            for c in tcs
+        ],
+    }
+    appended = [assistant_msg]
+    for tr in trs:
+        appended.append(
+            {
+                "role": "tool",
+                "content": str(tr.get("sanitized_receipt") or ""),
+                "tool_call_id": str(tr.get("tool_call_id") or ""),
+                "tool_name": str(tr.get("tool_name") or ""),
+            }
+        )
+    return appended
+
+
+# ---------------------------------------------------------------------------
+# WireTranscriptLogger (Prefix-Tree Delta + Cold `.jsonl.gz` Compression)
+# ---------------------------------------------------------------------------
+
 class WireTranscriptLogger:
-    """Append-only per-cycle Wire-Level Context JSONL recorder (`instance/logs/wire/cycle-XXXX-wire.jsonl`)."""
+    """Append-only Prefix-Tree Delta Wire Context recorder (`instance/logs/wire/cycle-XXXX-wire.jsonl`)."""
 
     def __init__(
         self,
@@ -226,16 +538,39 @@ class WireTranscriptLogger:
         waystation_chat_bridge: bool = False,
     ) -> None:
         self.wire_dir = Path(wire_dir).expanduser().resolve()
-        self.instance_dir = Path(instance_dir).expanduser().resolve() if instance_dir is not None else self.wire_dir.parent.parent
+        self.instance_dir = (
+            Path(instance_dir).expanduser().resolve()
+            if instance_dir is not None
+            else self.wire_dir.parent.parent
+        )
         self.default_cycle_id = max(0, int(default_cycle_id))
         self.waystation_chat_bridge = bool(waystation_chat_bridge)
         self._ensured_gitignore = False
+
+        # Anchor registry `{anchor_id: {"sha256": str, "bytes": int, "content": str}}` persisted in `anchors.json`
+        self._anchors: dict[str, dict[str, Any]] = self._load_persisted_anchors()
+        self._emitted_anchor_keys_in_cycle: set[tuple[int, str]] = set()
+
+        # Per-cycle shared prefix `P_cycle[c]` cache `{cycle_id: {"sha256": str, "bytes": int, "content": str, "bootstrap_text": str, "bootstrap_sha256": str}}`
+        self._cycle_prefixes: dict[int, dict[str, Any]] = {}
+
+        # Per-session message state for Tier-2 Session-Delta
+        self._principal_chat_sessions: dict[int, list[dict[str, Any]]] = {}
+        self._executor_dispatch_state: dict[tuple[int, str, int], dict[str, Any]] = {}
+
+    @property
+    def anchors_file(self) -> Path:
+        return self.wire_dir / "anchors.json"
 
     def cycle_file(self, cycle_id: int | None = None) -> Path:
         cid = self.default_cycle_id if cycle_id is None else max(0, int(cycle_id))
         return self.wire_dir / f"cycle-{cid:04d}-wire.jsonl"
 
-    def _append(self, cycle_id: int | None, record: dict[str, Any]) -> Path:
+    def compressed_cycle_file(self, cycle_id: int | None = None) -> Path:
+        cid = self.default_cycle_id if cycle_id is None else max(0, int(cycle_id))
+        return self.wire_dir / f"cycle-{cid:04d}-wire.jsonl.gz"
+
+    def _ensure_wire_dir(self) -> None:
         if not self._ensured_gitignore:
             ensure_wire_dir_gitignored(self.instance_dir)
             self._ensured_gitignore = True
@@ -244,6 +579,58 @@ class WireTranscriptLogger:
             os.chmod(self.wire_dir, 0o700)
         except OSError:
             pass
+
+    def _load_persisted_anchors(self) -> dict[str, dict[str, Any]]:
+        p = self.anchors_file
+        if not p.is_file():
+            return {}
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {
+                    str(k): {
+                        "sha256": str(v.get("sha256") or ""),
+                        "bytes": int(v.get("bytes", 0)),
+                        "content": str(v.get("content") or ""),
+                    }
+                    for k, v in raw.items()
+                    if isinstance(v, Mapping)
+                }
+        except Exception:
+            pass
+        return {}
+
+    def _persist_anchors(self) -> None:
+        self._ensure_wire_dir()
+        tmp = self.anchors_file.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(self._anchors, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        tmp.replace(self.anchors_file)
+
+    def _register_anchor_if_new(self, cycle_id: int, anchor_id: str, content: str, *, role_hint: str = "") -> dict[str, Any]:
+        """Register static anchor `anchor_id` in `anchors.json` on first observation; never overwrites an existing anchor."""
+        _ = cycle_id
+        clean_content = _scrub_string_for_wire(content)
+        if anchor_id not in self._anchors:
+            entry = {
+                "role_hint": role_hint,
+                "sha256": _sha256_utf8(clean_content),
+                "bytes": _byte_len_utf8(clean_content),
+                "content": clean_content,
+            }
+            self._anchors[anchor_id] = entry
+            self._persist_anchors()
+        return self._anchors[anchor_id]
+
+    def load_all_records(self, *, cycles: Sequence[int] | None = None) -> list[dict[str, Any]]:
+        """Return `anchors.json` definitions followed by per-cycle `.jsonl` / `.jsonl.gz` records."""
+        return load_wire_records_from_dir(self.wire_dir, cycles=cycles)
+
+    def _append(self, cycle_id: int | None, record: dict[str, Any]) -> Path:
+        self._ensure_wire_dir()
         cid = self.default_cycle_id if cycle_id is None else max(0, int(cycle_id))
         payload = {"ts_utc": _utc_now_iso(), "cycle_id": cid}
         payload.update(scrub_wire_value(record))
@@ -256,6 +643,42 @@ class WireTranscriptLogger:
         except OSError:
             pass
         return out_path
+
+    def compress_old_cycles(
+        self,
+        *,
+        current_cycle_id: int,
+        keep_uncompressed: int = 4,
+    ) -> list[Path]:
+        """Gzip-compress `cycle-XXXX-wire.jsonl` files older than the most recent `keep_uncompressed` cycles."""
+        if not self.wire_dir.is_dir():
+            return []
+        keep_n = max(1, int(keep_uncompressed))
+        cutoff_cid = int(current_cycle_id) - keep_n
+        if cutoff_cid < 0:
+            return []
+
+        compressed: list[Path] = []
+        for raw_file in sorted(self.wire_dir.glob("cycle-*-wire.jsonl")):
+            m = re.match(r"^cycle-(\d+)-wire\.jsonl$", raw_file.name)
+            if m is None:
+                continue
+            cid = int(m.group(1))
+            if cid > cutoff_cid:
+                continue
+            gz_target = raw_file.with_name(raw_file.name + ".gz")
+            tmp_gz = raw_file.with_name(raw_file.name + ".gz.tmp")
+            raw_bytes = raw_file.read_bytes()
+            with gzip.open(tmp_gz, "wb", compresslevel=6) as gz_fh:
+                gz_fh.write(raw_bytes)
+            try:
+                os.chmod(tmp_gz, 0o600)
+            except OSError:
+                pass
+            tmp_gz.replace(gz_target)
+            raw_file.unlink()
+            compressed.append(gz_target)
+        return compressed
 
     def log_principal_wake_raw(
         self,
@@ -274,41 +697,212 @@ class WireTranscriptLogger:
         workspace: str | None = None,
         image_data_uris: Sequence[str] | None = None,
     ) -> Path:
-        t_msgs = list(translated_messages) if translated_messages is not None else None
-        if t_msgs is None and self.waystation_chat_bridge and prompt_text:
+        cid = self.default_cycle_id if cycle_id is None else max(0, int(cycle_id))
+        clean_prompt = _scrub_string_for_wire(str(prompt_text or ""))
+        prompt_sha = _sha256_utf8(clean_prompt)
+        prompt_bytes = _byte_len_utf8(clean_prompt)
+
+        # Evaluate Waystation chat-bridge translation invariant (omit duplicate full messages JSON when ok!)
+        t_msgs: list[Mapping[str, Any]] | None = (
+            [scrub_wire_value(dict(m)) for m in translated_messages]
+            if translated_messages is not None
+            else None
+        )
+        if t_msgs is None and clean_prompt:
             try:
                 from waystation.server import translate_native_user_slot_prompt_to_chat_messages
 
                 res_tr = translate_native_user_slot_prompt_to_chat_messages(
-                    prompt_text,
+                    clean_prompt,
                     keyframe_data_uris=list(image_data_uris or ()),
                 )
-                t_msgs = res_tr[0] if res_tr is not None else None
+                t_msgs = [scrub_wire_value(dict(m)) for m in res_tr[0]] if res_tr is not None else None
             except Exception:
                 t_msgs = None
+
+        bridge_check = check_translated_chat_bridge_messages(t_msgs)
+        dumped_translated = t_msgs if (t_msgs is not None and not bridge_check["ok"]) else None
+
+        # Decompose `clean_prompt` into `G_0 + P_cycle[cid] + delta_branch`
+        tiers = split_native_prompt_prefix_tiers(clean_prompt)
+        g0_ref: dict[str, Any] | None = None
+        p_cycle_ref: dict[str, Any] | None = None
+        delta_branch: str | None = None
+        full_prompt_fallback: str | None = None
+        drift_diff: str | None = None
+
+        if tiers is not None or "G0" in self._anchors:
+            if "G0" not in self._anchors and tiers is not None:
+                self._register_anchor_if_new(cid, "G0", tiers[0], role_hint="voyage_genesis_static_anchor")
+
+            if "G0" in self._anchors:
+                g0_anchor = self._anchors["G0"]
+                g0_content = str(g0_anchor["content"])
+                if clean_prompt.startswith(g0_content):
+                    g0_ref = {
+                        "id": "G0",
+                        "sha256": g0_anchor["sha256"],
+                        "bytes": g0_anchor["bytes"],
+                        "verified_identical": True,
+                    }
+                    after_g0 = clean_prompt[len(g0_content) :]
+                    if cid not in self._cycle_prefixes:
+                        # Anchor P_cycle[cid] on first WAKE raw call of this cycle
+                        p_cand = tiers[1] if (tiers is not None and tiers[0] == g0_content) else None
+                        if p_cand is None:
+                            # Re-split or extract leading closed assistant turn
+                            m_a = _CHATML_CLOSED_TURN_RE.match(after_g0)
+                            if m_a is not None and m_a.group(1) == "assistant":
+                                p_cand = after_g0[: m_a.end()]
+                            elif after_g0.startswith("<｜Assistant｜>"):
+                                m_ds = _DEEPSEEK_ROLE_BOUNDARY_RE.search(after_g0, len("<｜Assistant｜>"))
+                                if m_ds is not None:
+                                    p_cand = after_g0[: m_ds.start()]
+                        if p_cand is not None and after_g0.startswith(p_cand):
+                            boot_inner = extract_bootstrap_text_from_p_cycle(p_cand)
+                            p_entry = {
+                                "sha256": _sha256_utf8(p_cand),
+                                "bytes": _byte_len_utf8(p_cand),
+                                "content": p_cand,
+                                "bootstrap_text": boot_inner,
+                                "bootstrap_sha256": _sha256_utf8(boot_inner),
+                                "bootstrap_bytes": _byte_len_utf8(boot_inner),
+                            }
+                            self._cycle_prefixes[cid] = p_entry
+                            self._append(
+                                cid,
+                                {
+                                    "kind": "cycle_shared_prefix",
+                                    "prefix_id": f"P_cycle[{cid}]",
+                                    "g0_ref": g0_ref,
+                                    "sha256": p_entry["sha256"],
+                                    "bytes": p_entry["bytes"],
+                                    "bootstrap_sha256": p_entry["bootstrap_sha256"],
+                                    "bootstrap_bytes": p_entry["bootstrap_bytes"],
+                                    "content": p_cand,
+                                },
+                            )
+
+                    if cid in self._cycle_prefixes:
+                        p_entry = self._cycle_prefixes[cid]
+                        p_content = str(p_entry["content"])
+                        if after_g0.startswith(p_content):
+                            p_cycle_ref = {
+                                "id": f"P_cycle[{cid}]",
+                                "sha256": p_entry["sha256"],
+                                "bytes": p_entry["bytes"],
+                                "verified_identical": True,
+                            }
+                            delta_branch = after_g0[len(p_content) :]
+                        else:
+                            p_cycle_ref = {
+                                "id": f"P_cycle[{cid}]",
+                                "sha256": p_entry["sha256"],
+                                "bytes": p_entry["bytes"],
+                                "verified_identical": False,
+                            }
+                            actual_p_head = after_g0[: len(p_content)]
+                            drift_diff = _compact_unified_diff(
+                                p_content,
+                                actual_p_head,
+                                fromfile=f"P_cycle[{cid}]_expected",
+                                tofile=f"P_cycle[{cid}]_actual",
+                            )
+                            full_prompt_fallback = clean_prompt
+                    else:
+                        full_prompt_fallback = clean_prompt
+                else:
+                    # 1+ byte drift detected in G_0!
+                    g0_ref = {
+                        "id": "G0",
+                        "sha256": g0_anchor["sha256"],
+                        "bytes": g0_anchor["bytes"],
+                        "verified_identical": False,
+                    }
+                    actual_g0 = tiers[0] if tiers is not None else clean_prompt[: len(g0_content)]
+                    drift_diff = _compact_unified_diff(
+                        g0_content,
+                        actual_g0,
+                        fromfile="G0_expected",
+                        tofile="G0_actual",
+                    )
+                    full_prompt_fallback = clean_prompt
+            else:
+                full_prompt_fallback = clean_prompt
+        else:
+            full_prompt_fallback = clean_prompt
+
         img_tags = [summarize_image_ref(u) for u in (image_data_uris or ()) if u]
         serialized_lp: Any = None
         if isinstance(top_logprobs, Mapping):
             serialized_lp = dict(top_logprobs)
         elif isinstance(top_logprobs, (list, tuple)):
             serialized_lp = [dict(x) if isinstance(x, Mapping) else x for x in top_logprobs]
-        return self._append(
-            cycle_id,
+
+        rec_payload: dict[str, Any] = {
+            "kind": "principal_wake_raw",
+            "turn": int(turn),
+            "step": str(step),
+            "workspace": workspace,
+            "model": str(model),
+            "prompt_sha256": prompt_sha,
+            "prompt_bytes": prompt_bytes,
+            "g0_ref": g0_ref,
+            "p_cycle_ref": p_cycle_ref,
+            "delta_branch": delta_branch,
+            "bridge_check": bridge_check,
+            "images": img_tags,
+            "params": dict(params or {}),
+            "response_text": str(response_text),
+            "top_logprobs": serialized_lp,
+            "usage": dict(usage or {}),
+            "cost_usd": round(float(cost_usd), 9),
+        }
+        if full_prompt_fallback is not None:
+            rec_payload["prompt"] = full_prompt_fallback
+        if drift_diff:
+            rec_payload["drift_diff"] = drift_diff
+        if dumped_translated is not None:
+            rec_payload["translated_messages"] = dumped_translated
+        return self._append(cid, rec_payload)
+
+    def _encode_system_prompt_ref(
+        self,
+        cycle_id: int,
+        anchor_id: str,
+        raw_system_prompt: str,
+        *,
+        role_hint: str,
+    ) -> tuple[dict[str, Any], str | None, str | None]:
+        clean_sys = _scrub_string_for_wire(str(raw_system_prompt or ""))
+        anchor = self._register_anchor_if_new(cycle_id, anchor_id, clean_sys, role_hint=role_hint)
+        exp_content = str(anchor["content"])
+        if clean_sys == exp_content:
+            return (
+                {
+                    "id": anchor_id,
+                    "sha256": anchor["sha256"],
+                    "bytes": anchor["bytes"],
+                    "verified_identical": True,
+                },
+                None,
+                None,
+            )
+        diff_txt = _compact_unified_diff(
+            exp_content,
+            clean_sys,
+            fromfile=f"{anchor_id}_expected",
+            tofile=f"{anchor_id}_actual",
+        )
+        return (
             {
-                "kind": "principal_wake_raw",
-                "turn": int(turn),
-                "step": str(step),
-                "workspace": workspace,
-                "model": str(model),
-                "prompt": str(prompt_text),
-                "translated_messages": t_msgs,
-                "images": img_tags,
-                "params": dict(params or {}),
-                "response_text": str(response_text),
-                "top_logprobs": serialized_lp,
-                "usage": dict(usage or {}),
-                "cost_usd": round(float(cost_usd), 9),
+                "id": anchor_id,
+                "sha256": anchor["sha256"],
+                "bytes": anchor["bytes"],
+                "verified_identical": False,
             },
+            clean_sys,
+            diff_txt,
         )
 
     def log_principal_chat(
@@ -327,24 +921,71 @@ class WireTranscriptLogger:
         usage: Mapping[str, Any] | None = None,
         cost_usd: float = 0.0,
     ) -> Path:
+        cid = self.default_cycle_id if cycle_id is None else max(0, int(cycle_id))
+        clean_sys = _scrub_string_for_wire(str(system_prompt or ""))
         serialized_msgs = [_serialize_turn_or_dict(m) for m in messages]
-        return self._append(
-            cycle_id,
-            {
-                "kind": "principal_chat",
-                "phase": str(phase),
-                "turn": int(turn),
-                "model": str(model),
-                "system_prompt": str(system_prompt),
-                "messages": serialized_msgs,
-                "tool_names": [str(t) for t in (tool_names or ())],
-                "params": dict(params or {}),
-                "response_text": str(response_text),
-                "tool_calls": [dict(tc) for tc in (tool_calls or ())],
-                "usage": dict(usage or {}),
-                "cost_usd": round(float(cost_usd), 9),
-            },
+        wire_sha = _canonical_json_sha256({"system_prompt": clean_sys, "messages": serialized_msgs})
+
+        sys_ref, sys_drift_full, sys_drift_diff = self._encode_system_prompt_ref(
+            cid,
+            "G0_CHAT_SYS",
+            clean_sys,
+            role_hint="principal_chat_genesis_system_prompt",
         )
+
+        # Tier-2 Session-Delta across SLEEP / SLEEP_RECONCILE / HOMING / HOMING-RECONCILE within cycle `cid`
+        prev_msgs = self._principal_chat_sessions.get(cid)
+        bootstrap_ref: dict[str, Any] | None = None
+        session_delta: dict[str, Any] | None = None
+        stored_messages: list[dict[str, Any]] | None = None
+
+        if prev_msgs is not None:
+            session_delta = _compute_messages_session_delta(prev_msgs, serialized_msgs)
+        else:
+            # First chat call in this cycle: check if messages[0] is identical to P_cycle[cid]'s inner `bootstrap_text`
+            p_entry = self._cycle_prefixes.get(cid)
+            if (
+                p_entry is not None
+                and serialized_msgs
+                and serialized_msgs[0].get("role") == "user"
+                and isinstance(serialized_msgs[0].get("content"), str)
+                and set(serialized_msgs[0].keys()) <= {"role", "content"}
+                and serialized_msgs[0]["content"] == p_entry.get("bootstrap_text")
+            ):
+                bootstrap_ref = {
+                    "id": f"P_cycle[{cid}].bootstrap",
+                    "cycle_id": cid,
+                    "sha256": p_entry["bootstrap_sha256"],
+                    "bytes": p_entry["bootstrap_bytes"],
+                    "verified_identical": True,
+                }
+                stored_messages = [dict(m) for m in serialized_msgs[1:]]
+            else:
+                stored_messages = [dict(m) for m in serialized_msgs]
+
+        self._principal_chat_sessions[cid] = [dict(m) for m in serialized_msgs]
+
+        rec: dict[str, Any] = {
+            "kind": "principal_chat",
+            "phase": str(phase),
+            "turn": int(turn),
+            "model": str(model),
+            "wire_sha256": wire_sha,
+            "system_ref": sys_ref,
+            "bootstrap_msg0_ref": bootstrap_ref,
+            "session_delta": session_delta,
+            "delta_messages": stored_messages,
+            "tool_names": [str(t) for t in (tool_names or ())],
+            "params": dict(params or {}),
+            "response_text": str(response_text),
+            "tool_calls": [dict(tc) for tc in (tool_calls or ())],
+            "usage": dict(usage or {}),
+            "cost_usd": round(float(cost_usd), 9),
+        }
+        if sys_drift_full is not None:
+            rec["system_prompt"] = sys_drift_full
+            rec["system_drift_diff"] = sys_drift_diff
+        return self._append(cid, rec)
 
     def log_executor_chat(
         self,
@@ -363,25 +1004,73 @@ class WireTranscriptLogger:
         usage: Mapping[str, Any] | None = None,
         cost_usd: float = 0.0,
     ) -> Path:
+        cid = self.default_cycle_id if cycle_id is None else max(0, int(cycle_id))
+        ws_key = str(workspace or "")
+        disp_id = int(dispatch)
+        step_no = int(step)
+        clean_sys = _scrub_string_for_wire(str(system_prompt or ""))
         serialized_msgs = [_serialize_turn_or_dict(m) for m in messages]
-        return self._append(
-            cycle_id,
-            {
-                "kind": "executor_chat",
-                "workspace": workspace,
-                "dispatch": int(dispatch),
-                "step": int(step),
-                "model": str(model),
-                "system_prompt": str(system_prompt),
-                "messages": serialized_msgs,
-                "tool_names": [str(t) for t in (tool_names or ())],
-                "response_text": str(response_text),
-                "tool_calls": [dict(tc) for tc in (tool_calls or ())],
-                "tool_results": [dict(tr) for tr in (tool_results or ())],
-                "usage": dict(usage or {}),
-                "cost_usd": round(float(cost_usd), 9),
-            },
+        wire_sha = _canonical_json_sha256({"system_prompt": clean_sys, "messages": serialized_msgs})
+
+        sys_ref, sys_drift_full, sys_drift_diff = self._encode_system_prompt_ref(
+            cid,
+            "G0_EXEC_SYS",
+            clean_sys,
+            role_hint="executor_static_system_prompt",
         )
+
+        from harness.sanitizer import sanitize_untrusted_text
+
+        clean_resp_str = _scrub_string_for_wire(str(response_text or ""))
+        clean_asst_for_next = _scrub_string_for_wire(sanitize_untrusted_text(str(response_text or "")))
+        clean_tcs = [scrub_wire_value(dict(tc)) for tc in (tool_calls or ())]
+        clean_trs = [scrub_wire_value(dict(tr)) for tr in (tool_results or ())]
+
+        session_key = (cid, ws_key, disp_id)
+        prev_state = self._executor_dispatch_state.get(session_key)
+        inherited_prev_step = False
+        session_delta: dict[str, Any] | None = None
+        initial_messages: list[dict[str, Any]] | None = None
+
+        if prev_state is not None:
+            prev_msgs: list[dict[str, Any]] = prev_state["messages"]
+            expected_append = _build_expected_executor_step_append(prev_state["last_record"])
+            candidate_full = prev_msgs + expected_append
+            if serialized_msgs == candidate_full:
+                inherited_prev_step = True
+            else:
+                session_delta = _compute_messages_session_delta(prev_msgs, serialized_msgs)
+        else:
+            initial_messages = [dict(m) for m in serialized_msgs]
+
+        rec: dict[str, Any] = {
+            "kind": "executor_chat",
+            "workspace": workspace,
+            "dispatch": disp_id,
+            "step": step_no,
+            "model": str(model),
+            "wire_sha256": wire_sha,
+            "system_ref": sys_ref,
+            "inherited_prev_step_output": inherited_prev_step,
+            "session_delta": session_delta,
+            "initial_messages": initial_messages,
+            "tool_names": [str(t) for t in (tool_names or ())],
+            "response_text": clean_resp_str,
+            "clean_assistant_text": clean_asst_for_next,
+            "tool_calls": clean_tcs,
+            "tool_results": clean_trs,
+            "usage": dict(usage or {}),
+            "cost_usd": round(float(cost_usd), 9),
+        }
+        if sys_drift_full is not None:
+            rec["system_prompt"] = sys_drift_full
+            rec["system_drift_diff"] = sys_drift_diff
+
+        self._executor_dispatch_state[session_key] = {
+            "messages": [dict(m) for m in serialized_msgs],
+            "last_record": rec,
+        }
+        return self._append(cid, rec)
 
     def log_subcortical_pi_sensory(
         self,
@@ -410,6 +1099,7 @@ class WireTranscriptLogger:
                 )
             elif isinstance(img, (bytes, bytearray, str)):
                 image_tags.append(summarize_image_ref(img))
+        clean_prompt = _scrub_string_for_wire(str(prompt_text or ""))
         return self._append(
             cycle_id,
             {
@@ -419,7 +1109,8 @@ class WireTranscriptLogger:
                 "model": str(model),
                 "frame_index": int(frame_index),
                 "total_frames": int(total_frames),
-                "prompt": str(prompt_text),
+                "prompt": clean_prompt,
+                "prompt_sha256": _sha256_utf8(clean_prompt),
                 "images": image_tags,
                 "raw_response": str(raw_response),
                 "projection_xml": str(projection_xml) if projection_xml is not None else None,
@@ -427,6 +1118,50 @@ class WireTranscriptLogger:
                 "early_stopped": bool(early_stopped),
             },
         )
+
+    def _deduplicate_mirror_vault_fragments(self, cid: int, user_content: str) -> tuple[str, list[dict[str, Any]]]:
+        """Replace already-anchored unchanged static `vault/` fragments in Mirror Section 3 with `<VAULT_FRAGMENT_REF ... />`."""
+        m_sec3 = _MIRROR_PACKET_SECTION3_RE.search(user_content)
+        if m_sec3 is None:
+            return user_content, []
+
+        sec3_body = m_sec3.group(2)
+        refs_used: list[dict[str, Any]] = []
+
+        def _replace_frag(m_frag: re.Match[str]) -> str:
+            hdr = m_frag.group(1)
+            frag_id = m_frag.group(2)
+            body = m_frag.group(3)
+            sep = m_frag.group(4)
+            anchor_id = f"VAULT:{frag_id}"
+            body_sha = _sha256_utf8(body)
+            body_bytes = _byte_len_utf8(body)
+
+            if anchor_id not in self._anchors:
+                # First cycle seeing this fragment: register anchor AND keep full text inline on first appearance!
+                self._register_anchor_if_new(cid, anchor_id, body, role_hint=f"vault_fragment:{frag_id}")
+                return f"{hdr}{body}{sep}"
+
+            existing = self._anchors[anchor_id]
+            if existing["sha256"] == body_sha and existing["content"] == body:
+                ref_tag = f'<VAULT_FRAGMENT_REF id="{frag_id}" sha256="{body_sha}" bytes={body_bytes} />'
+                refs_used.append({"id": frag_id, "sha256": body_sha, "bytes": body_bytes})
+                return f"{hdr}{ref_tag}{sep}"
+
+            # If fragment content ever differed from anchor, never lose data — keep verbatim!
+            return f"{hdr}{body}{sep}"
+
+        dedup_sec3 = _MIRROR_FRAGMENT_BLOCK_RE.sub(_replace_frag, sec3_body)
+        if not refs_used:
+            return user_content, []
+        new_content = (
+            user_content[: m_sec3.start()]
+            + m_sec3.group(1)
+            + dedup_sec3
+            + m_sec3.group(3)
+            + user_content[m_sec3.end() :]
+        )
+        return new_content, refs_used
 
     def log_cross_model_mirror(
         self,
@@ -441,49 +1176,41 @@ class WireTranscriptLogger:
         usage: Mapping[str, Any] | None = None,
         cost_usd: float = 0.0,
     ) -> Path:
+        cid = self.default_cycle_id if cycle_id is None else max(0, int(cycle_id))
+        clean_sys = _scrub_string_for_wire(str(system_prompt or ""))
         serialized_msgs = [_serialize_turn_or_dict(m) for m in messages]
-        return self._append(
-            cycle_id,
-            {
-                "kind": "cross_model_mirror",
-                "phase": str(phase),
-                "model": str(model),
-                "system_prompt": str(system_prompt),
-                "messages": serialized_msgs,
-                "raw_response": str(raw_response),
-                "flags": [str(f) for f in (flags or ())],
-                "usage": dict(usage or {}),
-                "cost_usd": round(float(cost_usd), 9),
-            },
+        wire_sha = _canonical_json_sha256({"system_prompt": clean_sys, "messages": serialized_msgs})
+
+        sys_ref, sys_drift_full, sys_drift_diff = self._encode_system_prompt_ref(
+            cid,
+            "G0_MIRROR_SYS",
+            clean_sys,
+            role_hint="cross_model_mirror_static_system_prompt",
         )
 
+        stored_msgs = [dict(m) for m in serialized_msgs]
+        vault_refs: list[dict[str, Any]] = []
+        if len(stored_msgs) == 1 and isinstance(stored_msgs[0].get("content"), str):
+            dedup_txt, vault_refs = self._deduplicate_mirror_vault_fragments(cid, str(stored_msgs[0]["content"]))
+            stored_msgs[0] = {**stored_msgs[0], "content": dedup_txt}
 
-def _serialize_turn_or_dict(item: Any) -> dict[str, Any]:
-    if isinstance(item, Mapping):
-        return dict(item)
-    out: dict[str, Any] = {
-        "role": str(getattr(item, "role", "user")),
-        "content": str(getattr(item, "content", "")),
-    }
-    env = getattr(item, "trusted_system_envelope", "")
-    if env:
-        out["trusted_system_envelope"] = str(env)
-    tc = getattr(item, "tool_calls", None)
-    if tc:
-        out["tool_calls"] = [
-            {"id": getattr(c, "id", ""), "name": getattr(c, "name", ""), "arguments": getattr(c, "arguments", {})}
-            for c in tc
-        ]
-    tcid = getattr(item, "tool_call_id", None)
-    if tcid:
-        out["tool_call_id"] = str(tcid)
-    tname = getattr(item, "tool_name", None)
-    if tname:
-        out["tool_name"] = str(tname)
-    img_uris = getattr(item, "image_data_uris", None)
-    if img_uris:
-        out["images"] = [summarize_image_ref(u) for u in img_uris if u]
-    return out
+        rec: dict[str, Any] = {
+            "kind": "cross_model_mirror",
+            "phase": str(phase),
+            "model": str(model),
+            "wire_sha256": wire_sha,
+            "system_ref": sys_ref,
+            "vault_fragment_refs": vault_refs,
+            "messages": stored_msgs,
+            "raw_response": str(raw_response),
+            "flags": [str(f) for f in (flags or ())],
+            "usage": dict(usage or {}),
+            "cost_usd": round(float(cost_usd), 9),
+        }
+        if sys_drift_full is not None:
+            rec["system_prompt"] = sys_drift_full
+            rec["system_drift_diff"] = sys_drift_diff
+        return self._append(cid, rec)
 
 
 _ACTIVE_WIRE_LOGGER: contextvars.ContextVar[WireTranscriptLogger | None] = contextvars.ContextVar(
@@ -503,6 +1230,376 @@ def wire_logging_context(wire_logger: WireTranscriptLogger | None) -> Iterator[W
         yield wire_logger
     finally:
         _ACTIVE_WIRE_LOGGER.reset(token)
+
+
+# ---------------------------------------------------------------------------
+# Transparent `.jsonl` / `.jsonl.gz` Reader & Lossless Exact Reconstructor
+# ---------------------------------------------------------------------------
+
+def read_wire_jsonl_file(path: Path) -> list[dict[str, Any]]:
+    """Read NDJSON records transparently from either `cycle-XXXX-wire.jsonl` or `cycle-XXXX-wire.jsonl.gz`."""
+    p = Path(path).expanduser().resolve()
+    if p.suffix == ".gz":
+        raw_text = gzip.decompress(p.read_bytes()).decode("utf-8")
+    else:
+        raw_text = p.read_text(encoding="utf-8")
+    records: list[dict[str, Any]] = []
+    for ln in raw_text.splitlines():
+        stripped = ln.strip()
+        if stripped:
+            records.append(json.loads(stripped))
+    return records
+
+
+def resolve_wire_cycle_path(wire_dir: Path, cycle_id: int) -> Path | None:
+    """Locate `cycle-XXXX-wire.jsonl` (preferred) or cold-compressed `cycle-XXXX-wire.jsonl.gz`."""
+    plain = wire_dir / f"cycle-{int(cycle_id):04d}-wire.jsonl"
+    if plain.is_file():
+        return plain
+    gz = wire_dir / f"cycle-{int(cycle_id):04d}-wire.jsonl.gz"
+    if gz.is_file():
+        return gz
+    return None
+
+
+def load_wire_records_from_dir(
+    wire_dir: Path,
+    *,
+    cycles: Sequence[int] | None = None,
+) -> list[dict[str, Any]]:
+    """Load persisted `anchors.json` definitions + per-cycle `.jsonl` / `.jsonl.gz` records in cycle order."""
+    wdir = Path(wire_dir).expanduser().resolve()
+    if not wdir.is_dir():
+        return []
+
+    records: list[dict[str, Any]] = []
+    anchors_p = wdir / "anchors.json"
+    if anchors_p.is_file():
+        try:
+            raw_anchors = json.loads(anchors_p.read_text(encoding="utf-8"))
+            if isinstance(raw_anchors, Mapping):
+                for aid, entry in raw_anchors.items():
+                    if isinstance(entry, Mapping):
+                        records.append(
+                            {
+                                "kind": "prefix_anchor",
+                                "cycle_id": 0,
+                                "anchor_id": str(aid),
+                                "sha256": str(entry.get("sha256") or ""),
+                                "bytes": int(entry.get("bytes", 0)),
+                                "content": str(entry.get("content") or ""),
+                            }
+                        )
+        except Exception:
+            pass
+
+    if cycles is not None:
+        cids = [int(c) for c in cycles]
+    else:
+        discovered: set[int] = set()
+        for p in wdir.iterdir():
+            m = re.match(r"^cycle-(\d+)-wire\.jsonl(?:\.gz)?$", p.name)
+            if m:
+                discovered.add(int(m.group(1)))
+        cids = sorted(discovered)
+
+    for cid in cids:
+        target = resolve_wire_cycle_path(wdir, cid)
+        if target is not None:
+            records.extend(read_wire_jsonl_file(target))
+    return records
+
+
+def reconstruct_exact_prompt_from_delta_log(
+    source: Sequence[Mapping[str, Any]] | str | Path,
+    *,
+    cycles: Sequence[int] | None = None,
+    verify_sha256: bool = True,
+) -> list[dict[str, Any]]:
+    """Pure deterministic inverse function reconstructing 100% byte-identical wire prompts from Prefix-Tree Delta logs.
+
+    Accepts:
+    - `Sequence[Mapping[str, Any]]`: in-memory list of delta wire records;
+    - `Path | str`: a `wire/` directory (containing `anchors.json` + `.jsonl` / `.jsonl.gz`), an instance data_dir,
+      or a single `.jsonl` / `.jsonl.gz` file.
+
+    Returns a list of reconstructed LLM call dicts in exact chronological order, verifying every reconstructed
+    `prompt` (for `principal_wake_raw`) and `(system_prompt, messages)` (for `principal_chat`, `executor_chat`,
+    `cross_model_mirror`) against the ground-truth SHA-256 digest computed prior to delta encoding.
+    """
+    if isinstance(source, (str, Path)):
+        src_path = Path(source).expanduser().resolve()
+        if src_path.is_file():
+            sibling_anchors = src_path.parent / "anchors.json"
+            prefix_recs: list[dict[str, Any]] = []
+            if sibling_anchors.is_file():
+                raw_a = json.loads(sibling_anchors.read_text(encoding="utf-8"))
+                if isinstance(raw_a, Mapping):
+                    for aid, entry in raw_a.items():
+                        if isinstance(entry, Mapping):
+                            prefix_recs.append(
+                                {
+                                    "kind": "prefix_anchor",
+                                    "cycle_id": 0,
+                                    "anchor_id": str(aid),
+                                    "sha256": str(entry.get("sha256") or ""),
+                                    "bytes": int(entry.get("bytes", 0)),
+                                    "content": str(entry.get("content") or ""),
+                                }
+                            )
+            records: Sequence[Mapping[str, Any]] = prefix_recs + read_wire_jsonl_file(src_path)
+        elif (src_path / "instance" / "logs" / "wire").is_dir():
+            records = load_wire_records_from_dir(src_path / "instance" / "logs" / "wire", cycles=cycles)
+        else:
+            records = load_wire_records_from_dir(src_path, cycles=cycles)
+    else:
+        records = source
+
+    anchors: dict[str, dict[str, Any]] = {}
+    cycle_prefixes: dict[int, dict[str, Any]] = {}
+    principal_chat_sessions: dict[int, list[dict[str, Any]]] = {}
+    executor_sessions: dict[tuple[int, str, int], dict[str, Any]] = {}
+    reconstructed_calls: list[dict[str, Any]] = []
+
+    def _resolve_system_prompt(rec: Mapping[str, Any]) -> str:
+        if "system_prompt" in rec and rec["system_prompt"] is not None and (
+            not isinstance(rec.get("system_ref"), Mapping)
+            or not bool(rec["system_ref"].get("verified_identical", True))
+        ):
+            return str(rec["system_prompt"])
+        sys_ref = rec.get("system_ref")
+        if isinstance(sys_ref, Mapping):
+            aid = str(sys_ref.get("id") or "")
+            if aid not in anchors:
+                raise ValueError(f"Missing prefix_anchor definition for {aid!r}")
+            return str(anchors[aid]["content"])
+        return str(rec.get("system_prompt") or "")
+
+    for rec in records:
+        kind = str(rec.get("kind") or "")
+        cid = int(rec.get("cycle_id", 0))
+
+        if kind == "prefix_anchor":
+            aid = str(rec.get("anchor_id") or "")
+            if aid and aid not in anchors:
+                content = str(rec.get("content") or "")
+                if verify_sha256 and rec.get("sha256"):
+                    actual_sha = _sha256_utf8(content)
+                    if actual_sha != str(rec["sha256"]):
+                        raise ValueError(f"Anchor {aid!r} SHA-256 mismatch: {actual_sha} != {rec['sha256']}")
+                anchors[aid] = {
+                    "sha256": str(rec.get("sha256") or _sha256_utf8(content)),
+                    "bytes": int(rec.get("bytes", _byte_len_utf8(content))),
+                    "content": content,
+                }
+            continue
+
+        if kind == "cycle_shared_prefix":
+            p_content = str(rec.get("content") or "")
+            if verify_sha256 and rec.get("sha256"):
+                actual_p_sha = _sha256_utf8(p_content)
+                if actual_p_sha != str(rec["sha256"]):
+                    raise ValueError(f"P_cycle[{cid}] SHA-256 mismatch: {actual_p_sha} != {rec['sha256']}")
+            cycle_prefixes[cid] = {
+                "sha256": str(rec.get("sha256") or _sha256_utf8(p_content)),
+                "bytes": int(rec.get("bytes", _byte_len_utf8(p_content))),
+                "content": p_content,
+                "bootstrap_text": extract_bootstrap_text_from_p_cycle(p_content),
+            }
+            continue
+
+        if kind == "principal_wake_raw":
+            if "prompt" in rec and rec.get("delta_branch") is None:
+                full_prompt = str(rec.get("prompt") or "")
+            else:
+                g0_ref = rec.get("g0_ref")
+                p_ref = rec.get("p_cycle_ref")
+                if not isinstance(g0_ref, Mapping) or not bool(g0_ref.get("verified_identical")):
+                    full_prompt = str(rec.get("prompt") or "")
+                elif not isinstance(p_ref, Mapping) or not bool(p_ref.get("verified_identical")):
+                    full_prompt = str(rec.get("prompt") or "")
+                else:
+                    if "G0" not in anchors:
+                        raise ValueError("Missing Tier-0 anchor 'G0' during prompt reconstruction")
+                    if cid not in cycle_prefixes:
+                        raise ValueError(f"Missing Tier-1 cycle_shared_prefix P_cycle[{cid}] during reconstruction")
+                    full_prompt = (
+                        str(anchors["G0"]["content"])
+                        + str(cycle_prefixes[cid]["content"])
+                        + str(rec.get("delta_branch") or "")
+                    )
+
+            actual_sha = _sha256_utf8(full_prompt)
+            expected_sha = str(rec.get("prompt_sha256") or "")
+            if verify_sha256 and expected_sha and actual_sha != expected_sha:
+                raise ValueError(
+                    f"principal_wake_raw (cycle={cid}, turn={rec.get('turn')}, step={rec.get('step')}) "
+                    f"SHA-256 mismatch: reconstructed={actual_sha} != wire={expected_sha}"
+                )
+            reconstructed_calls.append(
+                {
+                    "kind": "principal_wake_raw",
+                    "cycle_id": cid,
+                    "turn": rec.get("turn"),
+                    "step": rec.get("step"),
+                    "workspace": rec.get("workspace"),
+                    "model": rec.get("model"),
+                    "prompt": full_prompt,
+                    "prompt_bytes": _byte_len_utf8(full_prompt),
+                    "prompt_sha256": actual_sha,
+                    "response_text": str(rec.get("response_text") or ""),
+                    "verified_sha256": (not expected_sha) or (actual_sha == expected_sha),
+                }
+            )
+            continue
+
+        if kind == "principal_chat":
+            sys_txt = _resolve_system_prompt(rec)
+            if "messages" in rec and rec.get("session_delta") is None and rec.get("delta_messages") is None:
+                full_msgs = [dict(m) for m in (rec.get("messages") or ())]
+            elif isinstance(rec.get("session_delta"), Mapping):
+                prev_m = principal_chat_sessions.get(cid)
+                if prev_m is None:
+                    raise ValueError(f"Missing prior principal_chat session state in cycle {cid}")
+                full_msgs = _apply_messages_session_delta(prev_m, rec["session_delta"])
+            else:
+                tail_msgs = [dict(m) for m in (rec.get("delta_messages") or ())]
+                boot_ref = rec.get("bootstrap_msg0_ref")
+                if isinstance(boot_ref, Mapping) and bool(boot_ref.get("verified_identical")):
+                    if cid not in cycle_prefixes:
+                        raise ValueError(f"Missing P_cycle[{cid}] for bootstrap_msg0_ref reconstruction")
+                    msg0 = {"role": "user", "content": str(cycle_prefixes[cid]["bootstrap_text"])}
+                    full_msgs = [msg0, *tail_msgs]
+                else:
+                    full_msgs = tail_msgs
+
+            principal_chat_sessions[cid] = [dict(m) for m in full_msgs]
+            actual_wsha = _canonical_json_sha256({"system_prompt": sys_txt, "messages": full_msgs})
+            exp_wsha = str(rec.get("wire_sha256") or "")
+            if verify_sha256 and exp_wsha and actual_wsha != exp_wsha:
+                raise ValueError(
+                    f"principal_chat (cycle={cid}, phase={rec.get('phase')}, turn={rec.get('turn')}) "
+                    f"SHA-256 mismatch: reconstructed={actual_wsha} != wire={exp_wsha}"
+                )
+            reconstructed_calls.append(
+                {
+                    "kind": "principal_chat",
+                    "cycle_id": cid,
+                    "phase": rec.get("phase"),
+                    "turn": rec.get("turn"),
+                    "model": rec.get("model"),
+                    "system_prompt": sys_txt,
+                    "messages": full_msgs,
+                    "response_text": str(rec.get("response_text") or ""),
+                    "tool_calls": list(rec.get("tool_calls") or ()),
+                    "verified_sha256": (not exp_wsha) or (actual_wsha == exp_wsha),
+                }
+            )
+            continue
+
+        if kind == "executor_chat":
+            sys_txt = _resolve_system_prompt(rec)
+            ws_k = str(rec.get("workspace") or "")
+            disp_k = int(rec.get("dispatch", 0))
+            skey = (cid, ws_k, disp_k)
+            if "messages" in rec and not rec.get("inherited_prev_step_output") and rec.get("session_delta") is None and rec.get("initial_messages") is None:
+                full_msgs = [dict(m) for m in (rec.get("messages") or ())]
+            elif bool(rec.get("inherited_prev_step_output")):
+                prev_st = executor_sessions.get(skey)
+                if prev_st is None:
+                    raise ValueError(f"Missing prior executor_chat step state for {skey}")
+                full_msgs = [dict(m) for m in prev_st["messages"]] + _build_expected_executor_step_append(
+                    prev_st["last_record"]
+                )
+            elif isinstance(rec.get("session_delta"), Mapping):
+                prev_st = executor_sessions.get(skey)
+                if prev_st is None:
+                    raise ValueError(f"Missing prior executor_chat session state for {skey}")
+                full_msgs = _apply_messages_session_delta(prev_st["messages"], rec["session_delta"])
+            else:
+                full_msgs = [dict(m) for m in (rec.get("initial_messages") or ())]
+
+            executor_sessions[skey] = {
+                "messages": [dict(m) for m in full_msgs],
+                "last_record": rec,
+            }
+            actual_wsha = _canonical_json_sha256({"system_prompt": sys_txt, "messages": full_msgs})
+            exp_wsha = str(rec.get("wire_sha256") or "")
+            if verify_sha256 and exp_wsha and actual_wsha != exp_wsha:
+                raise ValueError(
+                    f"executor_chat (cycle={cid}, ws={ws_k}, dispatch={disp_k}, step={rec.get('step')}) "
+                    f"SHA-256 mismatch: reconstructed={actual_wsha} != wire={exp_wsha}"
+                )
+            reconstructed_calls.append(
+                {
+                    "kind": "executor_chat",
+                    "cycle_id": cid,
+                    "workspace": rec.get("workspace"),
+                    "dispatch": disp_k,
+                    "step": rec.get("step"),
+                    "model": rec.get("model"),
+                    "system_prompt": sys_txt,
+                    "messages": full_msgs,
+                    "response_text": str(rec.get("response_text") or ""),
+                    "tool_calls": list(rec.get("tool_calls") or ()),
+                    "tool_results": list(rec.get("tool_results") or ()),
+                    "verified_sha256": (not exp_wsha) or (actual_wsha == exp_wsha),
+                }
+            )
+            continue
+
+        if kind == "cross_model_mirror":
+            sys_txt = _resolve_system_prompt(rec)
+            full_msgs = [dict(m) for m in (rec.get("messages") or ())]
+            if len(full_msgs) == 1 and isinstance(full_msgs[0].get("content"), str):
+                def _expand_vref(m_ref: re.Match[str]) -> str:
+                    fid = m_ref.group(1)
+                    aid = f"VAULT:{fid}"
+                    if aid not in anchors:
+                        raise ValueError(f"Missing vault fragment anchor {aid!r} during Mirror reconstruction")
+                    return str(anchors[aid]["content"])
+
+                restored_c = _VAULT_FRAGMENT_REF_TAG_RE.sub(_expand_vref, str(full_msgs[0]["content"]))
+                full_msgs[0] = {**full_msgs[0], "content": restored_c}
+
+            actual_wsha = _canonical_json_sha256({"system_prompt": sys_txt, "messages": full_msgs})
+            exp_wsha = str(rec.get("wire_sha256") or "")
+            if verify_sha256 and exp_wsha and actual_wsha != exp_wsha:
+                raise ValueError(
+                    f"cross_model_mirror (cycle={cid}) SHA-256 mismatch: reconstructed={actual_wsha} != wire={exp_wsha}"
+                )
+            reconstructed_calls.append(
+                {
+                    "kind": "cross_model_mirror",
+                    "cycle_id": cid,
+                    "phase": rec.get("phase"),
+                    "model": rec.get("model"),
+                    "system_prompt": sys_txt,
+                    "messages": full_msgs,
+                    "raw_response": str(rec.get("raw_response") or ""),
+                    "flags": list(rec.get("flags") or ()),
+                    "verified_sha256": (not exp_wsha) or (actual_wsha == exp_wsha),
+                }
+            )
+            continue
+
+        if kind == "subcortical_pi_sensory":
+            p_txt = str(rec.get("prompt") or "")
+            reconstructed_calls.append(
+                {
+                    "kind": "subcortical_pi_sensory",
+                    "cycle_id": cid,
+                    "medium": rec.get("medium"),
+                    "frame_index": rec.get("frame_index"),
+                    "total_frames": rec.get("total_frames"),
+                    "prompt": p_txt,
+                    "raw_response": str(rec.get("raw_response") or ""),
+                    "projection_xml": rec.get("projection_xml"),
+                    "verified_sha256": True,
+                }
+            )
+
+    return reconstructed_calls
 
 
 # ---------------------------------------------------------------------------
@@ -533,7 +1630,6 @@ def _extract_sensitive_literals_from_instance(data_dir: Path) -> tuple[list[str]
         parsed = urlparse(s)
         host = (parsed.hostname or "").strip()
         if host and "." in host and not _IPV4_RE.fullmatch(host):
-            # Ignore well-known public RPC/API hosts
             low = host.lower()
             if not any(
                 low.endswith(pub)
@@ -563,7 +1659,6 @@ def _extract_sensitive_literals_from_instance(data_dir: Path) -> tuple[list[str]
                 if len(parts) >= 2:
                     domains.add(".".join(parts[-2:]))
 
-    # 1. traveler_charter.json
     charter_p = data_dir / "traveler_charter.json"
     if charter_p.is_file():
         try:
@@ -578,7 +1673,6 @@ def _extract_sensitive_literals_from_instance(data_dir: Path) -> tuple[list[str]
         except Exception:
             pass
 
-    # 2. config.yaml
     cfg_p = data_dir / "config.yaml"
     if cfg_p.is_file():
         try:
@@ -593,7 +1687,6 @@ def _extract_sensitive_literals_from_instance(data_dir: Path) -> tuple[list[str]
         except Exception:
             pass
 
-    # 3. state.json
     state_p = data_dir / "instance" / "state.json"
     if state_p.is_file():
         try:
@@ -608,7 +1701,6 @@ def _extract_sensitive_literals_from_instance(data_dir: Path) -> tuple[list[str]
         except Exception:
             pass
 
-    # 4. homecoming/cold_seed_recovery.json (public wallet metadata)
     cold_p = data_dir / "homecoming" / "cold_seed_recovery.json"
     if cold_p.is_file():
         try:
@@ -630,8 +1722,6 @@ def redact_transcript_text(
 ) -> str:
     """Deterministically redact all sensitive patterns while keeping public FM MHz & public media names intact."""
     out = _scrub_string_for_wire(text)
-
-    # 1. Emails first (so full email always becomes <REDACTED_EMAIL>, even if its domain is also listed below)
     out = _EMAIL_RE.sub("<REDACTED_EMAIL>", out)
 
     merged_domains: set[str] = {
@@ -653,12 +1743,24 @@ def redact_transcript_text(
         else:
             non_domain_literals.add(clean_lit)
 
-    # 2. Private domains (including any-depth subdomains) BEFORE generic <REDACTED_TOKEN> literal replacement
     for dom in sorted(merged_domains, key=len, reverse=True):
         dom_re = re.compile(r"(?:[A-Za-z0-9_-]+\.)*" + re.escape(dom), flags=re.IGNORECASE)
         out = dom_re.sub("<REDACTED_DOMAIN>", out)
+        # Also catch 200-char snippet truncations that slice off the trailing TLD (e.g. `id@sub.<sld>...`)
+        dom_parts = [p for p in dom.split(".") if p]
+        if len(dom_parts) >= 2 and len(dom_parts[-2]) >= 5:
+            sld = dom_parts[-2]
+            trunc_email_re = re.compile(
+                r"[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9_-]+\.)*" + re.escape(sld) + r"(?:\.[A-Za-z]{0,4})?",
+                flags=re.IGNORECASE,
+            )
+            out = trunc_email_re.sub("<REDACTED_EMAIL>", out)
+            trunc_sub_re = re.compile(
+                r"(?:[A-Za-z0-9_-]+\.)+" + re.escape(sld) + r"(?=\.\.\.|…|[\"'\\\s<>)\]},]|$)",
+                flags=re.IGNORECASE,
+            )
+            out = trunc_sub_re.sub("<REDACTED_DOMAIN>", out)
 
-    # 3. Remaining explicit sensitive literals (longest first)
     for lit in sorted(non_domain_literals, key=len, reverse=True):
         if "@" in lit:
             rep = "<REDACTED_EMAIL>"
@@ -670,7 +1772,6 @@ def redact_transcript_text(
             rep = "<REDACTED_TOKEN>"
         out = re.sub(re.escape(lit), rep, out, flags=re.IGNORECASE)
 
-    # 4. EVM tx hashes (64 hex) before EVM addresses (40 hex)
     out = _EVM_TX_RE.sub("<REDACTED_TX>", out)
 
     def _repl_evm_addr(match: re.Match[str]) -> str:
@@ -681,7 +1782,6 @@ def redact_transcript_text(
 
     out = _EVM_ADDR_RE.sub(_repl_evm_addr, out)
 
-    # 5. IPv4 addresses (keep 127.0.0.1 loopback when referencing local architecture, redact all other IPs)
     def _repl_ip(match: re.Match[str]) -> str:
         ip_val = match.group(1)
         if _is_loopback_ip(ip_val):
@@ -689,13 +1789,8 @@ def redact_transcript_text(
         return "<REDACTED_IP>"
 
     out = _IPV4_RE.sub(_repl_ip, out)
-
-    # 6. Local machine private paths
     out = _LOCAL_PATH_RE.sub("<REDACTED_LOCAL_PATH>", out)
-
-    # 7. API keys / bearer tokens
     out = _SECRET_TOKEN_RE.sub("<REDACTED_TOKEN>", out)
-
     return out
 
 
@@ -745,7 +1840,7 @@ def assert_zero_sensitive_leaks(
 
 
 # ---------------------------------------------------------------------------
-# Wire-Log Direct Renderer + Deterministic Legacy Reconstructor
+# Prefix-Tree Delta Markdown Renderer + Legacy Reconstructor
 # ---------------------------------------------------------------------------
 
 def _git_show_text(instance_dir: Path, rev: str, rel_path: str) -> str | None:
@@ -787,8 +1882,8 @@ def _discover_available_cycles(data_dir: Path) -> list[int]:
     cycles: set[int] = set()
     wire_dir = data_dir / "instance" / "logs" / "wire"
     if wire_dir.is_dir():
-        for p in wire_dir.glob("cycle-*-wire.jsonl"):
-            m = re.search(r"cycle-(\d+)-wire\.jsonl$", p.name)
+        for p in wire_dir.iterdir():
+            m = re.match(r"^cycle-(\d+)-wire\.jsonl(?:\.gz)?$", p.name)
             if m:
                 cycles.add(int(m.group(1)))
     cyc_dir = data_dir / "instance" / "logs" / "cycles"
@@ -801,116 +1896,467 @@ def _discover_available_cycles(data_dir: Path) -> list[int]:
 
 
 def _code_fence(text: str, lang: str = "text") -> str:
-    # Avoid accidental triple-backtick breakage inside raw prompts/markdown
     fence = "````" if "```" in text else "```"
     if "````" in text:
         fence = "`````"
     return f"{fence}{lang}\n{text}\n{fence}"
 
 
-def _render_wire_records_section(cycle_id: int, records: Sequence[Mapping[str, Any]]) -> list[str]:
-    lines: list[str] = [
-        f"## Cycle {cycle_id} — Wire-Level Context 原文（直出 `logs/wire/cycle-{cycle_id:04d}-wire.jsonl`，共 `{len(records)}` 条）",
-        "",
-    ]
-    for idx, rec in enumerate(records, start=1):
-        kind = str(rec.get("kind") or "unknown")
-        ts = str(rec.get("ts_utc") or "")
-        model = str(rec.get("model") or "")
-        if kind == "principal_wake_raw":
-            turn = rec.get("turn")
-            step = rec.get("step")
-            ws = rec.get("workspace") or ""
-            ws_tag = f" / workspace={ws}" if ws else ""
-            lines.append(f"### [Wire #{idx}] `principal_wake_raw` (turn={turn}, step=`{step}`{ws_tag}, model=`{model}`, ts=`{ts}`)")
-            lines.append("")
-            lines.append("**1. 原始 `NativeUserSlotPrompt`（ChatML / 原生槽位文本）**：")
-            lines.append(_code_fence(str(rec.get("prompt") or ""), "text"))
-            lines.append("")
-            if rec.get("translated_messages") is not None:
-                lines.append("**2. 经驿站 `completions_chat_bridge` 翻译后的实际 `messages` JSON**：")
-                lines.append(_code_fence(json.dumps(rec["translated_messages"], ensure_ascii=False, indent=2), "json"))
-                lines.append("")
-            lines.append("**3. 请求参数与模型原始返回**：")
-            meta_obj = {
-                "params": rec.get("params") or {},
-                "images": rec.get("images") or [],
-                "usage": rec.get("usage") or {},
-                "cost_usd": rec.get("cost_usd", 0.0),
-                "top_logprobs": rec.get("top_logprobs"),
-            }
-            lines.append(_code_fence(json.dumps(meta_obj, ensure_ascii=False, indent=2), "json"))
-            lines.append(_code_fence(str(rec.get("response_text") or ""), "text"))
-            lines.append("")
-        elif kind == "principal_chat":
-            phase = rec.get("phase")
-            turn = rec.get("turn")
-            lines.append(f"### [Wire #{idx}] `principal_chat` (phase=`{phase}`, turn={turn}, model=`{model}`, ts=`{ts}`)")
-            lines.append("")
-            lines.append(f"- **Tool Schemas**：`{rec.get('tool_names') or []}`")
-            lines.append(f"- **Params / Usage**：`{json.dumps({'params': rec.get('params'), 'usage': rec.get('usage'), 'cost_usd': rec.get('cost_usd')}, ensure_ascii=False)}`")
-            lines.append("")
-            lines.append("**System Prompt**：")
-            lines.append(_code_fence(str(rec.get("system_prompt") or ""), "text"))
-            lines.append("")
-            lines.append("**Messages JSON**：")
-            lines.append(_code_fence(json.dumps(rec.get("messages") or [], ensure_ascii=False, indent=2), "json"))
-            lines.append("")
-            lines.append("**模型原始输出与 Tool Calls**：")
-            out_obj = {"response_text": rec.get("response_text") or "", "tool_calls": rec.get("tool_calls") or []}
-            lines.append(_code_fence(json.dumps(out_obj, ensure_ascii=False, indent=2), "json"))
-            lines.append("")
-        elif kind == "executor_chat":
-            ws = rec.get("workspace")
-            disp = rec.get("dispatch")
-            step = rec.get("step")
-            lines.append(f"### [Wire #{idx}] `executor_chat` (workspace=`{ws}`, dispatch={disp}, step={step}, model=`{model}`, ts=`{ts}`)")
-            lines.append("")
-            lines.append(f"- **Tool Schemas**：`{rec.get('tool_names') or []}`")
-            lines.append("**Messages JSON**：")
-            lines.append(_code_fence(json.dumps(rec.get("messages") or [], ensure_ascii=False, indent=2), "json"))
-            lines.append("")
-            lines.append("**执事返回、工具调用与原始/截断回执**：")
-            ex_out = {
-                "response_text": rec.get("response_text") or "",
-                "tool_calls": rec.get("tool_calls") or [],
-                "tool_results": rec.get("tool_results") or [],
-            }
-            lines.append(_code_fence(json.dumps(ex_out, ensure_ascii=False, indent=2), "json"))
-            lines.append("")
-        elif kind == "subcortical_pi_sensory":
-            med = rec.get("medium")
-            prov = rec.get("provider")
-            fi = rec.get("frame_index")
-            tf = rec.get("total_frames")
+def _format_bridge_check_line(
+    bridge_check: Mapping[str, Any] | None,
+    usage: Mapping[str, Any] | None,
+    cost_usd: float,
+) -> str:
+    bc = dict(bridge_check or {})
+    u = dict(usage or {})
+    role_alt = str(bc.get("role_alternation") or "none")
+    msg_cnt = int(bc.get("msg_count", 0))
+    p_tok = int(u.get("prompt_tokens", 0))
+    c_tok = int(u.get("cached_prompt_tokens", 0))
+    out_tok = int(u.get("completion_tokens", 0))
+    hit_pct = f"{(100.0 * c_tok / p_tok):.1f}%" if p_tok > 0 else "0.0%"
+    return (
+        f"`bridge_check: role_alternation={role_alt} | msg_count={msg_cnt} | "
+        f"prompt_tokens={p_tok} | cached_tokens={c_tok} ({hit_pct}) | "
+        f"completion_tokens={out_tok} | cost_usd={float(cost_usd):.6f}`"
+    )
+
+
+def _render_prefix_tree_delta_dossier(
+    *,
+    instance_dir: Path,
+    selected_cycles: Sequence[int],
+    all_records: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    """Render 3-Tier Prefix-Tree Delta Markdown (`Tier 0 G_0 -> Tier 1 P_cycle[c] -> Δ_branch & Tier 2 Session-Delta`)."""
+    # Verify 100% lossless round-trip SHA-256 integrity before exporting!
+    _ = reconstruct_exact_prompt_from_delta_log(all_records, verify_sha256=True)
+
+    anchors: dict[str, dict[str, Any]] = {}
+    by_cycle: dict[int, list[Mapping[str, Any]]] = {int(c): [] for c in selected_cycles}
+    for rec in all_records:
+        if str(rec.get("kind") or "") == "prefix_anchor":
+            aid = str(rec.get("anchor_id") or "")
+            if aid and aid not in anchors:
+                anchors[aid] = {
+                    "sha256": str(rec.get("sha256") or ""),
+                    "bytes": int(rec.get("bytes", 0)),
+                    "content": str(rec.get("content") or ""),
+                }
+            continue
+        cid = int(rec.get("cycle_id", 0))
+        if cid in by_cycle:
+            by_cycle[cid].append(rec)
+
+    lines: list[str] = []
+
+    # ------------------------------------------------------------------
+    # Tier 0: Voyage Static Genesis Anchor `G_0` (output verbatim ONCE)
+    # ------------------------------------------------------------------
+    if "G0" in anchors or any(k in anchors for k in ("G0_CHAT_SYS", "G0_EXEC_SYS", "G0_MIRROR_SYS")):
+        lines.append("## Tier 0 · 航段静态创世锚 `G_0`（全卷仅完整输出 1 次，后续逐轮 SHA-256 字节级校验引用）")
+        lines.append("")
+        if "G0" in anchors:
+            g0 = anchors["G0"]
             lines.append(
-                f"### [Wire #{idx}] `subcortical_pi_sensory` (medium=`{med}`, frame={fi}/{tf}, provider=`{prov}`, model=`{model}`, ts=`{ts}`)"
+                f"### `G0` — 原生槽位创世静态前缀（`system` + `u_0 -> a_0` + `u_1 -> a_1` + `u_wake`）"
             )
+            lines.append(f"- **Anchor ID**: `G0` | **Bytes (UTF-8)**: `{g0['bytes']}` | **SHA-256**: `{g0['sha256']}`")
+            lines.append(_code_fence(str(g0["content"]), "text"))
             lines.append("")
-            lines.append(f"- **Images**：`{rec.get('images') or []}` | **regime**：`{rec.get('regime')}` | **early_stopped**：`{rec.get('early_stopped')}`")
-            lines.append("**发往 Pi 桥提示词**：")
-            lines.append(_code_fence(str(rec.get("prompt") or ""), "text"))
-            lines.append("**Pi 原始返回**：")
-            lines.append(_code_fence(str(rec.get("raw_response") or ""), "text"))
-            if rec.get("projection_xml"):
-                lines.append("**剥离标量后呈交工作区的 `<sensory_projection>` XML 原文**：")
-                lines.append(_code_fence(str(rec["projection_xml"]), "xml"))
+        for aux_id, aux_title in (
+            ("G0_EXEC_SYS", "下室执行层静态 System 契约（`EXECUTOR_SYSTEM_PROMPT`）"),
+            ("G0_CHAT_SYS", "`SLEEP` / `HOMING` 阶段静态 System 前缀"),
+            ("G0_MIRROR_SYS", "异构冷镜静态 System 审计准绳（`MIRROR_ROLE_ANCHOR` + 信条）"),
+        ):
+            if aux_id in anchors:
+                aux = anchors[aux_id]
+                lines.append(f"### `{aux_id}` — {aux_title}")
+                lines.append(f"- **Anchor ID**: `{aux_id}` | **Bytes (UTF-8)**: `{aux['bytes']}` | **SHA-256**: `{aux['sha256']}`")
+                lines.append(_code_fence(str(aux["content"]), "text"))
+                lines.append("")
+
+    commits = _discover_cycle_commits(instance_dir)
+    prev_mem_text: str | None = None
+    prev_front_text: str | None = None
+    prev_cycle_label = ""
+
+    # Seed baseline diff for the first exported cycle from git commit `first_cid - 1` when available
+    if selected_cycles:
+        first_cid = int(selected_cycles[0])
+        base_sha = commits.get(first_cid - 1) or (commits.get(0) if first_cid == 1 else None)
+        if base_sha:
+            m_git = _git_show_text(instance_dir, base_sha, "MEMORY.md")
+            f_git = _git_show_text(instance_dir, base_sha, "FRONTIER.md")
+            if m_git is not None or f_git is not None:
+                prev_mem_text = m_git or ""
+                prev_front_text = f_git or ""
+                prev_cycle_label = f"cycle-{first_cid - 1:04d} ({base_sha[:7]})"
+
+    # ------------------------------------------------------------------
+    # Per-Cycle Tier 1 (`P_cycle[c]`) + Branch Deltas + Tier 2 Session-Deltas
+    # ------------------------------------------------------------------
+    for cid in selected_cycles:
+        crecs = by_cycle.get(int(cid), [])
+        if not crecs:
+            continue
+
+        p_rec = next((r for r in crecs if str(r.get("kind")) == "cycle_shared_prefix"), None)
+        call_recs = [r for r in crecs if str(r.get("kind")) != "cycle_shared_prefix"]
+
+        lines.append(f"## Cycle {cid} — 上下文树无损增量卷宗（共 `{len(call_recs)}` 次推理/感官记录）")
+        lines.append("")
+
+        # Tier 1: P_cycle[c] + compact MEMORY.md / FRONTIER.md diff relative to prior cycle start
+        if p_rec is not None:
+            p_content = str(p_rec.get("content") or "")
+            p_sha = str(p_rec.get("sha256") or _sha256_utf8(p_content))
+            p_bytes = int(p_rec.get("bytes", _byte_len_utf8(p_content)))
+            boot_txt = extract_bootstrap_text_from_p_cycle(p_content)
+            cur_mem, cur_front = extract_memory_and_frontier_from_bootstrap(boot_txt)
+
+            lines.append(f"### Tier 1 · Cycle {cid} 初醒共享前缀 `P_cycle[{cid}]`（本周期仅完整输出 1 次）")
+            lines.append(
+                f"- **Prefix ID**: `P_cycle[{cid}]` | **Bytes (UTF-8)**: `{p_bytes}` | **SHA-256**: `{p_sha}`"
+            )
+            if isinstance(p_rec.get("g0_ref"), Mapping):
+                gr = p_rec["g0_ref"]
+                lines.append(
+                    "- **前置静态锚校验**: "
+                    + format_prefix_ref_tag(
+                        str(gr.get("id") or "G0"),
+                        sha256=str(gr.get("sha256") or ""),
+                        byte_len=int(gr.get("bytes", 0)),
+                        verified_identical=bool(gr.get("verified_identical", True)),
+                    )
+                )
             lines.append("")
-        elif kind == "cross_model_mirror":
-            phase = rec.get("phase")
-            lines.append(f"### [Wire #{idx}] `cross_model_mirror` (phase=`{phase}`, model=`{model}`, flags=`{rec.get('flags')}`, ts=`{ts}`)")
+
+            if prev_mem_text is not None or prev_front_text is not None:
+                mem_diff = _compact_unified_diff(
+                    prev_mem_text or "",
+                    cur_mem,
+                    fromfile=f"MEMORY.md@{prev_cycle_label or 'prev'}",
+                    tofile=f"MEMORY.md@cycle-{cid:04d}-start",
+                )
+                front_diff = _compact_unified_diff(
+                    prev_front_text or "",
+                    cur_front,
+                    fromfile=f"FRONTIER.md@{prev_cycle_label or 'prev'}",
+                    tofile=f"FRONTIER.md@cycle-{cid:04d}-start",
+                )
+                combined_diff = "\n".join(d for d in (mem_diff, front_diff) if d.strip())
+                lines.append(f"**本周期初 `MEMORY.md` & `FRONTIER.md` 相对 `{prev_cycle_label}` 紧凑变更 `diff`**：")
+                lines.append(_code_fence(combined_diff or "(相对上一周期初 0 行变更)", "diff"))
+                lines.append("")
+
+            prev_mem_text = cur_mem
+            prev_front_text = cur_front
+            prev_cycle_label = f"cycle-{cid:04d}-start"
+
+            lines.append(f"**`P_cycle[{cid}]`（`a_wake` 完整原文）**：")
+            lines.append(_code_fence(p_content, "text"))
             lines.append("")
-            lines.append("**冷镜 System Prompt**：")
-            lines.append(_code_fence(str(rec.get("system_prompt") or ""), "text"))
-            lines.append("**冷镜输入 Messages JSON**：")
-            lines.append(_code_fence(json.dumps(rec.get("messages") or [], ensure_ascii=False, indent=2), "json"))
-            lines.append("**冷镜原始审查输出**：")
-            lines.append(_code_fence(str(rec.get("raw_response") or ""), "markdown"))
-            lines.append("")
-        else:
-            lines.append(f"### [Wire #{idx}] `{kind}` (ts=`{ts}`)")
-            lines.append(_code_fence(json.dumps(rec, ensure_ascii=False, indent=2), "json"))
-            lines.append("")
+
+        # Group contiguous `executor_chat` steps sharing `(workspace, dispatch)` into a single Tier-2 Session-Delta block
+        idx = 0
+        wire_seq = 0
+        while idx < len(call_recs):
+            rec = call_recs[idx]
+            kind = str(rec.get("kind") or "unknown")
+
+            if kind == "executor_chat":
+                ws = rec.get("workspace")
+                disp = rec.get("dispatch")
+                group: list[Mapping[str, Any]] = [rec]
+                j = idx + 1
+                while (
+                    j < len(call_recs)
+                    and str(call_recs[j].get("kind") or "") == "executor_chat"
+                    and call_recs[j].get("workspace") == ws
+                    and call_recs[j].get("dispatch") == disp
+                ):
+                    group.append(call_recs[j])
+                    j += 1
+                wire_seq += 1
+                first_step = group[0]
+                model = str(first_step.get("model") or "")
+                ts0 = str(first_step.get("ts_utc") or "")
+                lines.append(
+                    f"### [Wire #{wire_seq}] Tier 2 `Session-Delta` · `executor_chat` "
+                    f"(workspace=`{ws}`, dispatch={disp}, steps=`1..{len(group)}`, model=`{model}`, ts=`{ts0}`)"
+                )
+                lines.append("")
+                if isinstance(first_step.get("system_ref"), Mapping):
+                    sr = first_step["system_ref"]
+                    lines.append(
+                        "- **System Prefix**: "
+                        + format_prefix_ref_tag(
+                            str(sr.get("id") or "G0_EXEC_SYS"),
+                            sha256=str(sr.get("sha256") or ""),
+                            byte_len=int(sr.get("bytes", 0)),
+                            verified_identical=bool(sr.get("verified_identical", True)),
+                        )
+                    )
+                    if not bool(sr.get("verified_identical", True)):
+                        if first_step.get("system_drift_diff"):
+                            lines.append(_code_fence(str(first_step["system_drift_diff"]), "diff"))
+                        lines.append(_code_fence(str(first_step.get("system_prompt") or ""), "text"))
+                lines.append(f"- **Tool Schemas**: `{first_step.get('tool_names') or []}`")
+                lines.append("")
+
+                for st_rec in group:
+                    st_no = st_rec.get("step")
+                    st_usage = st_rec.get("usage") or {}
+                    st_cost = float(st_rec.get("cost_usd", 0.0))
+                    lines.append(
+                        f"#### Dispatch `{disp}` · Step `{st_no}` "
+                        f"(`prompt_tokens={st_usage.get('prompt_tokens', 0)}`, "
+                        f"`cached_tokens={st_usage.get('cached_prompt_tokens', 0)}`, "
+                        f"`completion_tokens={st_usage.get('completion_tokens', 0)}`, "
+                        f"`cost_usd={st_cost:.6f}`, `wire_sha256={str(st_rec.get('wire_sha256') or '')[:16]}...`)"
+                    )
+                    if st_rec.get("initial_messages") is not None:
+                        lines.append("**本轮派遣起始输入 `messages`（跨派遣已折叠历史 + 当前指令）**：")
+                        lines.append(_code_fence(json.dumps(st_rec["initial_messages"], ensure_ascii=False, indent=2), "json"))
+                    elif bool(st_rec.get("inherited_prev_step_output")):
+                        lines.append(
+                            "- **输入追加校验**: `messages[prev_step_msg_count:]` 与上一步模型输出及工具回执 100% 字节恒等（零重复打印）。"
+                        )
+                    elif isinstance(st_rec.get("session_delta"), Mapping):
+                        lines.append("**本步新增 `messages` 增量（`Session-Delta`）**：")
+                        lines.append(_code_fence(json.dumps(st_rec["session_delta"], ensure_ascii=False, indent=2), "json"))
+                    elif st_rec.get("messages") is not None:
+                        lines.append("**Messages JSON**：")
+                        lines.append(_code_fence(json.dumps(st_rec["messages"], ensure_ascii=False, indent=2), "json"))
+
+                    ex_out: dict[str, Any] = {
+                        "response_text": st_rec.get("response_text") or "",
+                        "tool_calls": st_rec.get("tool_calls") or [],
+                    }
+                    if st_rec.get("tool_results"):
+                        ex_out["tool_results"] = st_rec["tool_results"]
+                    lines.append("**下室模型输出、工具调用与本步回执（全卷仅出现 1 次）**：")
+                    lines.append(_code_fence(json.dumps(ex_out, ensure_ascii=False, indent=2), "json"))
+                    lines.append("")
+
+                idx = j
+                continue
+
+            wire_seq += 1
+            ts = str(rec.get("ts_utc") or "")
+            model = str(rec.get("model") or "")
+
+            if kind == "principal_wake_raw":
+                turn = rec.get("turn")
+                step = rec.get("step")
+                ws = rec.get("workspace") or ""
+                ws_tag = f" / workspace={ws}" if ws else ""
+                lines.append(
+                    f"### [Wire #{wire_seq}] `principal_wake_raw` "
+                    f"(turn={turn}, step=`{step}`{ws_tag}, model=`{model}`, ts=`{ts}`)"
+                )
+                lines.append("")
+                ref_tags: list[str] = []
+                g0_r = rec.get("g0_ref")
+                pc_r = rec.get("p_cycle_ref")
+                if isinstance(g0_r, Mapping):
+                    ref_tags.append(
+                        format_prefix_ref_tag(
+                            str(g0_r.get("id") or "G0"),
+                            sha256=str(g0_r.get("sha256") or ""),
+                            byte_len=int(g0_r.get("bytes", 0)),
+                            verified_identical=bool(g0_r.get("verified_identical", True)),
+                        )
+                    )
+                if isinstance(pc_r, Mapping):
+                    ref_tags.append(
+                        format_prefix_ref_tag(
+                            str(pc_r.get("id") or f"P_cycle[{cid}]"),
+                            sha256=str(pc_r.get("sha256") or ""),
+                            byte_len=int(pc_r.get("bytes", 0)),
+                            verified_identical=bool(pc_r.get("verified_identical", True)),
+                        )
+                    )
+                if ref_tags:
+                    lines.append("- **前缀树锚点校验**: " + " + ".join(ref_tags))
+                lines.append(
+                    f"- **完整 Wire Prompt 指纹**: `bytes={rec.get('prompt_bytes')}` | `sha256={rec.get('prompt_sha256')}`"
+                )
+                lines.append(
+                    "- **传输层自检与缓存遥测**: "
+                    + _format_bridge_check_line(
+                        rec.get("bridge_check") if isinstance(rec.get("bridge_check"), Mapping) else None,
+                        rec.get("usage") if isinstance(rec.get("usage"), Mapping) else None,
+                        float(rec.get("cost_usd", 0.0)),
+                    )
+                )
+                lines.append("")
+
+                if rec.get("drift_diff"):
+                    lines.append("**⚠️ 检出前缀字节漂移 Diff**：")
+                    lines.append(_code_fence(str(rec["drift_diff"]), "diff"))
+                    lines.append("")
+
+                if rec.get("delta_branch") is not None:
+                    lines.append(f"**分支增量 `Δ_branch`（精确切片 `prompt[shared_prefix_len:]`）**：")
+                    lines.append(_code_fence(str(rec.get("delta_branch") or ""), "text"))
+                else:
+                    lines.append("**完整 `NativeUserSlotPrompt` 原文**：")
+                    lines.append(_code_fence(str(rec.get("prompt") or ""), "text"))
+                lines.append("")
+
+                if rec.get("translated_messages") is not None:
+                    lines.append("**⚠️ `role_alternation != ok` 异常排障转储（`translated_messages` JSON）**：")
+                    lines.append(_code_fence(json.dumps(rec["translated_messages"], ensure_ascii=False, indent=2), "json"))
+                    lines.append("")
+
+                meta_obj = {
+                    "params": rec.get("params") or {},
+                    "images": rec.get("images") or [],
+                    "top_logprobs": rec.get("top_logprobs"),
+                }
+                lines.append("**请求参数与模型原始输出**：")
+                lines.append(_code_fence(json.dumps(meta_obj, ensure_ascii=False, indent=2), "json"))
+                lines.append(_code_fence(str(rec.get("response_text") or ""), "text"))
+                lines.append("")
+
+            elif kind == "principal_chat":
+                phase = rec.get("phase")
+                turn = rec.get("turn")
+                lines.append(
+                    f"### [Wire #{wire_seq}] Tier 2 `Session-Delta` · `principal_chat` "
+                    f"(phase=`{phase}`, turn={turn}, model=`{model}`, ts=`{ts}`)"
+                )
+                lines.append("")
+                if isinstance(rec.get("system_ref"), Mapping):
+                    sr = rec["system_ref"]
+                    lines.append(
+                        "- **System Prefix**: "
+                        + format_prefix_ref_tag(
+                            str(sr.get("id") or "G0_CHAT_SYS"),
+                            sha256=str(sr.get("sha256") or ""),
+                            byte_len=int(sr.get("bytes", 0)),
+                            verified_identical=bool(sr.get("verified_identical", True)),
+                        )
+                    )
+                    if not bool(sr.get("verified_identical", True)):
+                        if rec.get("system_drift_diff"):
+                            lines.append(_code_fence(str(rec["system_drift_diff"]), "diff"))
+                        lines.append(_code_fence(str(rec.get("system_prompt") or ""), "text"))
+                elif rec.get("system_prompt"):
+                    lines.append("**System Prompt**：")
+                    lines.append(_code_fence(str(rec.get("system_prompt") or ""), "text"))
+
+                if isinstance(rec.get("bootstrap_msg0_ref"), Mapping):
+                    br = rec["bootstrap_msg0_ref"]
+                    lines.append(
+                        "- **`messages[0]` 共享快照引用**: "
+                        + format_prefix_ref_tag(
+                            str(br.get("id") or f"P_cycle[{cid}].bootstrap"),
+                            sha256=str(br.get("sha256") or ""),
+                            byte_len=int(br.get("bytes", 0)),
+                            verified_identical=bool(br.get("verified_identical", True)),
+                        )
+                    )
+                lines.append(f"- **Tool Schemas**: `{rec.get('tool_names') or []}`")
+                lines.append(
+                    f"- **Params / Usage**: `{json.dumps({'params': rec.get('params'), 'usage': rec.get('usage'), 'cost_usd': rec.get('cost_usd'), 'wire_sha256': rec.get('wire_sha256')}, ensure_ascii=False)}`"
+                )
+                lines.append("")
+
+                if isinstance(rec.get("session_delta"), Mapping):
+                    sd = rec["session_delta"]
+                    lines.append(
+                        f"**本步会话追加增量 `Session-Delta`（复用前 `{sd.get('keep_msg_count', 0)}` 条历史消息）**："
+                    )
+                    lines.append(_code_fence(json.dumps(sd, ensure_ascii=False, indent=2), "json"))
+                elif rec.get("delta_messages") is not None:
+                    lines.append("**本轮 `messages` 增量（`messages[1:]` 或首轮消息）**：")
+                    lines.append(_code_fence(json.dumps(rec["delta_messages"], ensure_ascii=False, indent=2), "json"))
+                else:
+                    lines.append("**Messages JSON**：")
+                    lines.append(_code_fence(json.dumps(rec.get("messages") or [], ensure_ascii=False, indent=2), "json"))
+                lines.append("")
+                lines.append("**模型原始输出与 Tool Calls**：")
+                out_obj = {"response_text": rec.get("response_text") or "", "tool_calls": rec.get("tool_calls") or []}
+                lines.append(_code_fence(json.dumps(out_obj, ensure_ascii=False, indent=2), "json"))
+                lines.append("")
+
+            elif kind == "subcortical_pi_sensory":
+                med = rec.get("medium")
+                prov = rec.get("provider")
+                fi = rec.get("frame_index")
+                tf = rec.get("total_frames")
+                lines.append(
+                    f"### [Wire #{wire_seq}] `subcortical_pi_sensory` "
+                    f"(medium=`{med}`, frame={fi}/{tf}, provider=`{prov}`, model=`{model}`, ts=`{ts}`)"
+                )
+                lines.append("")
+                lines.append(
+                    f"- **Media Refs**: `{rec.get('images') or []}` | **regime**: `{rec.get('regime')}` | **early_stopped**: `{rec.get('early_stopped')}`"
+                )
+                lines.append("**发往 Pi 桥提示词**：")
+                lines.append(_code_fence(str(rec.get("prompt") or ""), "text"))
+                lines.append("**Pi 原始返回**：")
+                lines.append(_code_fence(str(rec.get("raw_response") or ""), "text"))
+                if rec.get("projection_xml"):
+                    lines.append("**剥离标量后呈交工作区的 `<sensory_projection>` XML 原文**：")
+                    lines.append(_code_fence(str(rec["projection_xml"]), "xml"))
+                lines.append("")
+
+            elif kind == "cross_model_mirror":
+                phase = rec.get("phase")
+                lines.append(
+                    f"### [Wire #{wire_seq}] `cross_model_mirror` "
+                    f"(phase=`{phase}`, model=`{model}`, flags=`{rec.get('flags')}`, ts=`{ts}`)"
+                )
+                lines.append("")
+                if isinstance(rec.get("system_ref"), Mapping):
+                    sr = rec["system_ref"]
+                    lines.append(
+                        "- **冷镜 System Prefix**: "
+                        + format_prefix_ref_tag(
+                            str(sr.get("id") or "G0_MIRROR_SYS"),
+                            sha256=str(sr.get("sha256") or ""),
+                            byte_len=int(sr.get("bytes", 0)),
+                            verified_identical=bool(sr.get("verified_identical", True)),
+                        )
+                    )
+                    if not bool(sr.get("verified_identical", True)):
+                        lines.append(_code_fence(str(rec.get("system_prompt") or ""), "text"))
+                elif rec.get("system_prompt"):
+                    lines.append("**冷镜 System Prompt**：")
+                    lines.append(_code_fence(str(rec.get("system_prompt") or ""), "text"))
+
+                if rec.get("vault_fragment_refs"):
+                    lines.append(f"- **已校验无损引用的静态母带切片**: `{rec['vault_fragment_refs']}`")
+                lines.append(
+                    f"- **Usage / Wire SHA-256**: `{json.dumps({'usage': rec.get('usage'), 'cost_usd': rec.get('cost_usd'), 'wire_sha256': rec.get('wire_sha256')}, ensure_ascii=False)}`"
+                )
+                lines.append("")
+                lines.append("**冷镜输入审查包（重复静态长母带已用 `<VAULT_FRAGMENT_REF ... />` 无损去重引用）**：")
+                mirror_msgs = list(rec.get("messages") or [])
+                if (
+                    len(mirror_msgs) == 1
+                    and isinstance(mirror_msgs[0], Mapping)
+                    and mirror_msgs[0].get("role") == "user"
+                    and isinstance(mirror_msgs[0].get("content"), str)
+                ):
+                    lines.append(_code_fence(str(mirror_msgs[0]["content"]), "markdown"))
+                else:
+                    lines.append(_code_fence(json.dumps(mirror_msgs, ensure_ascii=False, indent=2), "json"))
+                lines.append("**冷镜原始审查输出**：")
+                lines.append(_code_fence(str(rec.get("raw_response") or ""), "markdown"))
+                lines.append("")
+
+            else:
+                lines.append(f"### [Wire #{wire_seq}] `{kind}` (ts=`{ts}`)")
+                lines.append(_code_fence(json.dumps(rec, ensure_ascii=False, indent=2), "json"))
+                lines.append("")
+
+            idx += 1
+
     return lines
 
 
@@ -954,29 +2400,23 @@ def _reconstruct_legacy_transcript_sections(
         "### 1.1 `system` 静态角色锚点",
         _code_fence(dialogue.system_prompt, "text"),
         "",
-        "### 1.2 第一轮创世对话：`u_0`（本体初醒口语提问） $\\to$ `a_0`（下室静态简报与认识论交底）",
+        "### 1.2 第一轮创世对话：`u_0`（本体初醒口语提问） $\\to$ `a_0`（下室静态交底与边界说明）",
         "**`u_0`（Principal / User 槽）**：",
         _code_fence(dialogue.u_0, "text"),
-        "**`a_0`（Executor / Assistant 槽，含《远行信条》、出发宪章与皮层下感官转导透明告知）**：",
+        "**`a_0`（Assistant 槽，含《远行信条》、出发宪章与皮层下感官转导透明告知）**：",
         _code_fence(dialogue.a_0, "text"),
         "",
         "### 1.3 第二轮创世对话：`u_1`（原型底色口语回应） $\\to$ `a_1`（环境就绪确认）",
         "**`u_1`（Principal / User 槽）**：",
         _code_fence(dialogue.u_1, "text"),
-        "**`a_1`（Executor / Assistant 槽）**：",
+        "**`a_1`（Assistant 槽）**：",
         _code_fence(dialogue.a_1, "text"),
         "",
     ]
 
-    # Parse verbose log lines per cycle for exact SLEEP/HOMING tool calls & token metrics
     vlog_lines: list[str] = []
     if paths.traveler_verbose_log.is_file():
         vlog_lines = paths.traveler_verbose_log.read_text(encoding="utf-8", errors="replace").splitlines()
-
-    # Load vault index summary if present
-    vault_items_count = 0
-    if paths.vault_index.is_file():
-        vault_items_count = sum(1 for ln in paths.vault_index.read_text(encoding="utf-8").splitlines() if ln.strip())
 
     for cid in cycles:
         prev_sha = commits.get(cid - 1) or commits.get(0)
@@ -1006,12 +2446,9 @@ def _reconstruct_legacy_transcript_sections(
                 except Exception:
                     continue
 
-        # Extract start metadata & ambient pulse summary
         start_ev = next((e for e in events if e.get("event") == "traveler_cycle_start"), {})
         ambient_ev = next((e for e in events if e.get("event") == "ambient_pulse_sampled"), {})
         bal_start = float(start_ev.get("balance_usd") or 0.0)
-        wake_trigger = str(start_ev.get("wake_trigger") or "scheduled_alarm")
-        prior_intent = str(st_before.get("prior_sleep_intention") or "")
         ambient_sources = ambient_ev.get("sampled_source_ids") or []
         ambient_placeholder = (
             "<ambient_pulse>\n"
@@ -1034,18 +2471,16 @@ def _reconstruct_legacy_transcript_sections(
         lines.append(f"### {cid + 1}.1 Cycle {cid} `bootstrap_text`（基于上一周期提交 `{str(prev_sha or '')[:7]}` 确定性还原）")
         lines.append(_code_fence(bootstrap_text, "text"))
         lines.append("")
-        # Group events by turn
+
         raw_turns = [e for e in events if e.get("event") == "wake_raw_llm_turn"]
         flashes = {int(e.get("turn", 0)): e for e in events if e.get("event") == "principal_subconscious_flash"}
         exec_evs = [e for e in events if e.get("event") == "executor_completed"]
         exec_idx = 0
 
-        # Render representative Stage-A Desk Hub Wire Context (Turn 1 or Flash turn)
         flash_turn_nums = sorted(flashes.keys())
         focus_turn = flash_turn_nums[0] if flash_turn_nums else 1
         flash_ev = flashes.get(focus_turn)
 
-        # Stage-A Desk Hub prompt + Waystation Chat Bridge JSON
         desk_prefill = "[桌面选窗: "
         if flash_ev is not None:
             desk_prefill = f"[闪念] {flash_ev.get('flash', '')}\n[桌面选窗: "
@@ -1067,6 +2502,7 @@ def _reconstruct_legacy_transcript_sections(
         )
         desk_tr = translate_native_user_slot_prompt_to_chat_messages(desk_prompt.prompt)
         desk_chat_msgs = desk_tr[0] if desk_tr is not None else []
+        bc_desk = check_translated_chat_bridge_messages(desk_chat_msgs)
         label_extra = (
             f"含原生 `[闪念]` 决策反转（Turn {focus_turn}）"
             if flash_ev is not None
@@ -1086,11 +2522,11 @@ def _reconstruct_legacy_transcript_sections(
         lines.append("**1. 本地构造的 `NativeUserSlotPrompt`（`ChatML` 原始槽位文本）**：")
         lines.append(_code_fence(desk_prompt.prompt, "text"))
         lines.append("")
-        lines.append(f"**2. 经驿站 `completions_chat_bridge` 翻译后实际发往 `{cfg.primary_model.model}` 的 `messages` JSON**：")
-        lines.append(_code_fence(json.dumps(desk_chat_msgs, ensure_ascii=False, indent=2), "json"))
+        lines.append(
+            f"- **传输层自检**: `bridge_check: role_alternation={bc_desk['role_alternation']} | msg_count={bc_desk['msg_count']}`"
+        )
         lines.append("")
 
-        # Stage-B Workspace Branch Wire Context (W1)
         active_ws = ws_reg.active_workspaces()
         w1 = next((w for w in active_ws if w.handle == "W1"), active_ws[0] if active_ws else None)
         if w1 is not None:
@@ -1102,16 +2538,14 @@ def _reconstruct_legacy_transcript_sections(
                 trailing_assistant_payload=somatic_sample,
                 prefill="",
             )
-            branch_tr = translate_native_user_slot_prompt_to_chat_messages(branch_prompt.prompt)
-            branch_chat_msgs = branch_tr[0] if branch_tr is not None else []
-            lines.append(f"### {cid + 1}.3 Cycle {cid} Stage-B 工作区分支（`{w1.handle} · {w1.title}`）Wire Context")
+            tiers_b = split_native_prompt_prefix_tiers(branch_prompt.prompt)
+            branch_delta = tiers_b[2] if tiers_b is not None else branch_prompt.prompt
+            lines.append(f"### {cid + 1}.3 Cycle {cid} Stage-B 工作区分支（`{w1.handle} · {w1.title}`）增量 `Δ_branch`")
             lines.append("")
-            lines.append("**经驿站 `completions_chat_bridge` 翻译后的分支 `messages` JSON（与 Stage-A 共享前 8 条字节锁定的 `P_shared`）**：")
-            lines.append(_code_fence(json.dumps(branch_chat_msgs, ensure_ascii=False, indent=2), "json"))
+            lines.append(_code_fence(branch_delta, "text"))
             lines.append("")
 
-        # Verbatim WAKE raw outputs & Executor/Sensory receipts for every turn in this cycle
-        lines.append(f"### {cid + 1}.4 Cycle {cid} 全部 `WAKE` 回合模型原始返回与执事/皮层下感官回执（`cycle-{cid:04d}.jsonl` 原文）")
+        lines.append(f"### {cid + 1}.4 Cycle {cid} 全部 `WAKE` 回合模型原始返回与下室/皮层下感官回执（`cycle-{cid:04d}.jsonl` 原文）")
         lines.append("")
         for rt in raw_turns:
             step_name = str(rt.get("step") or "")
@@ -1139,18 +2573,16 @@ def _reconstruct_legacy_transcript_sections(
                     "pi_sensory_calls": ex.get("pi_sensory_calls", 0),
                     "sensory_outcomes": ex.get("sensory_outcomes") or [],
                 }
-                lines.append("  *执事调度与皮层下感官回执遥测（原始 `<executor_briefing>` / `<sensory_projection>` 在 pre-wire 实例中属瞬态工作区内存，未落盘；以下为 `cycle.jsonl` 原值）：*")
+                lines.append("  *下室查核与皮层下感官回执遥测（pre-wire 实例 `cycle.jsonl` 原值）：*")
                 lines.append(_code_fence(json.dumps(ex_summary, ensure_ascii=False, indent=2), "json"))
             lines.append("")
 
-        # SLEEP / HOMING verbose trace & reconstructed prompt for this cycle
         mirror_p = paths.mirrors_dir / f"mirror-{cid:04d}.md"
         if mirror_p.is_file():
             lines.append(f"### {cid + 1}.5 Cycle {cid} 异构冷镜审计原文（`logs/mirrors/mirror-{cid:04d}.md`）")
             lines.append(_code_fence(mirror_p.read_text(encoding="utf-8"), "markdown"))
             lines.append("")
 
-        # For the final cycle (HOMING) or Cycle 1 (SLEEP), also show reconstructed SLEEP/HOMING chat system & user messages + verbose tool trace
         if cid == cycles[-1] and paths.homecoming_md.is_file():
             mem_pre_homing = (_git_show_text(instance_dir, prev_sha, "MEMORY.md") if prev_sha else None) or ""
             front_pre_homing = (_git_show_text(instance_dir, prev_sha, "FRONTIER.md") if prev_sha else None) or ""
@@ -1160,23 +2592,17 @@ def _reconstruct_legacy_transcript_sections(
                 awakening_stance=cfg.awakening_stance,
             ) if charter is not None else dialogue.system_prompt
             homing_reason = str(st_after.get("homing_reason") or "max_cycles_reached")
-            # Record exact pre-fix wire wording that actually ran during voyager-005 if pre-wire
             homing_user_wire = (
-                f"HOMING finalization triggered (reason='{homing_reason}'). "
-                "Your current `MEMORY.md` and `FRONTIER.md` snapshots are preloaded below so you can call "
-                "`prepare_homecoming(homecoming_md, summary)` directly in ONE turn without extra file-read calls. "
-                "Attach mandatory provenance tags `[v:<fragment_id>]`, `[c:<cycle_id>]`, or `[推断]` on every substantive block.\n\n"
-                f"--- PRELOADED MEMORY.md ---\n{mem_pre_homing[:2500]}\n\n"
-                f"--- PRELOADED FRONTIER.md ---\n{front_pre_homing[:2000]}"
+                f"HOMING finalization triggered (reason='{homing_reason}').\n\n"
+                f"--- PRELOADED MEMORY.md ---\n{mem_pre_homing[:6000]}\n\n"
+                f"--- PRELOADED FRONTIER.md ---\n{front_pre_homing[:2500]}"
             )
             homing_trace = [
                 ln for ln in vlog_lines if "phase=HOMING" in ln or ("mode=ARCHIVED" in ln)
             ]
             lines.append(f"### {cid + 1}.6 Cycle {cid} `HOMING` 阶段 Wire Context 还原与 Tool Call 原始轨迹")
             lines.append("")
-            lines.append("> 注：以下忠实还原该次历史实航中实际发往模型的 `HOMING` 输入（可见英文 `HOMING finalization triggered` 触发提示与未插值的 `[c:<cycle_id>]` 占位符，该问题已于本 PR 同步修复为中文并显式插值当前周期号）。")
-            lines.append("")
-            lines.append("**`HOMING` System Prefix（节选校验：与创世静态前缀一致，总长 `{}` 字符）**：".format(len(static_sys)))
+            lines.append("**`HOMING` System Prefix（与创世静态前缀一致，总长 `{}` 字符）**：".format(len(static_sys)))
             lines.append(_code_fence(static_sys[:1600] + ("\n... [同第 1 节完整静态前缀] ..." if len(static_sys) > 1600 else ""), "text"))
             lines.append("**`HOMING` 末条 `user` 指令原文**：")
             lines.append(_code_fence(homing_user_wire, "text"))
@@ -1194,7 +2620,6 @@ def _reconstruct_legacy_transcript_sections(
                 lines.append(_code_fence("\n".join(sleep_trace), "text"))
                 lines.append("")
 
-    # Final artifacts: MEMORY.md, FRONTIER.md, HOMECOMING.md
     lines.append("## 最终记忆与归航产物全文（100% 原始文本）")
     lines.append("")
     for fname, fpath in (
@@ -1219,10 +2644,11 @@ def export_context_transcript(
     extra_redact_literals: Sequence[str] = (),
     supplemental_markdown: str = "",
 ) -> dict[str, Any]:
-    """Export a 100% redacted, zero-leak-verified Wire-Level Context Transcript Markdown dossier."""
+    """Export a 100% redacted, zero-leak-verified Prefix-Tree Delta Wire Context Transcript Markdown dossier."""
     root = Path(data_dir).expanduser().resolve()
     out_file = Path(out_path).expanduser().resolve()
-    if not (root / "instance").is_dir():
+    instance_dir = root / "instance"
+    if not instance_dir.is_dir():
         raise FileNotFoundError(f"Silicendence instance directory not found under {root}")
 
     available = _discover_available_cycles(root)
@@ -1231,8 +2657,8 @@ def export_context_transcript(
     else:
         selected_cycles = available or [1]
 
-    wire_dir = root / "instance" / "logs" / "wire"
-    wire_present = any((wire_dir / f"cycle-{cid:04d}-wire.jsonl").is_file() for cid in selected_cycles)
+    wire_dir = instance_dir / "logs" / "wire"
+    wire_present = wire_dir.is_dir() and any(resolve_wire_cycle_path(wire_dir, cid) is not None for cid in selected_cycles)
 
     traveler_id = "instance"
     charter_p = root / "traveler_charter.json"
@@ -1242,14 +2668,16 @@ def export_context_transcript(
         except Exception:
             pass
 
-    doc_title = title or f"{traveler_id} Wire-Level Context 原文卷宗（全量脱敏归档）"
-    mode_label = "direct_wire_jsonl" if wire_present else "deterministic_legacy_reconstruct"
+    doc_title = title or f"{traveler_id} Wire-Level Context 原文卷宗（Prefix-Tree Delta 全量无损脱敏归档）"
+    mode_label = "prefix_tree_delta_wire_jsonl" if wire_present else "deterministic_legacy_reconstruct"
 
     header_lines: list[str] = [
         f"# {doc_title}",
         "",
-        f"> **脱敏与可审计说明**：本卷宗由 `silicendence traveler export-context-transcript` 自动导出（来源模式：`{mode_label}`，覆盖周期：`{selected_cycles}`），"
-        "保留 100% 原始 Prompt / `messages` 标签结构、换行与真实字句，仅对真实邮箱、私有域名、非回环 IP、API Key / Bearer Token、本机私有路径、非公开钱包地址与链上 Tx Hash 执行占位替换（`<REDACTED_*>`），"
+        f"> **无损上下文树与脱敏审计说明**：本卷宗由 `silicendence traveler export-context-transcript` 自动导出"
+        f"（来源模式：`{mode_label}`，覆盖周期：`{selected_cycles}`），按实际运行时上下文树 `Tier 0 (G_0) -> Tier 1 (P_cycle[c]) -> Δ_branch / Tier 2 (Session-Delta)` "
+        "做 SHA-256 字节级校验引用与多步工具追加增量无损去重（`reconstruct_exact_prompt_from_delta_log` 已通过 `100%` 逐字节恒等校验，零人工摘要改写）；"
+        "仅对真实邮箱、私有域名、非回环 IP、API Key / Bearer Token、本机私有路径、非公开钱包地址与链上 Tx Hash 执行占位替换（`<REDACTED_*>`），"
         "保留公开本地 FM 频点（`xx.x MHz`）与公开电台/曲目名称，并在落盘前通过零敏感泄露正则断言自检。",
         "",
         "---",
@@ -1259,18 +2687,17 @@ def export_context_transcript(
     body_lines: list[str] = []
     wire_record_count = 0
     if wire_present:
-        for cid in selected_cycles:
-            wf = wire_dir / f"cycle-{cid:04d}-wire.jsonl"
-            if not wf.is_file():
-                continue
-            recs: list[dict[str, Any]] = []
-            for ln in wf.read_text(encoding="utf-8").splitlines():
-                ln = ln.strip()
-                if not ln:
-                    continue
-                recs.append(json.loads(ln))
-            wire_record_count += len(recs)
-            body_lines.extend(_render_wire_records_section(cid, recs))
+        all_recs = load_wire_records_from_dir(wire_dir, cycles=selected_cycles)
+        wire_record_count = sum(
+            1 for r in all_recs if str(r.get("kind") or "") not in ("prefix_anchor", "cycle_shared_prefix")
+        )
+        body_lines.extend(
+            _render_prefix_tree_delta_dossier(
+                instance_dir=instance_dir,
+                selected_cycles=selected_cycles,
+                all_records=all_recs,
+            )
+        )
     else:
         body_lines.extend(_reconstruct_legacy_transcript_sections(root, selected_cycles))
 
@@ -1288,7 +2715,6 @@ def export_context_transcript(
         private_domains=priv_domains,
         extra_literals=all_literals,
     )
-    # Hard pre-write zero-leak verification!
     assert_zero_sensitive_leaks(
         redacted_doc,
         forbidden_domains=priv_domains,

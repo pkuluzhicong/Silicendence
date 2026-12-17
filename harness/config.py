@@ -70,6 +70,10 @@ class DataPaths:
         return self.vault_dir / "fragments"
 
     @property
+    def vault_episodes(self) -> Path:
+        return self.vault_dir / "episodes"
+
+    @property
     def holdout_dir(self) -> Path:
         return self.root / "holdout"
 
@@ -632,13 +636,16 @@ class HarnessConfig:
     executor_max_fetches_per_dispatch: int = 8
     executor_max_dispatches_per_cycle: int = 8
     executor_max_briefing_chars: int = 3200
+    executor_max_folded_dispatches: int = 4
     pi_binary: str = "pi"
     pi_timeout_s: float = 90.0
 
-    # Iteration A6: Open Shared-Prefix Workspace Tree, Neuromodulatory Gate, Flat Passive Feed Stream & Governor
+    # Iteration A6/A7.8: Open Shared-Prefix Workspace Tree, Idle TTL, Neuromodulatory Gate, Passive Feed Stream & Governor
     workspace_architecture_mode: str = "workspace_tree"
     max_active_workspaces: int = 6
     max_turns_per_workspace_context: int = 6
+    workspace_idle_ttl_cycles: int = 5
+    max_archived_workspace_tombstones: int = 16
     neuromod_semantic_beta: float = 1.0
     neuromod_drive_alpha: float = 0.45
     max_external_fetches_per_cycle: int = 10
@@ -657,11 +664,18 @@ class HarnessConfig:
     daily_allowance_usd: float = 1.50
     max_buffer_usd: float = 15.00
     sleep_reserve_floor_usd: float = 0.35
+    max_persisted_cost_events: int = 64
 
-    # Cognitive & memory limits
+    # Cognitive, memory metabolism & context exit limits (ARCHITECTURE.md §3.3.7 & §5.1)
     sleep_trigger_ceiling_tokens: int = 32000
     max_memory_chars: int = 6000
-    max_frontier_chars: int = 6000
+    max_frontier_chars: int = 2500
+    memory_soft_compaction_chars: int | None = None
+    max_episodic_archive_chars: int = 8000
+    max_inbound_mails_per_cycle: int = 3
+    max_inbound_mail_chars_per_cycle: int = 4000
+    keep_uncompressed_wire_cycles: int = 4
+    max_verbose_log_bytes: int = 5 * 1024 * 1024
 
     # Sleep duration bounds (ARCHITECTURE.md §5.1: 300s <= duration_s <= 7 * 86400s)
     min_sleep_duration_s: int = 300
@@ -739,6 +753,13 @@ class HarnessConfig:
         """Resolve lower-chamber Executor model (`executor_model` -> `scout_model` -> `primary_model`)."""
         return self.executor_model or self.scout_model or self.primary_model
 
+    @property
+    def effective_memory_soft_compaction_chars(self) -> int:
+        """Resolve soft compaction watermark for `MEMORY.md` (defaults to `int(max_memory_chars * 0.50)`)."""
+        if self.memory_soft_compaction_chars is not None and int(self.memory_soft_compaction_chars) > 0:
+            return min(int(self.max_memory_chars), int(self.memory_soft_compaction_chars))
+        return max(1, int(int(self.max_memory_chars) * 0.50))
+
     def validate(self) -> None:
         if not str(self.harness_version).strip():
             raise ValueError("harness_version cannot be empty")
@@ -800,6 +821,8 @@ class HarnessConfig:
             raise ValueError("executor_max_dispatches_per_cycle must be positive")
         if self.executor_max_briefing_chars <= 0:
             raise ValueError("executor_max_briefing_chars must be positive")
+        if int(self.executor_max_folded_dispatches) < 1:
+            raise ValueError("executor_max_folded_dispatches must be >= 1")
         if self.workspace_architecture_mode not in VALID_WORKSPACE_ARCHITECTURE_MODES:
             raise ValueError(
                 f"workspace_architecture_mode must be one of {sorted(VALID_WORKSPACE_ARCHITECTURE_MODES)} "
@@ -809,6 +832,10 @@ class HarnessConfig:
             raise ValueError("max_active_workspaces must be >= 1")
         if int(self.max_turns_per_workspace_context) < 2:
             raise ValueError("max_turns_per_workspace_context must be >= 2")
+        if int(self.workspace_idle_ttl_cycles) < 1:
+            raise ValueError("workspace_idle_ttl_cycles must be >= 1")
+        if int(self.max_archived_workspace_tombstones) < 0:
+            raise ValueError("max_archived_workspace_tombstones must be >= 0")
         if float(self.neuromod_semantic_beta) < 0.0:
             raise ValueError("neuromod_semantic_beta must be >= 0.0")
         if not (0.35 <= float(self.neuromod_drive_alpha) <= 0.55):
@@ -836,6 +863,20 @@ class HarnessConfig:
             raise ValueError("max_buffer_usd must exceed sleep_reserve_floor_usd")
         if self.max_memory_chars <= 0 or self.max_frontier_chars <= 0:
             raise ValueError("character limits must be positive")
+        if self.memory_soft_compaction_chars is not None and int(self.memory_soft_compaction_chars) <= 0:
+            raise ValueError("memory_soft_compaction_chars must be positive when specified")
+        if int(self.max_episodic_archive_chars) <= 0:
+            raise ValueError("max_episodic_archive_chars must be positive")
+        if int(self.max_inbound_mails_per_cycle) < 1:
+            raise ValueError("max_inbound_mails_per_cycle must be >= 1")
+        if int(self.max_inbound_mail_chars_per_cycle) < 256:
+            raise ValueError("max_inbound_mail_chars_per_cycle must be >= 256")
+        if int(self.max_persisted_cost_events) < 1:
+            raise ValueError("max_persisted_cost_events must be >= 1")
+        if int(self.keep_uncompressed_wire_cycles) < 1:
+            raise ValueError("keep_uncompressed_wire_cycles must be >= 1")
+        if int(self.max_verbose_log_bytes) < 1024:
+            raise ValueError("max_verbose_log_bytes must be >= 1024")
         if self.min_sleep_duration_s <= 0 or self.max_sleep_duration_s < self.min_sleep_duration_s:
             raise ValueError("invalid sleep duration bounds")
         if self.external_fetch_timeout_s <= 0:
@@ -937,6 +978,7 @@ class HarnessConfig:
             executor_max_fetches_per_dispatch=int(data.get("executor_max_fetches_per_dispatch", 8)),
             executor_max_dispatches_per_cycle=int(data.get("executor_max_dispatches_per_cycle", 8)),
             executor_max_briefing_chars=int(data.get("executor_max_briefing_chars", 3200)),
+            executor_max_folded_dispatches=int(data.get("executor_max_folded_dispatches", 4)),
             pi_binary=str(data.get("pi_binary", "pi")).strip() or "pi",
             pi_timeout_s=float(data.get("pi_timeout_s", 90.0)),
             workspace_architecture_mode=(
@@ -944,6 +986,8 @@ class HarnessConfig:
             ),
             max_active_workspaces=int(data.get("max_active_workspaces", 6)),
             max_turns_per_workspace_context=int(data.get("max_turns_per_workspace_context", 6)),
+            workspace_idle_ttl_cycles=int(data.get("workspace_idle_ttl_cycles", 5)),
+            max_archived_workspace_tombstones=int(data.get("max_archived_workspace_tombstones", 16)),
             neuromod_semantic_beta=float(data.get("neuromod_semantic_beta", 1.0)),
             neuromod_drive_alpha=max(0.35, min(0.55, float(data.get("neuromod_drive_alpha", 0.45)))),
             max_external_fetches_per_cycle=int(data.get("max_external_fetches_per_cycle", 10)),
@@ -961,9 +1005,20 @@ class HarnessConfig:
             daily_allowance_usd=float(data.get("daily_allowance_usd", 1.50)),
             max_buffer_usd=float(data.get("max_buffer_usd", 15.00)),
             sleep_reserve_floor_usd=float(data.get("sleep_reserve_floor_usd", 0.35)),
+            max_persisted_cost_events=int(data.get("max_persisted_cost_events", 64)),
             sleep_trigger_ceiling_tokens=int(data.get("sleep_trigger_ceiling_tokens", 32000)),
             max_memory_chars=int(data.get("max_memory_chars", 6000)),
-            max_frontier_chars=int(data.get("max_frontier_chars", 6000)),
+            max_frontier_chars=int(data.get("max_frontier_chars", 2500)),
+            memory_soft_compaction_chars=(
+                int(data["memory_soft_compaction_chars"])
+                if data.get("memory_soft_compaction_chars") is not None
+                else None
+            ),
+            max_episodic_archive_chars=int(data.get("max_episodic_archive_chars", 8000)),
+            max_inbound_mails_per_cycle=int(data.get("max_inbound_mails_per_cycle", 3)),
+            max_inbound_mail_chars_per_cycle=int(data.get("max_inbound_mail_chars_per_cycle", 4000)),
+            keep_uncompressed_wire_cycles=int(data.get("keep_uncompressed_wire_cycles", 4)),
+            max_verbose_log_bytes=int(data.get("max_verbose_log_bytes", 5 * 1024 * 1024)),
             min_sleep_duration_s=int(data.get("min_sleep_duration_s", 300)),
             max_sleep_duration_s=int(data.get("max_sleep_duration_s", 7 * 86400)),
             max_wake_turns=int(data.get("max_wake_turns", 24)),

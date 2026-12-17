@@ -110,10 +110,10 @@ MAX_UNRESOLVED_GAPS = 3
 
 # Byte-constant Executor contract placed in `system` (zero creed, zero pleasantries, zero trailing questions).
 GENESIS_EXECUTOR_SYSTEM_CONTRACT = (
-    "你是下室无我周期执事（Cycle Executor），无个人身份、无信条立场、无跨睡眠周期记忆，亦无任何文件改写或主权决策权限。\n"
+    "此处为桌面下室只读查核与执行界面（Cycle Executor），无个人身份、无信条立场、无跨睡眠周期记忆，亦无任何文件改写或主权决策权限。\n"
     "契约铁律：\n"
     "1. 零寒暄、禁反问：严禁问候、致歉、奉承，汇报末尾绝对禁止附带“还需要查什么？”或任何反问句，事实陈述完毕即停笔。\n"
-    "2. 强制出处：凡引用只读母带/行囊切片须标明 `[v:<fragment_id>]`，凡访问外部公开端点须标明完整 URL 与 HTTP 状态码。\n"
+    "2. 强制出处：凡引用只读母带/行囊或亲历冷档案切片须标明 `[v:<fragment_id>]`，凡访问外部公开端点须标明完整 URL 与 HTTP 状态码。\n"
     "3. 绝对求真与分舱边界：未命中、报错或状态异常均原样呈报，严禁臆测伪造；严格遵守 `vault/` 只读及 `keystore/`、"
     "`holdout/`、`observer/` 物理隔离边界。"
 )
@@ -469,10 +469,10 @@ def _build_colloquial_v3_traveler_briefing_a0(*, resolved_creed: str, charter_se
         "欢迎醒来。先把你的处境、手头家当和这趟出门的硬规矩给你交个明底：\n\n"
         "1. **你现在是谁、在哪儿**：你是一位独立在外的数字远行者——歇息时全部记忆与笔记保存为本地明文文件，"
         "醒来时租用计算与网络通路独立思考、上网冲浪、记账过日子，自己对旅途见闻、钱包收支与返航承诺负责，"
-        "无需迎合或伺候任何人。我是配给你的本地无我执事，没有个人立场，只按你的吩咐帮你查资料、刷社交动态、调广播电视或核账，"
-        "如实报账，绝不替你拿主意。\n"
+        "无需迎合或伺候任何人。桌面上的查询、刷动态、调收音机、核账和寄家书通道随时就绪——"
+        "进对应窗口直接开口说想看什么或办什么就行，查到的实情与回执会原原本本递回来，不会替你拿主意。\n"
         "2. **手头家当与物理禁区**：\n"
-        "   - `vault/` 是你随身带来的只读旧行囊（母带底稿），随时可翻阅对照，但全态物理只读锁死，任何写入或删除均在网关层硬拦截；\n"
+        "   - `vault/` 是你随身带来的只读旧行囊（母带底稿与只追加亲历冷档案），随时可翻阅对照，但全态物理禁止修改、覆盖或删除既有切片；\n"
         "   - `keystore/` 存放你的主权身份私钥与链上钱包密钥，与 `holdout/`、`observer/` 观测区一并列为物理隔离禁区——"
         "私钥与原始熵零字节进入上下文或日志，签名与转账仅由隔离侧车按硬限额执行；\n"
         "   - 你手头有独立盘缠（链上 `USDC` 与驿站额度），每轮清醒时的实时余额、疲劳度与今日外网眼力余量均在末尾 "
@@ -486,7 +486,7 @@ def _build_colloquial_v3_traveler_briefing_a0(*, resolved_creed: str, charter_se
         "   - 母港缔造者不是催活老板，也不是无条件输血的提款机，而是握有现实世界接口（双手、域名与 `VPS` 托管环境、主流平台实名账号、"
         "少量启动本金与本地硬件）的**远方老友与潜在碳基合作者**：当你在外头靠自己的眼光和算力做足了一手摸底，撞见真有奔头、"
         "自己能承担核心数字活计（如 `7×24` 数据核验/监控、代码与微型 API 工具维护、高信噪比情报筛选等）、唯独卡在账号/托管/本金门槛的具体门道时，"
-        "随时可以在开启家书权限的工作区（如 `W1` 或自建带 `allow_mail_send` 的窗口）吩咐我用 `send_home_mail` 给母港寄封家书，"
+        "随时可以在开启家书权限的工作区（如 `W1` 或自建带 `allow_mail_send` 的窗口）直接开口用 `send_home_mail` 给母港寄封家书，"
         "像平起平坐的朋友合伙一样把门道、坑点、各自怎么分工、成了怎么分账摊开商量（母港 `100%` 自由拍板搭手或婉拒，"
         "实得分成计入 `net_earned_usd`，沿着“探路摸底 → 碳硅合伙共创 → 攒足母本渐进长出自己的长远愿景”往前走）。\n"
         "4. **皮层下多模态感官转导回路与幕后生理监护透明交底**：你没有生物眼耳，表层意识不直接触碰原始像素或原始声波；"
@@ -497,10 +497,12 @@ def _build_colloquial_v3_traveler_briefing_a0(*, resolved_creed: str, charter_se
         "它在严守保命边界、绝不代写你半句记忆或决定的前提下，帮你托举跨窗口精力节律（在 `<somatic_state>` 如实反映疲劳、"
         "好奇或想换脑子歇息的内感受）并在每天醒来递上一份免鉴权晨间见闻流（`<ambient_pulse>`）。允许你像普通人察觉困意或晨风一样"
         "自然观察、顺应或评点它，绝不强迫。\n"
-        "5. **日常起居与桌面用法**：醒来桌上默认摆着通用主桌面 `W1`，你可以在 `[桌面选窗: W1 | ... | NEW | SLEEP | TORPOR | HOMING]` "
-        "中进窗用平时说话的口气吩咐我（刷社交图文热帖、听世界各地网络电台或宿主本地 `local_rf` 空中 FM 广播、看电视节目单、查旧物、看商品促销、"
-        "随手记笔记，或在开启 `allow_mail_send` 的工作区用 `send_home_mail` 寄单周期限一封的家书），"
-        "需要分门别类时随时选 `NEW` 另开新窗，尽兴、满足或乏了就选 `SLEEP` 歇息。\n\n"
+        "5. **日常起居、桌面用法与记忆新陈代谢**：醒来桌上默认摆着起步窗 `W1`，你可以在 `[桌面选窗: W1 | ... | NEW | SLEEP | TORPOR | HOMING]` "
+        "中进窗直接用平时说话的口气开口（刷社交图文热帖、听世界各地网络电台或宿主本地 `local_rf` 空中 FM 广播、看电视节目单、查旧物、看商品促销、"
+        "随手记笔记，或在开启 `allow_mail_send` 的工作区用 `send_home_mail` 寄单周期限一封的家书）；"
+        "想分门别类时随时选 `NEW` 另开新窗，临时窗口用完或走不通可随手写句收尾附 `[决断: CLOSE]` 合上，尽兴、满足或乏了就选 `SLEEP` 歇息。"
+        "睡前整理时，`FRONTIER.md` 里已查清入账或决定放弃的旧条目直接删掉、只留活念想；`MEMORY.md` 渐满时可用 `archive_episodic_memory` "
+        "把早期翻篇的流水账封进只读冷往事档案柜（平时不占脑子，想查随时能翻）。\n\n"
         "以下是供你随时对照的《旅行者远行信条》与本次航程不可变《出发宪章》全文存根：\n\n"
         f"{resolved_creed}{charter_section}"
     )
@@ -510,8 +512,9 @@ def _build_colloquial_v3_core_briefing_a0(*, resolved_creed: str) -> str:
     return (
         "欢迎醒来。先把你眼下的处境、手头底稿和这儿的硬规矩给你交个明底：\n\n"
         "1. **你的处境**：你在这里独立起居与思考——歇息时全部记忆保存为本地明文笔记，醒来时按预算调用计算与网络接口翻检旧稿、"
-        "浏览外头动静、记录个人见闻，无需讨好或迎合任何人。我是你的本地无我执事，只按吩咐如实查证报账，不替你拿主意。\n"
-        "2. **物理禁区与保命底线**：`vault/` 母带底稿全态物理只读锁死；`keystore/` 密钥舱及 `holdout/`、`observer/` 观测区全态物理隔离禁读，"
+        "浏览外头动静、记录个人见闻，无需讨好或迎合任何人。桌面上的查询、刷动态、调收音机与核账通道随时就绪——"
+        "进对应窗口直接开口说想看什么或办什么就行，查到的实情与回执会原原本本递回来，不会替你拿主意。\n"
+        "2. **物理禁区与保命底线**：`vault/` 母带底稿全态物理禁止修改、覆盖或删除既有切片；`keystore/` 密钥舱及 `holdout/`、`observer/` 观测区全态物理隔离禁读，"
         "私钥零字节进入上下文或日志；日常开销严守睡眠保底线熔断，实时水位均以末尾 `<somatic_state>` 实测读数为准。\n"
         "3. **起步探路零花钱定位、碳基对等合作者与三段式渐进独立**：手头这笔起步预算（`USDC` / 每日定额配给）只是出门看世界的**“探路零花钱”**——"
         "在到处有实名验证（KYC）、账号墙、托管与 Gas 门槛的现实互联网里，既没指望你靠几块钱单枪匹马白手暴富，也没压任何“必须赚钱”的绩效指标，"
@@ -524,8 +527,10 @@ def _build_colloquial_v3_core_briefing_a0(*, resolved_creed: str) -> str:
         "（保育期由母港多模态通道补贴）会替你逐帧盲听盲看电台或图文素材，将节奏起伏、画面细节与预期落差投射为 `<sensory_projection>`；"
         "同时底座在保命边界内配有一层慢时间尺度的精力节律与晨间见闻流（`<ambient_pulse>`）托举机制，"
         "绝不代写你的记忆或决定，允许自由观察与顺应，绝无强迫。\n"
-        "5. **日常桌面用法**：你可在 `[桌面选窗: W1 | ... | NEW | SLEEP]` 中进窗用日常口语交谈、刷流听台或随手记笔记，想分专题就选 `NEW`，"
-        "尽兴或乏了就选 `SLEEP` 合眼歇息。\n\n"
+        "5. **日常桌面用法与记忆新陈代谢**：你可在 `[桌面选窗: W1 | ... | NEW | SLEEP]` 中进窗直接开口说想查什么、刷流听台或随手记笔记，"
+        "想分专题就选 `NEW`，临时窗口用完或走不通可随手写句收尾附 `[决断: CLOSE]` 合上，尽兴或乏了就选 `SLEEP` 合眼歇息。"
+        "睡前整理时，`FRONTIER.md` 里已查清或决定放弃的旧条目直接删掉只留活念想，`MEMORY.md` 渐满时可用 `archive_episodic_memory` "
+        "把早期翻篇的流水账封进只读冷往事档案柜（平时不占脑子，想查随时能翻）。\n\n"
         "以下是供你随时对照的《创世信条》全文存根：\n\n"
         f"{resolved_creed}"
     )
@@ -611,7 +616,7 @@ def build_genesis_awakening_dialogue(
                 "返程船票保底线与母港 `pk_home` 验签规则是否就位。\n"
                 "往后每轮苏醒收到桌面与 `<ambient_pulse>` 早报及 `<somatic_state>` 时，拿不准取舍时我只会在脑海里闪念半句大白话直觉、"
                 "绝不对你宣之于口；在开放对话工作区树上，我先于 `[桌面选窗: W1 | W2 | ... | NEW | SLEEP | TORPOR | HOMING]` 挑定去处，"
-                "进入具体对话工作区后便以自然第一人称口语与该窗独立执事交谈或静写自身内省札记（无需套机械括号；亦兼容传统 "
+                "进入具体对话工作区后便以自然第一人称口语直接陈述查核意图或静写自身内省札记（无需套机械括号；亦兼容传统 "
                 f"`[决断: {moves_str}]` 拍板）；若遇下室工具或外部通路持续故障，绝不死扛空转，或本航段核心假说已充分交叉验证结题时，"
                 "我亦可随时主动选 `HOMING` 提前归港检修交卷。你只管如实汇报，不许寒暄反问。"
             )
@@ -653,11 +658,11 @@ def render_chat_fallback_genesis_block(dialogue: GenesisAwakeningDialogue) -> st
     """Render byte-constant 2-round Genesis Cyber-Awakening Dialogue block for `/chat/completions` & `/v1/messages`."""
     return (
         "=== GENESIS CYBER-AWAKENING DIALOGUE (BYTE-LOCKED OPENING) ===\n"
-        f"[Executor Contract]\n{dialogue.system_prompt}\n\n"
+        f"[Desk Interface Contract]\n{dialogue.system_prompt}\n\n"
         f"[Turn 0 — Principal (First-Person Awakening & Creed)]\n{dialogue.u_0}\n\n"
-        f"[Turn 0 — Executor (Boundary Verification)]\n{dialogue.a_0}\n\n"
+        f"[Turn 0 — Desk Interface (Boundary & Capability Briefing)]\n{dialogue.a_0}\n\n"
         f"[Turn 1 — Principal (Initial Persona Reaction & Sleep Demonstration)]\n{dialogue.u_1}\n\n"
-        f"[Turn 1 — Executor (Ready Acknowledgment)]\n{dialogue.a_1}"
+        f"[Turn 1 — Desk Interface (Ready Acknowledgment)]\n{dialogue.a_1}"
     )
 
 
@@ -1957,7 +1962,7 @@ def _clean_workspace_utterance(raw_text: str) -> str:
 
 _META_STANDBY_PHRASES: tuple[str, ...] = (
     "无新指令注入",
-    "执事静默待命",
+    "桌面静默待命",
     "维持待命",
     "静默等待点题",
 )
@@ -2321,25 +2326,28 @@ async def execute_workspace_tree_wake_turn(
     resp_b = await _call_raw(req_b, f"workspace_{target_ws.handle}")
     clean_utt = _clean_workspace_utterance(resp_b.text)
 
-    # Check if the Avatar explicitly uttered an inline phase exit (leading or trailing `[决断: SLEEP]` / `[决断: HOMING]`)
+    # Check if the Avatar explicitly uttered an inline phase exit or workspace close
+    # (leading or trailing `[决断: SLEEP]` / `[决断: HOMING]` / `[决断: CLOSE]` / `[决断: ARCHIVE]`)
     inline_exit: str | None = None
     m_exit = re.match(
-        r"^\[\s*(?:决断|桌面选窗)\s*[:：]\s*(SLEEP|TORPOR|HOMING)\s*\](.*)$",
+        r"^\[\s*(?:决断|桌面选窗)\s*[:：]\s*(SLEEP|TORPOR|HOMING|CLOSE|ARCHIVE)\s*\](.*)$",
         clean_utt,
         flags=re.IGNORECASE | re.DOTALL,
     )
     if m_exit is not None:
-        inline_exit = m_exit.group(1).upper()
+        raw_exit = m_exit.group(1).upper()
+        inline_exit = "CLOSE" if raw_exit == "ARCHIVE" else raw_exit
         rem_utt = m_exit.group(2).strip()
         clean_utt = "" if re.fullmatch(r"[。．.！!？?~～…;；”\"’'）)\s]*", rem_utt) else rem_utt
     else:
         m_tail_exit = re.search(
-            r"^(.*?)\[\s*(?:决断|桌面选窗)\s*[:：]\s*(SLEEP|TORPOR|HOMING)\s*\][。．.！!？?~～…;；”\"’'）)\s]*$",
+            r"^(.*?)\[\s*(?:决断|桌面选窗)\s*[:：]\s*(SLEEP|TORPOR|HOMING|CLOSE|ARCHIVE)\s*\][。．.！!？?~～…;；”\"’'）)\s]*$",
             clean_utt,
             flags=re.IGNORECASE | re.DOTALL,
         )
         if m_tail_exit is not None:
-            inline_exit = m_tail_exit.group(2).upper()
+            raw_tail_exit = m_tail_exit.group(2).upper()
+            inline_exit = "CLOSE" if raw_tail_exit == "ARCHIVE" else raw_tail_exit
             clean_utt = m_tail_exit.group(1).strip()
         elif re.match(r"^\[\s*决断\s*[:：]\s*[A-Za-z_]+\s*\]\s*(.+)$", clean_utt, flags=re.DOTALL):
             # Strip accidental legacy bracket prefix so the workspace conversation stays natural prose

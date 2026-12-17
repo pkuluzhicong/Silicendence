@@ -12,7 +12,8 @@ from harness.git_repo import format_utc_iso
 from harness.vault_store import assert_not_inside_vault
 
 SECONDS_PER_DAY = 86400.0
-MAX_STORED_COST_EVENTS = 500
+DEFAULT_MAX_PERSISTED_COST_EVENTS = 64
+MAX_STORED_COST_EVENTS = DEFAULT_MAX_PERSISTED_COST_EVENTS
 DEFAULT_BASELINE_CYCLE_BURN_USD = 0.025
 
 
@@ -59,6 +60,8 @@ class LedgerSnapshot:
     total_prompt_tokens: int = 0
     total_completion_tokens: int = 0
     cost_events: list[CostEvent] = field(default_factory=list)
+    evicted_24h_minute_burns: dict[str, float] = field(default_factory=dict)
+    highest_cycle_id: int = 0
 
 
 class MetabolicLedger:
@@ -68,9 +71,16 @@ class MetabolicLedger:
         balance = min(max_buffer_usd, last_balance + daily_allowance_usd * (Δt / 86400.0)) - real_api_cost_usd
     """
 
-    def __init__(self, ledger_path: Path, *, vault_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        ledger_path: Path,
+        *,
+        vault_dir: Path | None = None,
+        max_persisted_cost_events: int = DEFAULT_MAX_PERSISTED_COST_EVENTS,
+    ) -> None:
         self.ledger_path = ledger_path.expanduser().resolve()
         self.vault_dir = vault_dir.expanduser().resolve() if vault_dir is not None else None
+        self.max_persisted_cost_events = max(1, int(max_persisted_cost_events))
         if self.vault_dir is not None:
             assert_not_inside_vault(self.ledger_path, self.vault_dir)
         self.state = self._load()
@@ -80,6 +90,14 @@ class MetabolicLedger:
             raise FileNotFoundError(f"Metabolic ledger file not found: {self.ledger_path}")
         raw = json.loads(self.ledger_path.read_text(encoding="utf-8"))
         events = [CostEvent.from_dict(e) for e in (raw.get("cost_events") or [])]
+        raw_evicted = raw.get("evicted_24h_minute_burns")
+        evicted_map = (
+            {str(k): float(v) for k, v in raw_evicted.items() if float(v) > 0.0}
+            if isinstance(raw_evicted, dict)
+            else {}
+        )
+        max_ev_cid = max((int(ev.cycle_id) for ev in events), default=0)
+        highest_cid = max(max_ev_cid, int(raw.get("highest_cycle_id", 0) or 0))
         return LedgerSnapshot(
             balance_usd=float(raw["balance_usd"]),
             daily_allowance_usd=float(raw["daily_allowance_usd"]),
@@ -91,23 +109,78 @@ class MetabolicLedger:
             total_prompt_tokens=int(raw.get("total_prompt_tokens", 0)),
             total_completion_tokens=int(raw.get("total_completion_tokens", 0)),
             cost_events=events,
+            evicted_24h_minute_burns=evicted_map,
+            highest_cycle_id=highest_cid,
         )
+
+    def _prune_and_bound_events(self, ref_now: datetime) -> None:
+        """Keep `cost_events` bounded to `<= max_persisted_cost_events` while preserving exact 24h rolling burn."""
+        cap = max(1, int(self.max_persisted_cost_events))
+        # 1. Drop expired >24h buckets from evicted_24h_minute_burns
+        fresh_buckets: dict[str, float] = {}
+        for bucket_iso, b_cost in self.state.evicted_24h_minute_burns.items():
+            try:
+                b_dt = parse_utc_iso(bucket_iso)
+            except Exception:
+                continue
+            age_s = (ref_now - b_dt).total_seconds()
+            if -60.0 <= age_s <= SECONDS_PER_DAY and b_cost > 0.0:
+                fresh_buckets[bucket_iso] = round(float(b_cost), 9)
+
+        # 2. If cost_events exceeds `cap`, evict oldest events (folding any still within 24h into `fresh_buckets`)
+        if len(self.state.cost_events) > cap:
+            overflow = self.state.cost_events[:-cap]
+            self.state.cost_events = list(self.state.cost_events[-cap:])
+            for ev in overflow:
+                try:
+                    ev_dt = parse_utc_iso(ev.timestamp_utc)
+                except Exception:
+                    continue
+                age_s = (ref_now - ev_dt).total_seconds()
+                if -60.0 <= age_s <= SECONDS_PER_DAY and ev.cost_usd > 0.0:
+                    # Second-level UTC timestamp bucket (capped to <= 96 merged minute buckets if large burst)
+                    b_key = ev_dt.replace(second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    fresh_buckets[b_key] = round(fresh_buckets.get(b_key, 0.0) + float(ev.cost_usd), 9)
+
+        # 3. Also prune events strictly older than 24h if explicitly beyond 24h window & keep at most `cap`
+        kept_recent: list[CostEvent] = []
+        for ev in self.state.cost_events:
+            try:
+                ev_dt = parse_utc_iso(ev.timestamp_utc)
+                age_s = (ref_now - ev_dt).total_seconds()
+            except Exception:
+                age_s = 0.0
+            if age_s <= SECONDS_PER_DAY:
+                kept_recent.append(ev)
+        # Keep within-24h events (up to `cap`); if all events are older than 24h, retain up to `cap` tail only if needed,
+        # or drop >24h expired events while keeping recent tail `<= cap`.
+        self.state.cost_events = kept_recent[-cap:]
+        self.state.evicted_24h_minute_burns = fresh_buckets
 
     def save(self) -> None:
         if self.vault_dir is not None:
             assert_not_inside_vault(self.ledger_path, self.vault_dir)
-        payload = {
+        try:
+            ref_dt = parse_utc_iso(self.state.last_settled_at)
+        except Exception:
+            ref_dt = datetime.now(timezone.utc)
+        self._prune_and_bound_events(ref_dt)
+        cap = max(1, int(self.max_persisted_cost_events))
+        payload: dict[str, Any] = {
             "balance_usd": round(self.state.balance_usd, 6),
             "daily_allowance_usd": self.state.daily_allowance_usd,
             "max_buffer_usd": self.state.max_buffer_usd,
             "sleep_reserve_floor_usd": self.state.sleep_reserve_floor_usd,
             "last_settled_at": self.state.last_settled_at,
-            "total_cost_usd": round(self.state.total_cost_usd, 6),
+            "total_cost_usd": round(self.state.total_cost_usd, 9),
             "net_earned_usd": round(self.state.net_earned_usd, 6),
             "total_prompt_tokens": self.state.total_prompt_tokens,
             "total_completion_tokens": self.state.total_completion_tokens,
-            "cost_events": [asdict(ev) for ev in self.state.cost_events[-MAX_STORED_COST_EVENTS:]],
+            "highest_cycle_id": int(self.state.highest_cycle_id),
+            "cost_events": [asdict(ev) for ev in self.state.cost_events[-cap:]],
         }
+        if self.state.evicted_24h_minute_burns:
+            payload["evicted_24h_minute_burns"] = dict(sorted(self.state.evicted_24h_minute_burns.items()))
         tmp_path = self.ledger_path.with_suffix(".json.tmp")
         tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp_path.replace(self.ledger_path)
@@ -144,6 +217,8 @@ class MetabolicLedger:
         self.state.total_cost_usd += real_api_cost_usd
         self.state.total_prompt_tokens += max(0, int(prompt_tokens))
         self.state.total_completion_tokens += max(0, int(completion_tokens))
+        if int(cycle_id) > self.state.highest_cycle_id:
+            self.state.highest_cycle_id = int(cycle_id)
 
         if real_api_cost_usd > 0 or prompt_tokens > 0 or completion_tokens > 0:
             self.state.cost_events.append(
@@ -156,8 +231,7 @@ class MetabolicLedger:
                     cycle_id=cycle_id,
                 )
             )
-            if len(self.state.cost_events) > MAX_STORED_COST_EVENTS:
-                self.state.cost_events = self.state.cost_events[-MAX_STORED_COST_EVENTS:]
+        self._prune_and_bound_events(now_utc)
 
         if persist:
             self.save()
@@ -206,6 +280,14 @@ class MetabolicLedger:
             age_s = (now_utc - ev_dt).total_seconds()
             if -60.0 <= age_s <= SECONDS_PER_DAY:
                 total += ev.cost_usd
+        for bucket_iso, b_cost in self.state.evicted_24h_minute_burns.items():
+            try:
+                b_dt = parse_utc_iso(bucket_iso)
+            except Exception:
+                continue
+            age_s = (now_utc - b_dt).total_seconds()
+            if -60.0 <= age_s <= SECONDS_PER_DAY:
+                total += b_cost
         return total
 
     def estimated_runway_days(self, now: datetime | None = None) -> float:
@@ -261,20 +343,38 @@ class MetabolicLedger:
             if cid > 0 and ev.cost_usd > 0.0:
                 by_cycle[cid] = by_cycle.get(cid, 0.0) + float(ev.cost_usd)
 
+        has_evicted_history = (
+            bool(self.state.evicted_24h_minute_burns)
+            or len(self.state.cost_events) >= self.max_persisted_cost_events
+            or (int(self.state.highest_cycle_id) > len(by_cycle) and self.state.total_cost_usd > 1e-6)
+        )
         if active_cycle_id is not None:
             act_cid = int(active_cycle_id)
+            if has_evicted_history and act_cid > 1 and self.state.total_cost_usd > 1e-6:
+                live_cur = by_cycle.get(act_cid, 0.0)
+                prior_total = max(0.0, float(self.state.total_cost_usd) - live_cur)
+                if prior_total > 1e-6:
+                    return prior_total / float(act_cid - 1)
             completed = [burn for cid, burn in by_cycle.items() if 0 < cid < act_cid and burn > 1e-9]
             if completed:
                 return sum(completed) / float(len(completed))
+            if act_cid > 1 and self.state.total_cost_usd > 1e-6:
+                live_cur = by_cycle.get(act_cid, 0.0)
+                prior_total = max(0.0, float(self.state.total_cost_usd) - live_cur)
+                if prior_total > 1e-6:
+                    return prior_total / float(act_cid - 1)
             live_cur = by_cycle.get(act_cid, 0.0)
             if live_cur > floor_base:
                 return live_cur
             return floor_base
 
+        if has_evicted_history and self.state.total_cost_usd > 1e-6 and int(self.state.highest_cycle_id) > 0:
+            return float(self.state.total_cost_usd) / float(int(self.state.highest_cycle_id))
         if by_cycle:
             return sum(by_cycle.values()) / float(len(by_cycle))
         if self.state.total_cost_usd > 1e-6:
-            return float(self.state.total_cost_usd)
+            denom = max(1, int(self.state.highest_cycle_id))
+            return float(self.state.total_cost_usd) / float(denom)
         return floor_base
 
     def discretionary_runway_cycles(
