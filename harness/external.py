@@ -28,6 +28,8 @@ MAX_JSON_DEEP_LIST_ITEMS = 10
 MAX_GEOJSON_STR_CHARS = 160
 MAX_GENERIC_JSON_STR_CHARS = 200
 DEFAULT_ICY_RADIO_PROBE_MAX_BYTES = 32768  # Strict 32 KiB max probe ceiling for live radio metadata
+DEFAULT_RADIO_AUDIO_SAMPLE_MAX_BYTES = 524288  # Strict 512 KiB max sample ceiling (~12-15s live radio stream)
+DEFAULT_IMAGE_FETCH_MAX_BYTES = 2 * 1024 * 1024  # Strict 2 MiB max image fetch ceiling for sensory frames
 
 _COMMERCIAL_PRICE_OR_DEAL_RE = re.compile(
     r"(?:"
@@ -1328,4 +1330,198 @@ class ExternalTextFetcher:
             "icy_description": icy_desc,
             "icy_metaint": metaint_val,
             "stream_title": stream_title,
+        }
+
+    async def sample_audio_stream(
+        self,
+        url: str,
+        *,
+        timeout_s: float = 16.0,
+        max_bytes: int = DEFAULT_RADIO_AUDIO_SAMPLE_MAX_BYTES,
+        max_duration_s: float = 15.0,
+    ) -> dict[str, Any]:
+        """Sample up to ~12–15s (`<= 512 KiB`) of live Icecast/Shoutcast audio with hop-by-hop SSRF guard.
+
+        Strips interleaved `icy-metaint` metadata blocks out of the returned `audio_bytes` while capturing
+        `stream_title`, `icy_name`, and `icy_genre` separately so subcortical blind listening can withhold
+        track/station spoilers until reveal.
+        """
+        import time
+
+        clean_url = self._validate_url(url)
+        current_url = clean_url
+        redirects_followed = 0
+        byte_cap = max(4096, min(DEFAULT_RADIO_AUDIO_SAMPLE_MAX_BYTES, int(max_bytes)))
+        sample_timeout = max(1.0, min(30.0, float(timeout_s)))
+        wall_cap = max(1.0, min(25.0, float(max_duration_s)))
+        headers = {
+            "User-Agent": "Silicendence-RadioTuner/0.3 (+https://github.com/pkuluzhicong/Silicendence; sensory-sample)",
+            "Icy-MetaData": "1",
+            "Accept": "*/*",
+        }
+
+        raw_buf = bytearray()
+        status_code = 0
+        resp_headers: dict[str, str] = {}
+        t_start = time.monotonic()
+
+        try:
+            async with httpx.AsyncClient(
+                timeout=sample_timeout,
+                follow_redirects=False,
+                transport=self.transport,
+            ) as client:
+                while True:
+                    raw_buf.clear()
+                    async with client.stream("GET", current_url, headers=headers) as resp:
+                        status_code = resp.status_code
+                        location = resp.headers.get("location", "").strip()
+                        if status_code in _REDIRECT_STATUS_CODES and location:
+                            if redirects_followed >= self.max_redirects:
+                                raise ExternalFetchError(
+                                    f"Exceeded max_redirects ({self.max_redirects}) for radio stream {clean_url}"
+                                )
+                            next_url = urljoin(current_url, location)
+                            current_url = self._validate_url(next_url)
+                            redirects_followed += 1
+                            continue
+
+                        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                        async for chunk in resp.aiter_bytes():
+                            rem = byte_cap - len(raw_buf)
+                            if rem <= 0:
+                                break
+                            if len(chunk) > rem:
+                                raw_buf.extend(chunk[:rem])
+                            else:
+                                raw_buf.extend(chunk)
+                            if len(raw_buf) >= byte_cap or (time.monotonic() - t_start) >= wall_cap:
+                                break
+                        break
+        except httpx.HTTPError as exc:
+            raise ExternalFetchError(f"Radio audio stream sample failed for {current_url}: {exc}") from exc
+
+        icy_name = _truncate_clean_str(resp_headers.get("icy-name", ""), 140)
+        icy_genre = _truncate_clean_str(resp_headers.get("icy-genre", ""), 100)
+        icy_br = _truncate_clean_str(resp_headers.get("icy-br", ""), 32)
+        icy_desc = _truncate_clean_str(resp_headers.get("icy-description", ""), 160)
+        content_type = _truncate_clean_str(resp_headers.get("content-type", ""), 80)
+        raw_metaint = resp_headers.get("icy-metaint", "").strip()
+        metaint_val = int(raw_metaint) if raw_metaint.isdigit() and int(raw_metaint) > 0 else None
+
+        audio_clean = bytearray()
+        stream_title = ""
+        if metaint_val is not None:
+            cursor = 0
+            total_len = len(raw_buf)
+            while cursor < total_len:
+                audio_end = min(total_len, cursor + metaint_val)
+                audio_clean.extend(raw_buf[cursor:audio_end])
+                cursor = audio_end
+                if cursor >= total_len:
+                    break
+                meta_blocks = raw_buf[cursor]
+                cursor += 1
+                meta_len = meta_blocks * 16
+                if meta_len > 0:
+                    meta_end = min(total_len, cursor + meta_len)
+                    meta_slice = bytes(raw_buf[cursor:meta_end])
+                    cursor = meta_end
+                    if not stream_title:
+                        raw_meta_text = meta_slice.rstrip(b"\x00").decode("utf-8", errors="replace")
+                        m_title = _ICY_STREAM_TITLE_RE.search(raw_meta_text)
+                        if m_title is not None:
+                            stream_title = _truncate_clean_str(m_title.group(1), 180)
+                        elif raw_meta_text.strip():
+                            stream_title = _truncate_clean_str(raw_meta_text, 180)
+        else:
+            audio_clean.extend(raw_buf)
+
+        return {
+            "ok": 200 <= status_code < 400 and len(audio_clean) > 0,
+            "url": sanitize_untrusted_text(clean_url),
+            "final_url": sanitize_untrusted_text(current_url),
+            "status_code": status_code,
+            "content_type": content_type,
+            "bytes_read": len(raw_buf),
+            "audio_bytes": bytes(audio_clean),
+            "icy_name": icy_name,
+            "icy_genre": icy_genre,
+            "icy_br": icy_br,
+            "icy_description": icy_desc,
+            "icy_metaint": metaint_val,
+            "stream_title": stream_title,
+        }
+
+    async def fetch_image_bytes(
+        self,
+        url: str,
+        *,
+        timeout_s: float = 8.0,
+        max_bytes: int = DEFAULT_IMAGE_FETCH_MAX_BYTES,
+    ) -> dict[str, Any]:
+        """Fetch raw image bytes (PNG/JPEG/WebP/GIF) with hop-by-hop SSRF validation and hard size cap."""
+        clean_url = self._validate_url(url)
+        current_url = clean_url
+        redirects_followed = 0
+        byte_cap = max(1024, min(DEFAULT_IMAGE_FETCH_MAX_BYTES, int(max_bytes)))
+        headers = {
+            "User-Agent": "Silicendence-Sensory/0.3 (+https://github.com/pkuluzhicong/Silicendence; image-frame)",
+            "Accept": "image/png, image/jpeg, image/webp, image/gif, */*;q=0.5",
+        }
+        buf = bytearray()
+        status_code = 0
+        content_type = "application/octet-stream"
+        try:
+            async with httpx.AsyncClient(
+                timeout=max(1.0, min(20.0, float(timeout_s))),
+                follow_redirects=False,
+                transport=self.transport,
+            ) as client:
+                while True:
+                    buf.clear()
+                    async with client.stream("GET", current_url, headers=headers) as resp:
+                        status_code = resp.status_code
+                        location = resp.headers.get("location", "").strip()
+                        if status_code in _REDIRECT_STATUS_CODES and location:
+                            if redirects_followed >= self.max_redirects:
+                                raise ExternalFetchError(
+                                    f"Exceeded max_redirects ({self.max_redirects}) for image {clean_url}"
+                                )
+                            next_url = urljoin(current_url, location)
+                            current_url = self._validate_url(next_url)
+                            redirects_followed += 1
+                            continue
+                        content_type = resp.headers.get("content-type", "application/octet-stream").split(";", 1)[0].strip()
+                        async for chunk in resp.aiter_bytes():
+                            rem = byte_cap - len(buf)
+                            if rem <= 0:
+                                break
+                            buf.extend(chunk[:rem])
+                            if len(buf) >= byte_cap:
+                                break
+                        break
+        except httpx.HTTPError as exc:
+            raise ExternalFetchError(f"Image fetch failed for {current_url}: {exc}") from exc
+
+        raw = bytes(buf)
+        # Magic-byte mime detection fallback
+        mime = content_type.lower()
+        if not mime.startswith("image/"):
+            if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                mime = "image/png"
+            elif raw.startswith(b"\xff\xd8\xff"):
+                mime = "image/jpeg"
+            elif raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+                mime = "image/webp"
+            elif raw.startswith((b"GIF87a", b"GIF89a")):
+                mime = "image/gif"
+        return {
+            "ok": 200 <= status_code < 400 and bool(raw) and mime.startswith("image/"),
+            "url": sanitize_untrusted_text(clean_url),
+            "final_url": sanitize_untrusted_text(current_url),
+            "status_code": status_code,
+            "mime_type": mime,
+            "bytes_read": len(raw),
+            "image_bytes": raw,
         }

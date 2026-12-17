@@ -28,10 +28,12 @@ from harness.probe import (
 from harness.provenance import count_effective_memory_chars
 from harness.recompile import StatelessRecompiler
 from harness.signer import (
+    DEFAULT_SDR_DRIVER,
     DEFAULT_SDR_FREQ_HZ,
     DEFAULT_SDR_GAIN_DB,
     DEFAULT_SDR_SAMPLE_BYTES,
     DEFAULT_SDR_SAMPLE_RATE_HZ,
+    VALID_SDR_DRIVERS,
     SignerError,
     get_payment_wallet_address,
     load_genesis_receipt,
@@ -618,9 +620,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional systemd service holding RTL-SDR (e.g. 'rtlsdr-airband') to pause for ~1s and auto-resume.",
     )
     entropy_opts_parent.add_argument(
+        "--sdr-driver",
+        dest="sdr_driver",
+        default=DEFAULT_SDR_DRIVER,
+        choices=list(VALID_SDR_DRIVERS),
+        help="Physical SDR RF entropy driver backend ('auto' | 'rtlsdr' | 'sdrplay' | 'soapysdr'; default: auto).",
+    )
+    entropy_opts_parent.add_argument(
         "--allow-os-entropy-only",
         action="store_true",
-        help="Explicitly permit single-source OS/HWRNG entropy degradation when RTL-SDR is absent.",
+        help="Explicitly permit single-source OS/HWRNG entropy degradation when physical SDR is absent.",
     )
 
     traveler_parser = sub.add_parser(
@@ -2109,6 +2118,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             sample_bytes=args.sample_bytes,
             pause_systemd_service=args.pause_service,
             allow_os_entropy_only=bool(args.allow_os_entropy_only),
+            sdr_driver=args.sdr_driver,
         )
         if args.as_json:
             print(json.dumps(diag.to_dict(), ensure_ascii=False, indent=2))
@@ -2121,7 +2131,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                 f"hwrng_detected={er.hwrng_detected} (driver={er.hwrng_driver}, bytes={er.hwrng_bytes_read})"
             )
             print(
-                f"  RTL-SDR Thermal RF  : used={er.rtl_sdr_used} | freq={er.frequency_hz}Hz | "
+                f"  SDR Thermal RF      : used={er.rtl_sdr_used} (driver={er.sdr_driver}) | freq={er.frequency_hz}Hz | "
                 f"bytes={er.sample_bytes} | shannon_H={er.shannon_entropy_bits} bits/byte"
             )
             if er.paused_service:
@@ -2183,6 +2193,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             sample_bytes=args.sample_bytes,
             pause_systemd_service=args.pause_service,
             allow_os_entropy_only=bool(args.allow_os_entropy_only),
+            sdr_driver=args.sdr_driver,
         )
         loaded_cfg = HarnessConfig.load(paths.config_file)
         if args.as_json:
@@ -2239,7 +2250,8 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             if info.get("home_recovery_path"):
                 print(f"  Home Recovery Capsule     : {info['home_recovery_path']}")
             print(
-                f"  Entropy Source            : rtl_sdr_used={receipt.entropy_receipt.rtl_sdr_used}, "
+                f"  Entropy Source            : rtl_sdr_used={receipt.entropy_receipt.rtl_sdr_used} "
+                f"(driver={receipt.entropy_receipt.sdr_driver}), "
                 f"hwrng_detected={receipt.entropy_receipt.hwrng_detected}, "
                 f"shannon_H={receipt.entropy_receipt.shannon_entropy_bits}"
             )
@@ -2281,6 +2293,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             sample_bytes=args.sample_bytes,
             pause_systemd_service=args.pause_service,
             allow_os_entropy_only=bool(args.allow_os_entropy_only),
+            sdr_driver=args.sdr_driver,
         )
         if args.as_json:
             print(
@@ -2488,6 +2501,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             sample_bytes=args.sample_bytes,
             pause_systemd_service=args.pause_service,
             allow_os_entropy_only=bool(args.allow_os_entropy_only),
+            sdr_driver=args.sdr_driver,
         )
         if args.as_json:
             print(json.dumps(rel_info, ensure_ascii=False, indent=2))

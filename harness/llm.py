@@ -228,10 +228,24 @@ class RawCompletionRequest:
     stop: tuple[str, ...] = ()
     logprobs: int | None = None
     presence_penalty: float = 0.0
+    reasoning_effort: str | None = None
+    image_data_uris: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.stop, tuple):
             object.__setattr__(self, "stop", tuple(str(s) for s in self.stop))
+        if not isinstance(self.image_data_uris, tuple):
+            object.__setattr__(self, "image_data_uris", tuple(str(u) for u in self.image_data_uris if str(u).strip()))
+        if self.reasoning_effort is not None:
+            clean_re = str(self.reasoning_effort).strip().lower()
+            if not clean_re:
+                object.__setattr__(self, "reasoning_effort", None)
+            elif clean_re not in VALID_REASONING_EFFORTS:
+                raise ValueError(
+                    f"Unsupported reasoning_effort {self.reasoning_effort!r}; expected one of {sorted(VALID_REASONING_EFFORTS)}"
+                )
+            elif clean_re != self.reasoning_effort:
+                object.__setattr__(self, "reasoning_effort", clean_re)
 
     @property
     def prompt_bytes(self) -> bytes:
@@ -320,7 +334,8 @@ class OpenAICompatibleAdapter(LLMAdapter):
         wire_messages: list[dict[str, Any]] = [
             {"role": "system", "content": request.system_prompt}
         ]
-        for msg in request.messages:
+        last_msg_idx = len(request.messages) - 1
+        for msg_idx, msg in enumerate(request.messages):
             if msg.role == "assistant":
                 entry: dict[str, Any] = {"role": "assistant", "content": msg.content or None}
                 if msg.tool_calls:
@@ -345,10 +360,23 @@ class OpenAICompatibleAdapter(LLMAdapter):
                     }
                 )
             else:
-                if (
+                # Sliding-window vision stripping: attach <= 1 thumbnail ONLY on the final user turn!
+                attach_uri = (
+                    msg.image_data_uris[0]
+                    if (msg_idx == last_msg_idx and msg.image_data_uris and msg.image_data_uris[0].startswith("data:image/"))
+                    else None
+                )
+                if attach_uri is not None:
+                    content_val: Any = [
+                        {"type": "text", "text": msg.content},
+                        {"type": "image_url", "image_url": {"url": attach_uri}},
+                    ]
+                    wire_messages.append({"role": "user", "content": content_val})
+                elif (
                     self.spec.merge_consecutive_user_messages
                     and wire_messages
                     and wire_messages[-1].get("role") == "user"
+                    and isinstance(wire_messages[-1].get("content"), str)
                 ):
                     prev_content = str(wire_messages[-1].get("content") or "")
                     if prev_content and msg.content:
@@ -501,6 +529,16 @@ class OpenAICompatibleAdapter(LLMAdapter):
             payload["logprobs"] = int(request.logprobs)
         if request.presence_penalty != 0.0 and not self._unsupported_raw_presence_penalty:
             payload["presence_penalty"] = float(request.presence_penalty)
+        if request.reasoning_effort and not self._reasoning_unsupported:
+            eff = request.reasoning_effort
+            if eff in ("disabled", "none"):
+                payload["reasoning"] = {"enabled": False}
+            elif eff in ("low", "medium", "high"):
+                payload["reasoning"] = {"effort": eff}
+        if request.image_data_uris:
+            valid_uris = [u for u in request.image_data_uris if str(u).startswith("data:image/")][:1]
+            if valid_uris:
+                payload["_silicendence_keyframe_uris"] = valid_uris
         return payload
 
     def _degrade_raw_from_http_400(self, error_text: str, sent_payload: dict[str, Any]) -> bool:
@@ -520,6 +558,13 @@ class OpenAICompatibleAdapter(LLMAdapter):
             and _mentions_presence_penalty_param(error_text)
         ):
             self._unsupported_raw_presence_penalty = True
+            degraded = True
+        if (
+            "reasoning" in sent_payload
+            and not self._reasoning_unsupported
+            and _mentions_reasoning_param(error_text)
+        ):
+            self._reasoning_unsupported = True
             degraded = True
         if degraded:
             logger.warning(

@@ -1170,7 +1170,12 @@ class HarnessRunner:
                             backend=exec_res.backend,
                             halted_by_reserve_floor=exec_res.halted_by_reserve_floor,
                         )
-                        uncompacted_tokens += _estimate_text_tokens(briefing_xml)
+                        combined_briefing_xml = (
+                            "\n\n".join([briefing_xml, *exec_res.sensory_projections])
+                            if exec_res.sensory_projections
+                            else briefing_xml
+                        )
+                        uncompacted_tokens += _estimate_text_tokens(combined_briefing_xml)
                         peak_uncompacted_tokens = max(peak_uncompacted_tokens, uncompacted_tokens)
                         self._append_cycle_log(
                             cycle_log_path,
@@ -1187,6 +1192,8 @@ class HarnessRunner:
                                 "referenced_vault_ids": list(exec_res.referenced_vault_ids),
                                 "truncated": exec_res.truncated,
                                 "halted_by_reserve_floor": exec_res.halted_by_reserve_floor,
+                                "pi_sensory_calls": int(exec_res.pi_sensory_calls),
+                                "sensory_outcomes": list(exec_res.sensory_outcomes),
                             },
                         )
 
@@ -1225,7 +1232,10 @@ class HarnessRunner:
                             )
                             active_ws.append_exchange(
                                 avatar_utterance=utt,
-                                assistant_trusted_envelope=f"{briefing_xml}\n\n{floor_xml}",
+                                assistant_trusted_envelope=f"{combined_briefing_xml}\n\n{floor_xml}",
+                                assistant_image_data_uris=(
+                                    exec_res.keyframe_data_uris[:1] if self.config.principal_direct_vision else ()
+                                ),
                                 max_turns=self.config.max_turns_per_workspace_context,
                                 cycle_id=cycle_id,
                                 receipt_line=rcpt_str,
@@ -1234,7 +1244,10 @@ class HarnessRunner:
 
                         active_ws.append_exchange(
                             avatar_utterance=utt,
-                            assistant_trusted_envelope=briefing_xml,
+                            assistant_trusted_envelope=combined_briefing_xml,
+                            assistant_image_data_uris=(
+                                exec_res.keyframe_data_uris[:1] if self.config.principal_direct_vision else ()
+                            ),
                             max_turns=self.config.max_turns_per_workspace_context,
                             cycle_id=cycle_id,
                             receipt_line=rcpt_str,
@@ -1263,6 +1276,7 @@ class HarnessRunner:
                         else:
                             trace_msg = f"外派查核({host_hint or '本轮简报'})：{utt_short}"
                         _append_day_trace(active_ws.handle, active_ws.title, trace_msg)
+                        last_sensory = exec_res.sensory_outcomes[-1] if exec_res.sensory_outcomes else None
                         gate_net.record_step_outcome(
                             StepDriveOutcome(
                                 activity="leisure" if is_leisure_step else ("focus" if exec_res.referenced_vault_ids else "explore"),
@@ -1272,6 +1286,21 @@ class HarnessRunner:
                                 high_load_focus=bool(not is_leisure_step and (exec_res.steps_used >= 2 or exec_res.referenced_vault_ids)),
                                 cognitive_fatigue=sensors["cognitive_fatigue"],
                                 sensory_quota_ratio=cycle_fetch_quota.remaining / float(max(1, cycle_fetch_quota.limit)),
+                                sensory_surprise=(
+                                    float(last_sensory["surprise"])
+                                    if isinstance(last_sensory, dict) and last_sensory.get("surprise") is not None
+                                    else None
+                                ),
+                                sensory_resolution=(
+                                    float(last_sensory["resolution"])
+                                    if isinstance(last_sensory, dict) and last_sensory.get("resolution") is not None
+                                    else None
+                                ),
+                                sensory_regime=(
+                                    str(last_sensory.get("regime") or "")
+                                    if isinstance(last_sensory, dict)
+                                    else None
+                                ),
                             ),
                             prev_sensors=sensors,
                         )
@@ -1434,6 +1463,7 @@ class HarnessRunner:
                         tools=gateway.available_tools(),
                         max_tokens=wake_max_tokens,
                         temperature=self.config.primary_model.temperature,
+                        reasoning_effort="disabled" if self.config.primary_model.effective_family == "qwen" else None,
                     )
                     resp = await self.primary_adapter.complete(req)
 
@@ -2003,6 +2033,7 @@ class HarnessRunner:
                 tools=gateway.available_tools(),
                 max_tokens=self.config.primary_model.max_output_tokens,
                 temperature=self.config.primary_model.temperature,
+                reasoning_effort="medium" if self.config.primary_model.effective_family == "qwen" else None,
             )
             resp_sleep = await self.primary_adapter.complete(req_sleep)
 

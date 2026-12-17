@@ -118,6 +118,7 @@ from harness.workspaces import WorkspaceRegistry, apply_manage_workspaces_tool_c
 from harness.signer import (
     DEFAULT_HWRNG_CURRENT,
     DEFAULT_HWRNG_DEVICE,
+    DEFAULT_SDR_DRIVER,
     DEFAULT_SDR_FREQ_HZ,
     DEFAULT_SDR_GAIN_DB,
     DEFAULT_SDR_SAMPLE_BYTES,
@@ -1956,6 +1957,7 @@ def initialize_traveler_data_dir(
     sample_bytes: int = DEFAULT_SDR_SAMPLE_BYTES,
     pause_systemd_service: str | None = None,
     allow_os_entropy_only: bool = False,
+    sdr_driver: str = DEFAULT_SDR_DRIVER,
     now: datetime | None = None,
     hwrng_device_path: Path = DEFAULT_HWRNG_DEVICE,
     hwrng_current_path: Path = DEFAULT_HWRNG_CURRENT,
@@ -2316,6 +2318,7 @@ def initialize_traveler_data_dir(
         sample_bytes=sample_bytes,
         pause_systemd_service=pause_systemd_service,
         allow_os_entropy_only=allow_os_entropy_only,
+        sdr_driver=sdr_driver,
         payment_network=base_cfg.x402_network,
         payment_asset=base_cfg.x402_asset_address,
         now=now_dt,
@@ -2702,6 +2705,7 @@ def relaunch_traveler(
     sample_bytes: int = DEFAULT_SDR_SAMPLE_BYTES,
     pause_systemd_service: str | None = None,
     allow_os_entropy_only: bool = False,
+    sdr_driver: str = DEFAULT_SDR_DRIVER,
     now: datetime | None = None,
     hwrng_device_path: Path = DEFAULT_HWRNG_DEVICE,
     hwrng_current_path: Path = DEFAULT_HWRNG_CURRENT,
@@ -3054,6 +3058,7 @@ def relaunch_traveler(
             sample_bytes=sample_bytes,
             pause_systemd_service=pause_systemd_service,
             allow_os_entropy_only=allow_os_entropy_only,
+            sdr_driver=sdr_driver,
             payment_network=cfg.x402_network,
             payment_asset=cfg.x402_asset_address,
             now=now_dt,
@@ -5445,6 +5450,8 @@ class TravelerRunner:
                                 "visited_urls": list(exec_res.visited_urls),
                                 "truncated": exec_res.truncated,
                                 "halted_by_reserve_floor": exec_res.halted_by_reserve_floor,
+                                "pi_sensory_calls": int(exec_res.pi_sensory_calls),
+                                "sensory_outcomes": list(exec_res.sensory_outcomes),
                             },
                         )
 
@@ -5456,7 +5463,12 @@ class TravelerRunner:
                             backend=exec_res.backend,
                             halted_by_reserve_floor=exec_res.halted_by_reserve_floor,
                         )
-                        uncompacted_tokens += _estimate_text_tokens(briefing_xml)
+                        combined_briefing_xml = (
+                            "\n\n".join([briefing_xml, *exec_res.sensory_projections])
+                            if exec_res.sensory_projections
+                            else briefing_xml
+                        )
+                        uncompacted_tokens += _estimate_text_tokens(combined_briefing_xml)
                         peak_uncompacted_tokens = max(peak_uncompacted_tokens, uncompacted_tokens)
                         url_summary = [
                             f"{u.get('final_url') or u.get('url')} (HTTP {u.get('status_code')})"
@@ -5482,7 +5494,10 @@ class TravelerRunner:
                             pending_trusted_envelope = floor_xml
                             active_ws.append_exchange(
                                 avatar_utterance=utt,
-                                assistant_trusted_envelope=f"{briefing_xml}\n\n{floor_xml}",
+                                assistant_trusted_envelope=f"{combined_briefing_xml}\n\n{floor_xml}",
+                                assistant_image_data_uris=(
+                                    exec_res.keyframe_data_uris[:1] if self.config.principal_direct_vision else ()
+                                ),
                                 max_turns=self.config.max_turns_per_workspace_context,
                                 cycle_id=cycle_id,
                                 receipt_line=rcpt_str,
@@ -5499,7 +5514,10 @@ class TravelerRunner:
                             pending_trusted_envelope = ceil_xml
                             active_ws.append_exchange(
                                 avatar_utterance=utt,
-                                assistant_trusted_envelope=f"{briefing_xml}\n\n{ceil_xml}",
+                                assistant_trusted_envelope=f"{combined_briefing_xml}\n\n{ceil_xml}",
+                                assistant_image_data_uris=(
+                                    exec_res.keyframe_data_uris[:1] if self.config.principal_direct_vision else ()
+                                ),
                                 max_turns=self.config.max_turns_per_workspace_context,
                                 cycle_id=cycle_id,
                                 receipt_line=rcpt_str,
@@ -5508,7 +5526,10 @@ class TravelerRunner:
 
                         active_ws.append_exchange(
                             avatar_utterance=utt,
-                            assistant_trusted_envelope=briefing_xml,
+                            assistant_trusted_envelope=combined_briefing_xml,
+                            assistant_image_data_uris=(
+                                exec_res.keyframe_data_uris[:1] if self.config.principal_direct_vision else ()
+                            ),
                             max_turns=self.config.max_turns_per_workspace_context,
                             cycle_id=cycle_id,
                             receipt_line=rcpt_str,
@@ -5539,6 +5560,7 @@ class TravelerRunner:
                         else:
                             trace_msg = f"外派查核({host_hint or '本轮简报'})：{utt_short}"
                         _append_traveler_day_trace(active_ws.handle, active_ws.title, trace_msg)
+                        last_sensory = exec_res.sensory_outcomes[-1] if exec_res.sensory_outcomes else None
                         gate_net.record_step_outcome(
                             StepDriveOutcome(
                                 activity="leisure" if is_leisure_step else ("focus" if exec_res.referenced_vault_ids else "explore"),
@@ -5548,6 +5570,21 @@ class TravelerRunner:
                                 high_load_focus=bool(not is_leisure_step and (exec_res.steps_used >= 2 or exec_res.referenced_vault_ids)),
                                 cognitive_fatigue=sensors["cognitive_fatigue"],
                                 sensory_quota_ratio=cycle_fetch_quota.remaining / float(max(1, cycle_fetch_quota.limit)),
+                                sensory_surprise=(
+                                    float(last_sensory["surprise"])
+                                    if isinstance(last_sensory, dict) and last_sensory.get("surprise") is not None
+                                    else None
+                                ),
+                                sensory_resolution=(
+                                    float(last_sensory["resolution"])
+                                    if isinstance(last_sensory, dict) and last_sensory.get("resolution") is not None
+                                    else None
+                                ),
+                                sensory_regime=(
+                                    str(last_sensory.get("regime") or "")
+                                    if isinstance(last_sensory, dict)
+                                    else None
+                                ),
                             ),
                             prev_sensors=sensors,
                         )
@@ -6430,6 +6467,7 @@ class TravelerRunner:
                 tools=gateway.available_tools(),
                 max_tokens=self.config.primary_model.max_output_tokens,
                 temperature=self.config.primary_model.temperature,
+                reasoning_effort="medium" if self.config.primary_model.effective_family == "qwen" else None,
             )
             resp_sleep, sleep_cost, _sleep_settlement = await self._complete_primary_with_telemetry(
                 req_sleep,
@@ -6978,6 +7016,7 @@ class TravelerRunner:
                         tools=gateway.available_tools(),
                         max_tokens=homing_max_tokens,
                         temperature=self.config.primary_model.temperature,
+                        reasoning_effort="medium" if self.config.primary_model.effective_family == "qwen" else None,
                     ),
                     phase="HOMING",
                     turn_no=homing_turns,

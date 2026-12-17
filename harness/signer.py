@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from typing import Any
 
 from cryptography.exceptions import InvalidSignature
@@ -48,7 +49,10 @@ DEFAULT_SDR_GAIN_DB = 35.0
 DEFAULT_SDR_SAMPLE_BYTES = 2_097_152  # 2 MiB raw 8-bit I/Q (~0.5s capture)
 
 MIN_SHANNON_ENTROPY_BITS = 5.5
-MAX_DOMINANT_BYTE_FRACTION = 0.95
+MAX_DOMINANT_BYTE_FRACTION = 0.15
+
+VALID_SDR_DRIVERS: tuple[str, ...] = ("auto", "rtlsdr", "sdrplay", "soapysdr")
+DEFAULT_SDR_DRIVER = "auto"
 
 DEFAULT_HWRNG_DEVICE = Path("/dev/hwrng")
 DEFAULT_HWRNG_CURRENT = Path("/sys/class/misc/hw_random/rng_current")
@@ -247,18 +251,25 @@ class EntropyReceipt:
     service_recovered: bool | None = None
     allow_os_entropy_only: bool = False
     degraded_reason: str | None = None
+    sdr_driver: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> EntropyReceipt:
+        rtl_used = bool(data.get("rtl_sdr_used", False))
+        raw_driver = data.get("sdr_driver")
+        if raw_driver is not None and str(raw_driver).strip():
+            eff_driver: str | None = str(raw_driver).strip().lower()
+        else:
+            eff_driver = "rtlsdr" if rtl_used else None
         return cls(
             os_urandom_bytes=int(data.get("os_urandom_bytes", 32)),
             hwrng_detected=bool(data.get("hwrng_detected", False)),
             hwrng_driver=str(data["hwrng_driver"]) if data.get("hwrng_driver") is not None else None,
             hwrng_bytes_read=int(data.get("hwrng_bytes_read", 0)),
-            rtl_sdr_used=bool(data.get("rtl_sdr_used", False)),
+            rtl_sdr_used=rtl_used,
             frequency_hz=int(data.get("frequency_hz", DEFAULT_SDR_FREQ_HZ)),
             sample_rate_hz=int(data.get("sample_rate_hz", DEFAULT_SDR_SAMPLE_RATE_HZ)),
             gain_db=float(data.get("gain_db", DEFAULT_SDR_GAIN_DB)),
@@ -273,6 +284,7 @@ class EntropyReceipt:
             service_recovered=bool(data["service_recovered"]) if data.get("service_recovered") is not None else None,
             allow_os_entropy_only=bool(data.get("allow_os_entropy_only", False)),
             degraded_reason=str(data["degraded_reason"]) if data.get("degraded_reason") is not None else None,
+            sdr_driver=eff_driver,
         )
 
 
@@ -593,6 +605,312 @@ def _capture_iq_via_ctypes_librtlsdr(
         lib.rtlsdr_close(dev)
 
 
+def _normalize_sdr_driver(sdr_driver: str | None) -> str:
+    clean = str(sdr_driver or DEFAULT_SDR_DRIVER).strip().lower() or DEFAULT_SDR_DRIVER
+    if clean not in VALID_SDR_DRIVERS:
+        raise ValueError(f"Unsupported sdr_driver {sdr_driver!r}; expected one of {VALID_SDR_DRIVERS}")
+    return clean
+
+
+def _capture_iq_via_python_soapysdr(
+    *,
+    driver: str,
+    frequency_hz: int,
+    sample_rate_hz: int,
+    gain_db: float,
+    sample_bytes: int,
+) -> tuple[bytearray, float, str]:
+    """Capture `>= sample_bytes` raw un-demodulated I/Q thermal-noise bytes via Python `SoapySDR` bindings."""
+    import SoapySDR  # type: ignore[import-not-found]
+    import numpy as np
+
+    dev_args: dict[str, str] = {"driver": "sdrplay"} if driver == "sdrplay" else {}
+    sdr = SoapySDR.Device(dev_args)
+    stream = None
+    rx_buf: Any = None
+    eff_driver = "sdrplay" if driver == "sdrplay" else str(sdr.getDriverKey() or "soapysdr").strip().lower()
+    eff_gain_db = float(gain_db)
+    try:
+        sdr.setSampleRate(SoapySDR.SOAPY_SDR_RX, 0, float(sample_rate_hz))
+        sdr.setFrequency(SoapySDR.SOAPY_SDR_RX, 0, float(frequency_hz))
+        try:
+            sdr.setGainMode(SoapySDR.SOAPY_SDR_RX, 0, False)
+        except Exception:
+            pass
+        try:
+            gain_names = list(sdr.listGains(SoapySDR.SOAPY_SDR_RX, 0))
+        except Exception:
+            gain_names = []
+        if "IFGR" in gain_names:
+            # SDRplay IFGR is attenuation (20..59 dB): moderate 32 dB prevents ADC clipping while keeping live noise
+            try:
+                sdr.setGain(SoapySDR.SOAPY_SDR_RX, 0, "IFGR", 32.0)
+                if "RFGR" in gain_names:
+                    sdr.setGain(SoapySDR.SOAPY_SDR_RX, 0, "RFGR", 0.0)
+                eff_gain_db = 32.0
+            except Exception:
+                pass
+        else:
+            try:
+                g_range = sdr.getGainRange(SoapySDR.SOAPY_SDR_RX, 0)
+                clamped_g = max(float(g_range.minimum()), min(float(g_range.maximum()), float(gain_db)))
+                sdr.setGain(SoapySDR.SOAPY_SDR_RX, 0, clamped_g)
+                eff_gain_db = clamped_g
+            except Exception:
+                pass
+
+        # CS16 is universally supported across SDRplay RSP 12/14-bit ADCs; extract un-demodulated LSBs per I/Q sample
+        stream = sdr.setupStream(SoapySDR.SOAPY_SDR_RX, SoapySDR.SOAPY_SDR_CS16)
+        sdr.activateStream(stream)
+        chunk_samples = 65536
+        rx_buf = np.zeros(chunk_samples * 2, dtype=np.int16)
+
+        # Discard initial PLL/AGC settle block
+        for _ in range(2):
+            _ = sdr.readStream(stream, [rx_buf], chunk_samples, timeoutUs=500_000)
+
+        out_buf = bytearray()
+        max_reads = max(32, (sample_bytes // chunk_samples) * 4 + 16)
+        for _ in range(max_reads):
+            sr = sdr.readStream(stream, [rx_buf], chunk_samples, timeoutUs=500_000)
+            if sr.ret <= 0:
+                continue
+            # 2 int16 values per complex sample -> take raw little-endian LSB of each I and Q sample
+            valid_vals = rx_buf[: sr.ret * 2]
+            lsb_bytes = (valid_vals.view(np.uint8)[0::2]).tobytes()
+            needed = sample_bytes - len(out_buf)
+            if needed <= 0:
+                break
+            out_buf.extend(lsb_bytes[:needed])
+            if len(out_buf) >= sample_bytes:
+                break
+
+        if len(out_buf) < sample_bytes:
+            raise EntropyHealthError(
+                f"Incomplete SoapySDR ({eff_driver}) capture: received {len(out_buf)} bytes, expected {sample_bytes} bytes."
+            )
+        return out_buf, eff_gain_db, eff_driver
+    finally:
+        if rx_buf is not None:
+            try:
+                rx_buf.fill(0)
+            except Exception:
+                pass
+        if stream is not None:
+            try:
+                sdr.deactivateStream(stream)
+            except Exception:
+                pass
+            try:
+                sdr.closeStream(stream)
+            except Exception:
+                pass
+
+
+def _capture_iq_via_soapysdr_helper_python(
+    *,
+    driver: str,
+    frequency_hz: int,
+    sample_rate_hz: int,
+    gain_db: float,
+    sample_bytes: int,
+    timeout_s: float = 20.0,
+) -> tuple[bytearray, float, str]:
+    """Fallback invoking system/Homebrew Python with `SoapySDR` when project `.venv` lacks native bindings."""
+    script = (
+        "import glob, os, sys, time\n"
+        "_out_fd = os.dup(1)\n"
+        "os.dup2(2, 1)\n"
+        "import SoapySDR, numpy as np\n"
+        "_pdir = os.environ.get('SOAPY_SDR_PLUGIN_PATH', '')\n"
+        "if _pdir and os.path.isdir(_pdir):\n"
+        "    for _so in glob.glob(os.path.join(_pdir, '*.so')):\n"
+        "        try:\n"
+        "            SoapySDR.loadModule(_so)\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "drv = sys.argv[1]; freq = float(sys.argv[2]); sr = float(sys.argv[3]); "
+        "gain = float(sys.argv[4]); nbytes = int(sys.argv[5])\n"
+        "dev = SoapySDR.Device('driver=sdrplay' if drv == 'sdrplay' else '')\n"
+        "dev.setSampleRate(SoapySDR.SOAPY_SDR_RX, 0, sr)\n"
+        "dev.setFrequency(SoapySDR.SOAPY_SDR_RX, 0, freq)\n"
+        "try:\n"
+        "    dev.setGainMode(SoapySDR.SOAPY_SDR_RX, 0, False)\n"
+        "except Exception:\n"
+        "    pass\n"
+        "try:\n"
+        "    gnames = list(dev.listGains(SoapySDR.SOAPY_SDR_RX, 0))\n"
+        "    if 'IFGR' in gnames:\n"
+        "        dev.setGain(SoapySDR.SOAPY_SDR_RX, 0, 'IFGR', 32.0)\n"
+        "        if 'RFGR' in gnames:\n"
+        "            dev.setGain(SoapySDR.SOAPY_SDR_RX, 0, 'RFGR', 0.0)\n"
+        "    else:\n"
+        "        dev.setGain(SoapySDR.SOAPY_SDR_RX, 0, gain)\n"
+        "except Exception:\n"
+        "    pass\n"
+        "st = dev.setupStream(SoapySDR.SOAPY_SDR_RX, SoapySDR.SOAPY_SDR_CS16, [0])\n"
+        "mtu = max(16384, int(dev.getStreamMTU(st) or 20480))\n"
+        "dev.activateStream(st)\n"
+        "buf = np.zeros(mtu * 2, dtype=np.int16)\n"
+        "out = bytearray()\n"
+        "try:\n"
+        "    warm = 0\n"
+        "    for _ in range(40):\n"
+        "        r = dev.readStream(st, [buf], mtu, 0, 200000)\n"
+        "        if r.ret > 0:\n"
+        "            warm += 1\n"
+        "            if warm >= 2:\n"
+        "                break\n"
+        "        else:\n"
+        "            time.sleep(0.02)\n"
+        "    deadline = time.monotonic() + 12.0\n"
+        "    while len(out) < nbytes and time.monotonic() < deadline:\n"
+        "        r = dev.readStream(st, [buf], mtu, 0, 200000)\n"
+        "        if r.ret <= 0:\n"
+        "            time.sleep(0.015)\n"
+        "            continue\n"
+        "        chunk = buf[:r.ret * 2].view(np.uint8)[0::2].tobytes()\n"
+        "        need = nbytes - len(out)\n"
+        "        out.extend(chunk[:need])\n"
+        "    with os.fdopen(_out_fd, 'wb') as _outf:\n"
+        "        _outf.write(out)\n"
+        "        _outf.flush()\n"
+        "finally:\n"
+        "    buf.fill(0)\n"
+        "    dev.deactivateStream(st)\n"
+        "    dev.closeStream(st)\n"
+    )
+    py_candidates: list[str] = []
+    env_py = os.environ.get("SILICENDENCE_SOAPY_PYTHON", "").strip()
+    if env_py:
+        py_candidates.append(env_py)
+    micromamba_py = Path.home() / ".local" / "micromamba" / "envs" / "sdr" / "bin" / "python"
+    if micromamba_py.is_file():
+        py_candidates.append(str(micromamba_py))
+    for cand in (sys.executable, "/opt/homebrew/bin/python3", "/usr/local/bin/python3", "python3"):
+        if cand and cand not in py_candidates:
+            py_candidates.append(cand)
+    sub_env = dict(os.environ)
+    mm_mod_dir = Path.home() / ".local" / "micromamba" / "envs" / "sdr" / "lib" / "SoapySDR" / "modules0.8"
+    if mm_mod_dir.is_dir() and not sub_env.get("SOAPY_SDR_PLUGIN_PATH"):
+        sub_env["SOAPY_SDR_PLUGIN_PATH"] = str(mm_mod_dir)
+    last_err = ""
+    for py_bin in py_candidates:
+        try:
+            proc = _default_subprocess_run(
+                [
+                    py_bin,
+                    "-c",
+                    script,
+                    driver,
+                    str(int(frequency_hz)),
+                    str(int(sample_rate_hz)),
+                    f"{float(gain_db):.1f}",
+                    str(int(sample_bytes)),
+                ],
+                capture_output=True,
+                check=False,
+                timeout=timeout_s,
+                env=sub_env,
+            )
+        except (FileNotFoundError, subprocess.SubprocessError, OSError) as exc:
+            last_err = str(exc)
+            continue
+        if proc.returncode == 0 and isinstance(proc.stdout, (bytes, bytearray)) and len(proc.stdout) >= sample_bytes:
+            return bytearray(proc.stdout[:sample_bytes]), float(gain_db), ("sdrplay" if driver == "sdrplay" else "soapysdr")
+        last_err = _stderr_text(proc) or f"{py_bin} exited with code {proc.returncode}"
+    raise EntropyHealthError(f"SoapySDR ({driver}) Python capture unavailable: {last_err}")
+
+
+def _capture_iq_via_soapysdr_backend(
+    *,
+    driver: str,
+    frequency_hz: int,
+    sample_rate_hz: int,
+    gain_db: float,
+    sample_bytes: int,
+    runner: Callable[..., subprocess.CompletedProcess[Any]],
+    is_live_default_runner: bool,
+    sdr_timeout_s: float = 20.0,
+) -> tuple[bytearray, float, str]:
+    """Capture raw I/Q bytes via `SoapySDR` (Python binding or `rx_sdr` CLI with DI `runner` support)."""
+    eff_driver = "sdrplay" if driver == "sdrplay" else "soapysdr"
+    if is_live_default_runner:
+        try:
+            return _capture_iq_via_python_soapysdr(
+                driver=eff_driver,
+                frequency_hz=frequency_hz,
+                sample_rate_hz=sample_rate_hz,
+                gain_db=gain_db,
+                sample_bytes=sample_bytes,
+            )
+        except ImportError:
+            pass
+        except EntropyHealthError:
+            raise
+        except Exception as exc:
+            logger.debug("In-process Python SoapySDR capture failed (%s); trying CLI/helper fallback.", exc)
+
+    soapy_cmd = ["rx_sdr"]
+    if eff_driver == "sdrplay":
+        soapy_cmd.extend(["-d", "driver=sdrplay"])
+    soapy_cmd.extend(
+        [
+            "-F",
+            "CS8",
+            "-f",
+            str(int(frequency_hz)),
+            "-s",
+            str(int(sample_rate_hz)),
+            "-g",
+            f"{float(gain_db):.1f}",
+            "-n",
+            str(max(1, int(sample_bytes) // 2)),
+            "-",
+        ]
+    )
+    try:
+        proc = runner(soapy_cmd, capture_output=True, check=False, timeout=sdr_timeout_s)
+    except FileNotFoundError as exc:
+        if is_live_default_runner:
+            return _capture_iq_via_soapysdr_helper_python(
+                driver=eff_driver,
+                frequency_hz=frequency_hz,
+                sample_rate_hz=sample_rate_hz,
+                gain_db=gain_db,
+                sample_bytes=sample_bytes,
+                timeout_s=sdr_timeout_s,
+            )
+        raise EntropyHealthError(f"`rx_sdr` (SoapySDR/{eff_driver}) binary not found in PATH.") from exc
+    except subprocess.SubprocessError as exc:
+        raise EntropyHealthError(f"`rx_sdr` (SoapySDR/{eff_driver}) subprocess failed: {exc}") from exc
+
+    if proc.returncode != 0:
+        if is_live_default_runner:
+            try:
+                return _capture_iq_via_soapysdr_helper_python(
+                    driver=eff_driver,
+                    frequency_hz=frequency_hz,
+                    sample_rate_hz=sample_rate_hz,
+                    gain_db=gain_db,
+                    sample_bytes=sample_bytes,
+                    timeout_s=sdr_timeout_s,
+                )
+            except EntropyHealthError:
+                pass
+        raise EntropyHealthError(
+            f"`rx_sdr` ({eff_driver}) exited with code {proc.returncode}: {_stderr_text(proc) or 'device error'}"
+        )
+
+    out_buf = bytearray()
+    raw_out = proc.stdout
+    if isinstance(raw_out, (bytes, bytearray)):
+        out_buf.extend(raw_out)
+    elif raw_out is not None:
+        out_buf.extend(str(raw_out).encode("latin1", errors="replace"))
+    return out_buf, float(gain_db), eff_driver
+
+
 def _extract_sdr_digest_with_service_courtesy(
     *,
     frequency_hz: int = DEFAULT_SDR_FREQ_HZ,
@@ -601,15 +919,17 @@ def _extract_sdr_digest_with_service_courtesy(
     sample_bytes: int = DEFAULT_SDR_SAMPLE_BYTES,
     pause_systemd_service: str | None = None,
     allow_os_entropy_only: bool = False,
+    sdr_driver: str = DEFAULT_SDR_DRIVER,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
     allow_ctypes_librtlsdr_fallback: bool | None = None,
     sdr_timeout_s: float = 15.0,
-) -> tuple[bytearray, bool, float | None, float | None, float, str | None, bool | None, str | None]:
-    """Capture 2 MiB raw I/Q thermal noise via `rtl_sdr`, hash with SHA-512, and zero raw I/Q in memory.
+) -> tuple[bytearray, bool, float | None, float | None, float, str | None, bool | None, str | None, str | None]:
+    """Capture 2 MiB raw I/Q thermal noise via `rtl_sdr` or `SoapySDR/SDRplay`, hash with SHA-512, and zero raw I/Q.
 
     If `pause_systemd_service` is specified and currently `active`, pauses it inside a strict `try ... finally`
     block and unconditionally restarts + verifies `active` recovery in `finally`.
     """
+    norm_driver = _normalize_sdr_driver(sdr_driver)
     runner = subprocess_runner if subprocess_runner is not None else _default_subprocess_run
 
     svc_name: str | None = None
@@ -624,7 +944,7 @@ def _extract_sdr_digest_with_service_courtesy(
     service_recovered: bool | None = None
     used_sudo_for_stop = False
 
-    if svc_name is not None:
+    if svc_name is not None and norm_driver in ("auto", "rtlsdr"):
         try:
             chk = runner(["systemctl", "is-active", svc_name], capture_output=True, check=False, timeout=5.0)
             was_service_active = (chk.returncode == 0) or (_stdout_text(chk) == "active")
@@ -634,7 +954,15 @@ def _extract_sdr_digest_with_service_courtesy(
     iq_buf = bytearray()
     sdr_digest = bytearray()
     effective_gain_db = float(gain_db)
+    resolved_driver: str | None = None
     primary_exc: BaseException | None = None
+
+    use_ctypes_fb = (
+        allow_ctypes_librtlsdr_fallback
+        if allow_ctypes_librtlsdr_fallback is not None
+        else (subprocess_runner is None and _default_subprocess_run is _ORIG_DEFAULT_SUBPROCESS_RUN)
+    )
+    is_live_default_runner = bool(use_ctypes_fb)
 
     try:
         if was_service_active and svc_name is not None:
@@ -654,52 +982,92 @@ def _extract_sdr_digest_with_service_courtesy(
                     )
                 used_sudo_for_stop = True
 
-        rtl_cmd = [
-            "rtl_sdr",
-            "-f",
-            str(int(frequency_hz)),
-            "-s",
-            str(int(sample_rate_hz)),
-            "-g",
-            f"{float(gain_db):.1f}",
-            "-n",
-            str(int(sample_bytes)),
-            "-",
-        ]
+        if norm_driver in ("sdrplay", "soapysdr"):
+            captured_soapy, effective_gain_db, resolved_driver = _capture_iq_via_soapysdr_backend(
+                driver=norm_driver,
+                frequency_hz=frequency_hz,
+                sample_rate_hz=sample_rate_hz,
+                gain_db=gain_db,
+                sample_bytes=sample_bytes,
+                runner=runner,
+                is_live_default_runner=is_live_default_runner,
+                sdr_timeout_s=max(sdr_timeout_s, 20.0),
+            )
+            iq_buf.extend(captured_soapy)
+            secure_zero_buffer(captured_soapy)
+        else:
+            rtl_cmd = [
+                "rtl_sdr",
+                "-f",
+                str(int(frequency_hz)),
+                "-s",
+                str(int(sample_rate_hz)),
+                "-g",
+                f"{float(gain_db):.1f}",
+                "-n",
+                str(int(sample_bytes)),
+                "-",
+            ]
+            rtl_err: EntropyHealthError | None = None
+            rtl_not_found = False
+            sdr_proc: subprocess.CompletedProcess[Any] | None = None
+            try:
+                sdr_proc = runner(rtl_cmd, capture_output=True, check=False, timeout=sdr_timeout_s)
+            except FileNotFoundError as exc:
+                rtl_not_found = True
+                if use_ctypes_fb:
+                    try:
+                        captured_ctypes, effective_gain_db = _capture_iq_via_ctypes_librtlsdr(
+                            frequency_hz=frequency_hz,
+                            sample_rate_hz=sample_rate_hz,
+                            gain_db=gain_db,
+                            sample_bytes=sample_bytes,
+                        )
+                        iq_buf.extend(captured_ctypes)
+                        secure_zero_buffer(captured_ctypes)
+                        resolved_driver = "rtlsdr"
+                    except EntropyHealthError as ctypes_exc:
+                        rtl_err = ctypes_exc
+                else:
+                    rtl_err = EntropyHealthError("`rtl_sdr` binary not found in PATH.")
+                    rtl_err.__cause__ = exc
+            except subprocess.SubprocessError as exc:
+                rtl_err = EntropyHealthError(f"`rtl_sdr` subprocess failed: {exc}")
+                rtl_err.__cause__ = exc
 
-        use_ctypes_fb = (
-            allow_ctypes_librtlsdr_fallback
-            if allow_ctypes_librtlsdr_fallback is not None
-            else (subprocess_runner is None and _default_subprocess_run is _ORIG_DEFAULT_SUBPROCESS_RUN)
-        )
-        sdr_proc: subprocess.CompletedProcess[Any] | None = None
-        try:
-            sdr_proc = runner(rtl_cmd, capture_output=True, check=False, timeout=sdr_timeout_s)
-        except FileNotFoundError as exc:
-            if use_ctypes_fb:
-                captured_ctypes, effective_gain_db = _capture_iq_via_ctypes_librtlsdr(
-                    frequency_hz=frequency_hz,
-                    sample_rate_hz=sample_rate_hz,
-                    gain_db=gain_db,
-                    sample_bytes=sample_bytes,
-                )
-                iq_buf.extend(captured_ctypes)
-                secure_zero_buffer(captured_ctypes)
-            else:
-                raise EntropyHealthError("`rtl_sdr` binary not found in PATH.") from exc
-        except subprocess.SubprocessError as exc:
-            raise EntropyHealthError(f"`rtl_sdr` subprocess failed: {exc}") from exc
+            if sdr_proc is not None:
+                if sdr_proc.returncode != 0:
+                    rtl_err = EntropyHealthError(
+                        f"`rtl_sdr` exited with code {sdr_proc.returncode}: {_stderr_text(sdr_proc) or 'device error'}"
+                    )
+                else:
+                    raw_out = sdr_proc.stdout
+                    if isinstance(raw_out, (bytes, bytearray)):
+                        iq_buf.extend(raw_out)
+                    elif raw_out is not None:
+                        iq_buf.extend(str(raw_out).encode("latin1", errors="replace"))
+                    resolved_driver = "rtlsdr"
 
-        if sdr_proc is not None:
-            if sdr_proc.returncode != 0:
-                raise EntropyHealthError(
-                    f"`rtl_sdr` exited with code {sdr_proc.returncode}: {_stderr_text(sdr_proc) or 'device error'}"
-                )
-            raw_out = sdr_proc.stdout
-            if isinstance(raw_out, (bytes, bytearray)):
-                iq_buf.extend(raw_out)
-            elif raw_out is not None:
-                iq_buf.extend(str(raw_out).encode("latin1", errors="replace"))
+            if rtl_err is not None:
+                # In `auto` mode, try SDRplay/SoapySDR when live OR when `rtl_sdr` binary was not found in PATH
+                if norm_driver == "auto" and (is_live_default_runner or rtl_not_found):
+                    try:
+                        captured_soapy, effective_gain_db, resolved_driver = _capture_iq_via_soapysdr_backend(
+                            driver="sdrplay",
+                            frequency_hz=frequency_hz,
+                            sample_rate_hz=sample_rate_hz,
+                            gain_db=gain_db,
+                            sample_bytes=sample_bytes,
+                            runner=runner,
+                            is_live_default_runner=is_live_default_runner,
+                            sdr_timeout_s=max(sdr_timeout_s, 20.0),
+                        )
+                        iq_buf.extend(captured_soapy)
+                        secure_zero_buffer(captured_soapy)
+                    except EntropyHealthError:
+                        raise rtl_err
+                else:
+                    raise rtl_err
 
         shannon_bits, _dom_byte, dom_frac = validate_iq_buffer_health(
             iq_buf,
@@ -718,6 +1086,7 @@ def _extract_sdr_digest_with_service_courtesy(
             paused_service_label,
             service_recovered,
             None,
+            resolved_driver or ("rtlsdr" if norm_driver == "auto" else norm_driver),
         )
     except EntropyHealthError as exc:
         primary_exc = exc
@@ -725,7 +1094,7 @@ def _extract_sdr_digest_with_service_courtesy(
         secure_zero_buffer(sdr_digest)
         if not allow_os_entropy_only:
             raise
-        logger.warning("RTL-SDR entropy unavailable (%s); degrading to OS/HWRNG entropy under explicit flag.", exc)
+        logger.warning("SDR physical entropy unavailable (%s); degrading to OS/HWRNG entropy under explicit flag.", exc)
         return (
             bytearray(),
             False,
@@ -735,6 +1104,7 @@ def _extract_sdr_digest_with_service_courtesy(
             paused_service_label,
             service_recovered,
             str(exc),
+            None,
         )
     except BaseException as exc:
         primary_exc = exc
@@ -787,6 +1157,7 @@ def _extract_dual_entropy_ikm(
     sample_bytes: int = DEFAULT_SDR_SAMPLE_BYTES,
     pause_systemd_service: str | None = None,
     allow_os_entropy_only: bool = False,
+    sdr_driver: str = DEFAULT_SDR_DRIVER,
     hwrng_device_path: Path = DEFAULT_HWRNG_DEVICE,
     hwrng_current_path: Path = DEFAULT_HWRNG_CURRENT,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
@@ -824,6 +1195,7 @@ def _extract_dual_entropy_ikm(
             paused_svc,
             svc_rec,
             degraded_reason,
+            resolved_driver,
         ) = _extract_sdr_digest_with_service_courtesy(
             frequency_hz=frequency_hz,
             sample_rate_hz=sample_rate_hz,
@@ -831,6 +1203,7 @@ def _extract_dual_entropy_ikm(
             sample_bytes=sample_bytes,
             pause_systemd_service=pause_systemd_service,
             allow_os_entropy_only=allow_os_entropy_only,
+            sdr_driver=sdr_driver,
             subprocess_runner=_tracking_runner,
             allow_ctypes_librtlsdr_fallback=real_live_sdr,
         )
@@ -858,6 +1231,7 @@ def _extract_dual_entropy_ikm(
             service_recovered=svc_rec,
             allow_os_entropy_only=bool(allow_os_entropy_only),
             degraded_reason=degraded_reason,
+            sdr_driver=resolved_driver if rtl_used else None,
         )
         return ikm_buf, receipt
     finally:
@@ -926,11 +1300,12 @@ def _extract_dual_entropy_and_derive_seed(
     sample_bytes: int = DEFAULT_SDR_SAMPLE_BYTES,
     pause_systemd_service: str | None = None,
     allow_os_entropy_only: bool = False,
+    sdr_driver: str = DEFAULT_SDR_DRIVER,
     hwrng_device_path: Path = DEFAULT_HWRNG_DEVICE,
     hwrng_current_path: Path = DEFAULT_HWRNG_CURRENT,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
 ) -> tuple[bytearray, EntropyReceipt]:
-    """Extract OS/HWRNG + RTL-SDR physical entropy, derive 32-byte Ed25519 seed via HKDF-SHA256, and wipe IKM."""
+    """Extract OS/HWRNG + SDR physical entropy, derive 32-byte Ed25519 seed via HKDF-SHA256, and wipe IKM."""
     ikm_buf = bytearray()
     try:
         ikm_buf, receipt = _extract_dual_entropy_ikm(
@@ -941,6 +1316,7 @@ def _extract_dual_entropy_and_derive_seed(
             sample_bytes=sample_bytes,
             pause_systemd_service=pause_systemd_service,
             allow_os_entropy_only=allow_os_entropy_only,
+            sdr_driver=sdr_driver,
             hwrng_device_path=hwrng_device_path,
             hwrng_current_path=hwrng_current_path,
             subprocess_runner=subprocess_runner,
@@ -959,6 +1335,7 @@ def test_entropy_diagnostic(
     sample_bytes: int = DEFAULT_SDR_SAMPLE_BYTES,
     pause_systemd_service: str | None = None,
     allow_os_entropy_only: bool = False,
+    sdr_driver: str = DEFAULT_SDR_DRIVER,
     payment_network: str = DEFAULT_PAYMENT_NETWORK,
     payment_asset: str = DEFAULT_PAYMENT_ASSET,
     now: datetime | None = None,
@@ -966,7 +1343,7 @@ def test_entropy_diagnostic(
     hwrng_current_path: Path = DEFAULT_HWRNG_CURRENT,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
 ) -> EntropyDiagnosticReport:
-    """Run non-destructive hardware entropy check (`hwrng` + `RTL-SDR`), wiping all secrets without writing keys."""
+    """Run non-destructive hardware entropy check (`hwrng` + `RTL-SDR`/`SDRplay`), wiping all secrets without writing keys."""
     seed_buf = bytearray()
     try:
         seed_buf, receipt = _extract_dual_entropy_and_derive_seed(
@@ -978,6 +1355,7 @@ def test_entropy_diagnostic(
             sample_bytes=sample_bytes,
             pause_systemd_service=pause_systemd_service,
             allow_os_entropy_only=allow_os_entropy_only,
+            sdr_driver=sdr_driver,
             hwrng_device_path=hwrng_device_path,
             hwrng_current_path=hwrng_current_path,
             subprocess_runner=subprocess_runner,
@@ -1040,6 +1418,7 @@ def initialize_genesis_keystore(
     sample_bytes: int = DEFAULT_SDR_SAMPLE_BYTES,
     pause_systemd_service: str | None = None,
     allow_os_entropy_only: bool = False,
+    sdr_driver: str = DEFAULT_SDR_DRIVER,
     payment_network: str = DEFAULT_PAYMENT_NETWORK,
     payment_asset: str = DEFAULT_PAYMENT_ASSET,
     now: datetime | None = None,
@@ -1078,6 +1457,7 @@ def initialize_genesis_keystore(
             sample_bytes=sample_bytes,
             pause_systemd_service=pause_systemd_service,
             allow_os_entropy_only=allow_os_entropy_only,
+            sdr_driver=sdr_driver,
             hwrng_device_path=hwrng_device_path,
             hwrng_current_path=hwrng_current_path,
             subprocess_runner=subprocess_runner,
@@ -1172,6 +1552,7 @@ def rotate_local_key(
     sample_bytes: int = DEFAULT_SDR_SAMPLE_BYTES,
     pause_systemd_service: str | None = None,
     allow_os_entropy_only: bool = False,
+    sdr_driver: str = DEFAULT_SDR_DRIVER,
     payment_network: str = DEFAULT_PAYMENT_NETWORK,
     payment_asset: str = DEFAULT_PAYMENT_ASSET,
     now: datetime | None = None,
@@ -1222,6 +1603,7 @@ def rotate_local_key(
             sample_bytes=sample_bytes,
             pause_systemd_service=pause_systemd_service,
             allow_os_entropy_only=allow_os_entropy_only,
+            sdr_driver=sdr_driver,
             hwrng_device_path=hwrng_device_path,
             hwrng_current_path=hwrng_current_path,
             subprocess_runner=subprocess_runner,
@@ -1319,6 +1701,7 @@ def rotate_payment_key_only(
     sample_bytes: int = DEFAULT_SDR_SAMPLE_BYTES,
     pause_systemd_service: str | None = None,
     allow_os_entropy_only: bool = False,
+    sdr_driver: str = DEFAULT_SDR_DRIVER,
     payment_network: str | None = None,
     payment_asset: str | None = None,
     now: datetime | None = None,
@@ -1366,6 +1749,7 @@ def rotate_payment_key_only(
             sample_bytes=sample_bytes,
             pause_systemd_service=pause_systemd_service,
             allow_os_entropy_only=allow_os_entropy_only,
+            sdr_driver=sdr_driver,
             hwrng_device_path=hwrng_device_path,
             hwrng_current_path=hwrng_current_path,
             subprocess_runner=subprocess_runner,
@@ -1621,10 +2005,12 @@ __all__ = [
     "ACTIVE_KEY_FILENAME",
     "DEFAULT_PAYMENT_ASSET",
     "DEFAULT_PAYMENT_NETWORK",
+    "DEFAULT_SDR_DRIVER",
     "DEFAULT_SDR_FREQ_HZ",
     "DEFAULT_SDR_GAIN_DB",
     "DEFAULT_SDR_SAMPLE_BYTES",
     "DEFAULT_SDR_SAMPLE_RATE_HZ",
+    "VALID_SDR_DRIVERS",
     "EntropyDiagnosticReport",
     "EntropyHealthError",
     "EntropyReceipt",

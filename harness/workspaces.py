@@ -178,19 +178,38 @@ class OpenWorkspace:
         avatar_utterance: str,
         assistant_reply: str = "",
         assistant_trusted_envelope: str = "",
+        assistant_image_data_uris: Sequence[str] = (),
         max_turns: int = 6,
         cycle_id: int = 1,
         receipt_line: str = "",
     ) -> None:
-        """Append one `(Avatar/User, Executor/Assistant)` exchange and bound `dialogue_turns` in pairs."""
+        """Append one `(Avatar/User, Executor/Assistant)` exchange and bound `dialogue_turns` in pairs.
+
+        Sliding-window vision hygiene: strips `image_data_uris` from all prior turns before attaching
+        at most 1 keyframe data URI to the latest receipt so context stays lightweight and cache-friendly.
+        """
         clean_u = sanitize_untrusted_text(str(avatar_utterance or "").strip())
         clean_a = sanitize_untrusted_text(str(assistant_reply or "").strip())
+        # Strip base64 thumbnails from all historical turns
+        for idx, prev_msg in enumerate(self.dialogue_turns):
+            if prev_msg.image_data_uris:
+                self.dialogue_turns[idx] = TurnMessage(
+                    role=prev_msg.role,
+                    content=prev_msg.content,
+                    tool_calls=prev_msg.tool_calls,
+                    tool_call_id=prev_msg.tool_call_id,
+                    tool_name=prev_msg.tool_name,
+                    trusted_system_envelope=prev_msg.trusted_system_envelope,
+                    image_data_uris=(),
+                )
+        kept_imgs = tuple(str(u).strip() for u in assistant_image_data_uris if str(u).strip())[:1]
         self.dialogue_turns.append(TurnMessage(role="assistant", content=clean_u))
         self.dialogue_turns.append(
             TurnMessage(
                 role="user",
                 content=clean_a,
                 trusted_system_envelope=assistant_trusted_envelope,
+                image_data_uris=kept_imgs,
             )
         )
         pair_cap = max(2, int(max_turns))

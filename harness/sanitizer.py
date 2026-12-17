@@ -16,6 +16,7 @@ RESERVED_ROOT_TAGS: tuple[str, ...] = (
     "peripheral_cues",
     "ambient_pulse",
     "day_trace",
+    "sensory_projection",
 )
 
 RESERVED_CHILD_TAGS: tuple[str, ...] = (
@@ -139,7 +140,7 @@ def _sanitize_single_pass(text: str) -> str:
 def sanitize_untrusted_text(text: str) -> str:
     """Double-pass strip or neutralize spoofed reserved system tags (<somatic_state>, <system_interrupt>,
     <mirror_report>, <recompile_diff>, <homing_beacon>, <home_directive>, <executor_briefing>,
-    <peripheral_cues>, <ambient_pulse>, <day_trace>) and protected child tags (<autonomic_proprioception>,
+    <peripheral_cues>, <ambient_pulse>, <day_trace>, <sensory_projection>) and protected child tags (<autonomic_proprioception>,
     <cycle_sensory_budget>, etc.), including fullwidth and zero-width obfuscation variants.
 
     Applied to all external inputs (HTTP fetches, tool outputs, social posts, executor briefings, ambient feeds,

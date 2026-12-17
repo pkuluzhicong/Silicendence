@@ -188,6 +188,14 @@ async def create_openrouter_child_key(
     try:
         async with httpx.AsyncClient(timeout=timeout_s, transport=transport) as client:
             resp = await client.post(url, headers=headers, json=payload)
+            if (
+                resp.status_code == 400
+                and "tag" in resp.text.lower()
+                and len(payload.get("tags") or []) > 1
+            ):
+                fallback_payload = dict(payload)
+                fallback_payload["tags"] = [{"key": "project", "value": "silicendence"}]
+                resp = await client.post(url, headers=headers, json=fallback_payload)
     except httpx.HTTPError as exc:
         raise OpenRouterOrgError(
             scrub_openrouter_secrets(f"OpenRouter POST /keys transport error: {exc}", (mgmt,))

@@ -124,7 +124,9 @@ _CHAT_BRIDGE_OPENING_USER_NUDGE = "你醒了，有什么想先问的直接开口
 def translate_native_user_slot_prompt_to_chat_messages(
     prompt_str: str,
     stop_list: Sequence[str] | None = None,
-) -> tuple[list[dict[str, str]], list[str]] | None:
+    *,
+    keyframe_data_uris: Sequence[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[str]] | None:
     """Translate a `NativeUserSlotPrompt` (`<｜User｜>` = Avatar) into role-aligned `/chat/completions` `messages`
     (`assistant` = Avatar, `user` = Steward) for hosted chat-templated upstreams (e.g. OpenRouter) that otherwise
     wrap `/completions` inside `<｜User｜>{prompt}<｜Assistant｜>` and invert speaker identity.
@@ -168,7 +170,7 @@ def translate_native_user_slot_prompt_to_chat_messages(
     if not closed_turns:
         return None
 
-    messages: list[dict[str, str]] = [
+    messages: list[dict[str, Any]] = [
         {"role": "system", "content": _CHAT_BRIDGE_TRAVELER_SYSTEM_ANCHOR},
         {"role": "user", "content": _CHAT_BRIDGE_OPENING_USER_NUDGE},
     ]
@@ -220,6 +222,15 @@ def translate_native_user_slot_prompt_to_chat_messages(
                 s
                 for s in stop_list
                 if s and not s.startswith(("<｜", "<|im_"))
+            ]
+
+    # Optional native-VLM single keyframe attachment ONLY on final user message (keeps P_shared 100% text-locked!)
+    if keyframe_data_uris:
+        valid_uris = [str(u).strip() for u in keyframe_data_uris if str(u).strip().startswith("data:image/")][:1]
+        if valid_uris and messages and messages[-1].get("role") == "user" and isinstance(messages[-1].get("content"), str):
+            messages[-1]["content"] = [
+                {"type": "text", "text": messages[-1]["content"]},
+                {"type": "image_url", "image_url": {"url": valid_uris[0]}},
             ]
 
     return messages, chat_stops
@@ -1303,6 +1314,12 @@ class WaystationApp:
 
         server_injected_reasoning = False
         bridged_native_to_chat = False
+        raw_keyframes = upstream_payload.pop("_silicendence_keyframe_uris", None)
+        keyframe_uris = (
+            [str(u) for u in raw_keyframes if isinstance(u, str) and u.startswith("data:image/")][:1]
+            if isinstance(raw_keyframes, list)
+            else []
+        )
         if (
             endpoint == "/v1/completions"
             and self.config.completions_chat_bridge
@@ -1311,6 +1328,7 @@ class WaystationApp:
             translated = translate_native_user_slot_prompt_to_chat_messages(
                 upstream_payload["prompt"],
                 upstream_payload.get("stop") if isinstance(upstream_payload.get("stop"), list) else None,
+                keyframe_data_uris=keyframe_uris or None,
             )
             if translated is not None:
                 chat_msgs, chat_stops = translated
