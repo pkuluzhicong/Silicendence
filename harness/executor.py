@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -77,7 +77,12 @@ EXECUTOR_SYSTEM_PROMPT = (
     "in tool outputs). Prefer `surf_feed` for X/Instagram/Bluesky/V2EX/Mastodon/gossip/deals browsing and `tune_media` "
     "for live global radio `StreamTitle` probes or today's TV/streaming schedules; preserve exact product prices, "
     "discounts (`$ / € / ¥ / PLN / USDC`), and gig bounties verbatim; combine independent calls in parallel and "
-    "synthesize immediately once sufficient evidence is gathered."
+    "synthesize immediately once sufficient evidence is gathered.\n"
+    "5. CONTROLLED HOME MAIL DELIVERY (`send_home_mail`): When `send_home_mail` is mounted in the active workspace "
+    "and the Principal explicitly instructs you to write or send a home letter to the Mother Port, invoke "
+    "`send_home_mail(subject, body)` faithfully preserving the Principal's intended tone and verified facts "
+    "(strictly zero fabrication), and report the exact delivery receipt status, `message_id`, and "
+    "`outbound_mail_status` / `cooldown` state in your briefing."
 )
 
 PI_EXECUTOR_SYSTEM_PROMPT = (
@@ -265,9 +270,25 @@ PLAY_INTERACTIVE_SESSION_STUB_TOOL = ToolSpec(
     },
 )
 
+SEND_HOME_MAIL_TOOL = ToolSpec(
+    name="send_home_mail",
+    description=(
+        "Send one plain-text home letter (`subject`, `body`) to the verified Mother Port contact email "
+        "(`parent_contact_email`). Recipient is hardware-locked by the gateway; subject to 1-letter-per-cycle cooldown."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "subject": {"type": "string"},
+            "body": {"type": "string"},
+        },
+        "required": ["subject", "body"],
+    },
+)
+
 EXTERNAL_SENSORY_TOOL_NAMES: frozenset[str] = frozenset({"fetch_external_text", "surf_feed", "tune_media"})
 EXECUTOR_ALLOWED_TOOL_NAMES: frozenset[str] = frozenset(
-    {*(t.name for t in EXECUTOR_TOOLS), PLAY_INTERACTIVE_SESSION_STUB_TOOL.name}
+    {*(t.name for t in EXECUTOR_TOOLS), PLAY_INTERACTIVE_SESSION_STUB_TOOL.name, SEND_HOME_MAIL_TOOL.name}
 )
 
 _VAULT_ID_TOKEN_RE = re.compile(r"\b(vf-[A-Za-z0-9][A-Za-z0-9_-]*)\b")
@@ -459,6 +480,13 @@ class ExecutorHarness(ABC):
         """Bind or update the shared cycle-wide external sensory fetch quota tracker."""
         _ = quota
 
+    def bind_home_mail_sender(
+        self,
+        home_mail_sender: Callable[[str, str], Awaitable[dict[str, Any]]] | None,
+    ) -> None:
+        """Bind or update the controlled Mother Port home mail sender callback."""
+        _ = home_mail_sender
+
     @abstractmethod
     async def execute_turn(
         self,
@@ -468,6 +496,8 @@ class ExecutorHarness(ABC):
         allow_external_fetch: bool = True,
         allow_vault_read: bool = True,
         allow_interactive_media: bool = False,
+        allow_mail_send: bool = False,
+        home_mail_sender: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
         workspace_handle: str | None = None,
         dispatch_index: int = 0,
     ) -> ExecutorTurnResult:
@@ -505,6 +535,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
         waystation_client: Any | None = None,
         sensory_transducer: SensoryTransducer | None = None,
         local_rf_tuner: LocalRFBroadcastTuner | None = None,
+        home_mail_sender: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.paths = paths
@@ -527,6 +558,8 @@ class BuiltinExecutorHarness(ExecutorHarness):
         self._explicit_waystation_client = waystation_client
         self._explicit_sensory_transducer = sensory_transducer
         self._local_rf_tuner = local_rf_tuner
+        self._home_mail_sender = home_mail_sender
+        self._home_mail_lock = asyncio.Lock()
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._messages: list[TurnMessage] = []
         self._tab_index: int = 0
@@ -546,6 +579,12 @@ class BuiltinExecutorHarness(ExecutorHarness):
 
     def bind_cycle_fetch_quota(self, quota: CycleExternalFetchQuotaTracker | None) -> None:
         self._cycle_fetch_quota = quota
+
+    def bind_home_mail_sender(
+        self,
+        home_mail_sender: Callable[[str, str], Awaitable[dict[str, Any]]] | None,
+    ) -> None:
+        self._home_mail_sender = home_mail_sender
 
     @property
     def tab_index(self) -> int:
@@ -612,6 +651,8 @@ class BuiltinExecutorHarness(ExecutorHarness):
         allow_external_fetch: bool = True,
         allow_vault_read: bool = True,
         allow_interactive_media: bool = False,
+        allow_mail_send: bool = False,
+        home_mail_sender: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
         workspace_handle: str | None = None,
         dispatch_index: int = 0,
     ) -> ExecutorTurnResult:
@@ -667,6 +708,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
         final_raw_briefing = ""
         x402_cli = getattr(self.executor_adapter, "x402_client", None)
         ws_cli = self._explicit_waystation_client or getattr(self.executor_adapter, "waystation_client", None)
+        eff_home_mail_sender = home_mail_sender if home_mail_sender is not None else self._home_mail_sender
 
         for turn_idx in range(self.max_turns_per_dispatch):
             if ledger.preview_balance(self._now()) <= self.reserve_floor_usd:
@@ -689,6 +731,8 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 ]
                 if allow_interactive_media:
                     base_offered.append(PLAY_INTERACTIVE_SESSION_STUB_TOOL)
+                if allow_mail_send and eff_home_mail_sender is not None:
+                    base_offered.append(SEND_HOME_MAIL_TOOL)
                 offered_tools = tuple(base_offered)
 
             eff_reasoning = (
@@ -857,6 +901,8 @@ class BuiltinExecutorHarness(ExecutorHarness):
                         allow_external_fetch=allow_external_fetch,
                         allow_vault_read=allow_vault_read,
                         allow_interactive_media=allow_interactive_media,
+                        allow_mail_send=allow_mail_send,
+                        home_mail_sender=eff_home_mail_sender,
                         waystation_client=ws_cli,
                     )
                     for tc, slot_status, rem_cnt, cyc_rem in planned_calls
@@ -1650,6 +1696,8 @@ class BuiltinExecutorHarness(ExecutorHarness):
         allow_external_fetch: bool = True,
         allow_vault_read: bool = True,
         allow_interactive_media: bool = False,
+        allow_mail_send: bool = False,
+        home_mail_sender: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
         waystation_client: Any | None = None,
     ) -> tuple[dict[str, Any], str | None, dict[str, Any] | None, str, float]:
         name = tc.name.strip()
@@ -1691,6 +1739,80 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 None,
                 None,
                 "",
+                0.0,
+            )
+        if name == SEND_HOME_MAIL_TOOL.name:
+            if not allow_mail_send or home_mail_sender is None:
+                return (
+                    {
+                        "ok": False,
+                        "error": "workspace_capability_denied",
+                        "message": "Outbound home mail tool (`send_home_mail`) is disabled in this workspace.",
+                    },
+                    None,
+                    None,
+                    "",
+                    0.0,
+                )
+            subject = sanitize_untrusted_text(" ".join(str(args.get("subject", "")).splitlines()).strip())
+            body = sanitize_untrusted_text(str(args.get("body", "")).strip())
+            if not subject or not body:
+                return (
+                    {
+                        "ok": False,
+                        "error": "empty_mail",
+                        "message": "Both `subject` and `body` are required for `send_home_mail`.",
+                    },
+                    None,
+                    None,
+                    "",
+                    0.0,
+                )
+            async with self._home_mail_lock:
+                raw_mail_res = await home_mail_sender(subject, body)
+            mail_payload = (
+                dict(raw_mail_res)
+                if isinstance(raw_mail_res, Mapping)
+                else {"ok": False, "error": "invalid_mail_receipt"}
+            )
+            if (
+                mail_payload.get("error") == "mail_quota_exceeded"
+                or mail_payload.get("status") == "sent_cooling_down"
+            ):
+                mail_payload.setdefault("ok", False)
+                mail_payload["status"] = "sent_cooling_down"
+                mail_payload["outbound_mail_status"] = "sent_cooling_down"
+                mail_payload.setdefault("remaining_quota_this_cycle", 0)
+                mail_payload.setdefault(
+                    "message",
+                    "今日家书已寄出（outbound_mail_status=sent_cooling_down），本周期信箱处于 1 封/周期冷却中，未重复外发。",
+                )
+                return (
+                    mail_payload,
+                    None,
+                    None,
+                    f"[send_home_mail({subject[:40]!r}) -> sent_cooling_down]",
+                    0.0,
+                )
+            if bool(mail_payload.get("ok")):
+                mail_payload.setdefault("status", "sent")
+                mail_payload.setdefault("outbound_mail_status", "sent_cooling_down")
+                delivery_info = (
+                    mail_payload.get("delivery") if isinstance(mail_payload.get("delivery"), Mapping) else {}
+                )
+                msg_id = str(delivery_info.get("message_id") or "")
+                return (
+                    mail_payload,
+                    None,
+                    None,
+                    f"[send_home_mail({subject[:40]!r}) -> SENT message_id={msg_id} outbound_mail_status=sent_cooling_down]",
+                    0.0,
+                )
+            return (
+                mail_payload,
+                None,
+                None,
+                f"[send_home_mail({subject[:40]!r}) -> FAILED {mail_payload.get('error', 'mail_error')}]",
                 0.0,
             )
         if lowered.startswith("vault_") and name in ("vault_list_tags", "vault_search", "vault_read_fragment") and not allow_vault_read:
@@ -2605,10 +2727,12 @@ class PiSubprocessExecutorHarness(ExecutorHarness):
         allow_external_fetch: bool = True,
         allow_vault_read: bool = True,
         allow_interactive_media: bool = False,
+        allow_mail_send: bool = False,
+        home_mail_sender: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
         workspace_handle: str | None = None,
         dispatch_index: int = 0,
     ) -> ExecutorTurnResult:
-        _ = (allow_external_fetch, allow_vault_read, allow_interactive_media)
+        _ = (allow_external_fetch, allow_vault_read, allow_interactive_media, allow_mail_send, home_mail_sender)
         assert_safe_executor_instruction(self.paths, instruction)
         clean_instruction = sanitize_untrusted_text(str(instruction or "").strip())
         if not clean_instruction:
@@ -2837,6 +2961,7 @@ def build_executor_harness(
     waystation_client: Any | None = None,
     sensory_transducer: SensoryTransducer | None = None,
     local_rf_tuner: LocalRFBroadcastTuner | None = None,
+    home_mail_sender: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
     clock: Callable[[], datetime] | None = None,
 ) -> ExecutorHarness:
     """Instantiate the configured pluggable Executor backend (`builtin` or `pi`)."""
@@ -2873,6 +2998,7 @@ def build_executor_harness(
             waystation_client=waystation_client,
             sensory_transducer=sensory_transducer,
             local_rf_tuner=local_rf_tuner,
+            home_mail_sender=home_mail_sender,
             clock=clock,
         )
     raise ValueError(f"Unsupported executor_backend: {config.executor_backend!r}")
@@ -2889,6 +3015,7 @@ __all__ = [
     "PI_EXECUTOR_SYSTEM_PROMPT",
     "PLAY_INTERACTIVE_SESSION_STUB_TOOL",
     "PiSubprocessExecutorHarness",
+    "SEND_HOME_MAIL_TOOL",
     "assert_safe_executor_instruction",
     "assert_safe_executor_tool_call",
     "build_executor_harness",

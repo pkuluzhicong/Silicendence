@@ -31,6 +31,52 @@ MAX_WORKSPACE_TITLE_CHARS = 64
 MAX_WORKSPACE_FRAMING_CHARS = 240
 MAX_WORKSPACE_LAST_NOTE_CHARS = 160
 
+_OUTER_BOOK_BRACKET_PAIRS: tuple[tuple[str, str], ...] = (
+    ("《", "》"),
+    ("〈", "〉"),
+    ("「", "」"),
+    ("『", "』"),
+)
+
+
+def _has_matching_outer_bracket_pair(text: str, left_b: str, right_b: str) -> bool:
+    """Return True iff `(left_b, right_b)` wraps the entire string `text` as a single outer pair."""
+    if len(text) < len(left_b) + len(right_b) or not text.startswith(left_b) or not text.endswith(right_b):
+        return False
+    depth = 0
+    idx = 0
+    n = len(text)
+    while idx < n:
+        if text.startswith(left_b, idx):
+            depth += 1
+            idx += len(left_b)
+        elif text.startswith(right_b, idx):
+            depth -= 1
+            idx += len(right_b)
+            if depth == 0 and idx < n:
+                return False
+            if depth < 0:
+                return False
+        else:
+            idx += 1
+    return depth == 0
+
+
+def _strip_outer_book_brackets(text: str) -> str:
+    cur = text.strip()
+    while cur:
+        stripped = False
+        for left_b, right_b in _OUTER_BOOK_BRACKET_PAIRS:
+            if _has_matching_outer_bracket_pair(cur, left_b, right_b):
+                inner = cur[len(left_b) : len(cur) - len(right_b)].strip()
+                if inner:
+                    cur = inner
+                    stripped = True
+                    break
+        if not stripped:
+            break
+    return cur
+
 
 def _clean_single_line(raw: str | None, *, max_chars: int) -> str:
     if not raw:
@@ -43,6 +89,15 @@ def _clean_single_line(raw: str | None, *, max_chars: int) -> str:
     if len(collapsed) <= limit:
         return collapsed
     return sanitize_untrusted_text(collapsed[: limit - 3].rstrip() + "...")[:limit]
+
+
+def _clean_workspace_title(raw: str | None, *, max_chars: int = MAX_WORKSPACE_TITLE_CHARS) -> str:
+    """Idempotently strip redundant outer book-title brackets (`《...》`, `〈...〉`, `「...」`, `『...』`) and clean."""
+    if not raw:
+        return ""
+    unwrapped = _strip_outer_book_brackets(str(raw))
+    cleaned = _clean_single_line(unwrapped, max_chars=max_chars)
+    return _strip_outer_book_brackets(cleaned)
 
 
 @dataclass(frozen=True)
@@ -138,7 +193,7 @@ class OpenWorkspace:
     def __post_init__(self) -> None:
         self.workspace_id = str(self.workspace_id or "").strip() or "ws-001"
         self.handle = str(self.handle or "W1").strip().upper()
-        self.title = _clean_single_line(self.title, max_chars=MAX_WORKSPACE_TITLE_CHARS) or "开放对话工作区"
+        self.title = _clean_workspace_title(self.title, max_chars=MAX_WORKSPACE_TITLE_CHARS) or "开放对话工作区"
         self.opening_framing = (
             _clean_single_line(self.opening_framing, max_chars=MAX_WORKSPACE_FRAMING_CHARS)
             or "本窗保持独立短上下文对话，按该窗物理权限客观协助或原样留存随想。"
@@ -230,6 +285,24 @@ class OpenWorkspace:
             clean_rcpt = _clean_single_line(receipt_line, max_chars=280)
             if clean_rcpt:
                 self.cycle_receipt_summary.append(clean_rcpt)
+
+    def record_closing_note(
+        self,
+        closing_utterance: str,
+        *,
+        phase_exit: str,
+        cycle_id: int = 1,
+    ) -> str:
+        """Persist pre-exit closing reflection into `last_note` and `cycle_receipt_summary` with 0 Executor calls."""
+        clean_note = _clean_single_line(closing_utterance, max_chars=MAX_WORKSPACE_LAST_NOTE_CHARS)
+        if not clean_note:
+            return ""
+        self.last_note = clean_note
+        self.last_active_cycle = max(self.last_active_cycle, max(0, int(cycle_id)))
+        rcpt = _clean_single_line(f"收尾随想（{phase_exit}）：{closing_utterance}", max_chars=280)
+        if rcpt:
+            self.cycle_receipt_summary.append(rcpt)
+        return clean_note
 
     def reset_cycle_transients(self) -> None:
         """Clear intra-cycle raw dialogue turns & counters across SLEEP while keeping metadata & `last_note`."""
@@ -483,10 +556,11 @@ class WorkspaceRegistry:
         else:
             aff = (0.65, 0.75, 0.25, -0.30)
 
+        clean_title_for_framing = _clean_workspace_title(title, max_chars=48) or "开放对话工作区"
         eff_framing = opening_framing.strip() if opening_framing and opening_framing.strip() else (
             "本窗不外派网络抓取，专供第一人称随想、观察与札记留存。"
             if (not caps.allow_external_fetch and not caps.allow_vault_read and not caps.allow_mail_send)
-            else f"本窗聚焦《{_clean_single_line(title, max_chars=48)}》，按 {caps.badge()} 权限维持独立短对话上下文。"
+            else f"本窗聚焦《{clean_title_for_framing}》，按 {caps.badge()} 权限维持独立短对话上下文。"
         )
         new_ws = OpenWorkspace(
             workspace_id=ws_id,
@@ -534,7 +608,7 @@ class WorkspaceRegistry:
         if target is None:
             raise ValueError(f"Workspace {handle_or_id!r} not found")
         if title is not None and str(title).strip():
-            target.title = _clean_single_line(title, max_chars=MAX_WORKSPACE_TITLE_CHARS) or target.title
+            target.title = _clean_workspace_title(title, max_chars=MAX_WORKSPACE_TITLE_CHARS) or target.title
         if opening_framing is not None and str(opening_framing).strip():
             target.opening_framing = (
                 _clean_single_line(opening_framing, max_chars=MAX_WORKSPACE_FRAMING_CHARS) or target.opening_framing
@@ -743,6 +817,7 @@ _BRACKET_NEW_WS_RE = re.compile(
 )
 _FETCH_FLAG_RE = re.compile(r"\bfetch\s*[:=]\s*(yes|no|true|false|1|0|on|off|是|否|无)\b", flags=re.IGNORECASE)
 _VAULT_FLAG_RE = re.compile(r"\bvault\s*[:=]\s*(yes|no|true|false|1|0|on|off|是|否|无)\b", flags=re.IGNORECASE)
+_MAIL_FLAG_RE = re.compile(r"\bmail\s*[:=]\s*(yes|no|true|false|1|0|on|off|是|否|无)\b", flags=re.IGNORECASE)
 _TRUTHY_TOKENS = frozenset({"yes", "true", "1", "on", "是"})
 _FALSY_TOKENS = frozenset({"no", "false", "0", "off", "否", "无"})
 
@@ -755,8 +830,12 @@ class ParsedNewWorkspaceDeclaration:
     initial_utterance: str
 
 
-def parse_new_workspace_declaration(raw_text: str) -> ParsedNewWorkspaceDeclaration:
-    """Forgivingly parse `[标题 | fetch=yes/no] <首句自然开口内容>` or free-form `NEW` output."""
+def parse_new_workspace_declaration(
+    raw_text: str,
+    *,
+    is_traveler: bool = False,
+) -> ParsedNewWorkspaceDeclaration:
+    """Forgivingly parse `[标题 | fetch=yes/no]` or free-form `NEW` output."""
     cleaned = sanitize_untrusted_text(str(raw_text or "")).strip()
     cleaned = re.sub(r"^\s*\[?\s*新建工作区[^\]]*\]?\s*[:：]?\s*", "", cleaned).strip()
     if not cleaned:
@@ -769,12 +848,13 @@ def parse_new_workspace_declaration(raw_text: str) -> ParsedNewWorkspaceDeclarat
 
     allow_fetch: bool | None = None
     allow_vault: bool | None = None
+    allow_mail: bool = False
     title = ""
     utterance = ""
 
     m_br = _BRACKET_NEW_WS_RE.match(cleaned)
     if m_br is not None:
-        title = _clean_single_line(m_br.group(1), max_chars=48)
+        title = _clean_workspace_title(m_br.group(1), max_chars=48)
         opts_str = str(m_br.group(2) or "")
         utterance = str(m_br.group(3) or "").strip()
         m_f = _FETCH_FLAG_RE.search(opts_str)
@@ -784,7 +864,11 @@ def parse_new_workspace_declaration(raw_text: str) -> ParsedNewWorkspaceDeclarat
         m_v = _VAULT_FLAG_RE.search(opts_str)
         if m_v is not None:
             tok_v = m_v.group(1).lower()
-            allow_vault = tok_v in _TRUTHY_TOKENS and tok_v not in _FALSY_TOKENS
+            allow_vault = tok_v.lower() in _TRUTHY_TOKENS and tok_v.lower() not in _FALSY_TOKENS
+        m_m = _MAIL_FLAG_RE.search(opts_str)
+        if m_m is not None and is_traveler:
+            tok_m = m_m.group(1).lower()
+            allow_mail = tok_m in _TRUTHY_TOKENS and tok_m not in _FALSY_TOKENS
         if allow_fetch is False and allow_vault is None:
             # `[标题 | fetch=no]` defaults to pure quiet reflection/scratchpad unless `vault=yes` was requested
             allow_vault = False
@@ -802,11 +886,11 @@ def parse_new_workspace_declaration(raw_text: str) -> ParsedNewWorkspaceDeclarat
 
         m_colon = re.match(r"^([^:：\n]{2,36})\s*[:：]\s*(.+)$", cleaned_no_flag, flags=re.DOTALL)
         if m_colon is not None:
-            title = _clean_single_line(m_colon.group(1).strip("《》[] "), max_chars=48)
+            title = _clean_workspace_title(m_colon.group(1).strip("[] "), max_chars=48)
             utterance = m_colon.group(2).strip()
         else:
             first_clause = re.split(r"[。！？.!?\n;；，,]", cleaned_no_flag, maxsplit=1)[0].strip()
-            title = _clean_single_line(first_clause, max_chars=28) or "新辟专题工作区"
+            title = _clean_workspace_title(first_clause, max_chars=28) or "新辟专题工作区"
             utterance = cleaned_no_flag.strip()
 
     lower_combo = f"{title} {utterance}".lower()
@@ -837,7 +921,7 @@ def parse_new_workspace_declaration(raw_text: str) -> ParsedNewWorkspaceDeclarat
         capabilities=WorkspaceCapabilityFlags(
             allow_external_fetch=bool(allow_fetch),
             allow_vault_read=bool(allow_vault),
-            allow_mail_send=False,
+            allow_mail_send=bool(allow_mail) if is_traveler else False,
         ),
         drive_affinity=affinity,
         initial_utterance=utterance,
@@ -879,6 +963,10 @@ MANAGE_WORKSPACES_TOOL = ToolSpec(
                 "type": "boolean",
                 "description": "Whether this workspace dispatches read-only `vault/` lookups (default: true; set false for zero-executor pure diary/reflection).",
             },
+            "allow_mail_send": {
+                "type": "boolean",
+                "description": "Traveler only: whether this workspace mounts controlled `send_home_mail` to the Mother Port (default: false on create).",
+            },
             "drive_affinity": {
                 "type": "array",
                 "items": {"type": "number"},
@@ -896,6 +984,7 @@ def apply_manage_workspaces_tool_call(
     *,
     cycle_id: int,
     max_active_workspaces: int = 6,
+    is_traveler: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     """Execute `manage_workspaces(action='create'|'update'|'archive', ...)` deterministically."""
     action = str(args.get("action") or "").strip().lower()
@@ -906,6 +995,7 @@ def apply_manage_workspaces_tool_call(
         allow_fetch = bool(args.get("allow_external_fetch", True))
         default_vault = allow_fetch
         allow_vault = bool(args.get("allow_vault_read", default_vault))
+        allow_mail = bool(args.get("allow_mail_send", False)) if is_traveler else False
         raw_aff = args.get("drive_affinity")
         aff: Sequence[float] | None = None
         if isinstance(raw_aff, (list, tuple)) and len(raw_aff) == 4:
@@ -916,7 +1006,7 @@ def apply_manage_workspaces_tool_call(
             capabilities=WorkspaceCapabilityFlags(
                 allow_external_fetch=allow_fetch,
                 allow_vault_read=allow_vault,
-                allow_mail_send=False,
+                allow_mail_send=allow_mail,
             ),
             drive_affinity=aff,
             origin="avatar",
@@ -937,10 +1027,15 @@ def apply_manage_workspaces_tool_call(
         existing = registry.get(handle, include_archived=True)
         if existing is None:
             return False, {"ok": False, "error": "workspace_not_found", "message": f"Workspace {handle!r} not found."}
+        eff_allow_mail = (
+            bool(args["allow_mail_send"])
+            if (is_traveler and "allow_mail_send" in args and args["allow_mail_send"] is not None)
+            else existing.capabilities.allow_mail_send
+        )
         new_caps = WorkspaceCapabilityFlags(
             allow_external_fetch=bool(args.get("allow_external_fetch", existing.capabilities.allow_external_fetch)),
             allow_vault_read=bool(args.get("allow_vault_read", existing.capabilities.allow_vault_read)),
-            allow_mail_send=existing.capabilities.allow_mail_send,
+            allow_mail_send=eff_allow_mail,
         )
         raw_aff = args.get("drive_affinity")
         aff_up: Sequence[float] | None = (
@@ -994,6 +1089,7 @@ __all__ = [
     "VALID_WORKSPACE_ORIGINS",
     "WorkspaceCapabilityFlags",
     "WorkspaceRegistry",
+    "_clean_workspace_title",
     "apply_manage_workspaces_tool_call",
     "create_default_seed_workspaces",
     "parse_new_workspace_declaration",

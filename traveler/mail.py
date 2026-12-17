@@ -13,6 +13,7 @@ from datetime import datetime
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
+from email.utils import make_msgid
 import imaplib
 import json
 import logging
@@ -910,6 +911,11 @@ class SmtpImapMailDriver(MailDriver):
                         received_at_utc=str(parsed.get("Date") or format_utc_iso()).strip(),
                     )
                 )
+                if hasattr(conn, "store"):
+                    try:
+                        conn.store(num, "+FLAGS", "\\Seen")
+                    except Exception:
+                        pass
             return messages
         finally:
             try:
@@ -923,10 +929,15 @@ class SmtpImapMailDriver(MailDriver):
         to_clean = validate_email_address(email.to_addr)
         pw = self._resolve_password()
 
+        sender_addr = (self.config.traveler_email or self.config.username or "").strip()
+        sender_domain = sender_addr.split("@", 1)[1].strip() if "@" in sender_addr else None
+        generated_msgid = make_msgid(domain=sender_domain or None)
+
         msg = EmailMessage()
-        msg["From"] = self.config.traveler_email or self.config.username
+        msg["From"] = sender_addr
         msg["To"] = to_clean
         msg["Subject"] = " ".join(email.subject.splitlines()).strip()
+        msg["Message-ID"] = generated_msgid
         msg.set_content(email.body_text)
         for att in email.attachments:
             maintype, _, subtype = att.content_type.partition("/")
@@ -954,6 +965,7 @@ class SmtpImapMailDriver(MailDriver):
         return {
             "ok": True,
             "driver": "smtp_imap",
+            "message_id": generated_msgid,
             "to": to_clean,
         }
 
@@ -1001,6 +1013,11 @@ class SmtpImapMailDriver(MailDriver):
                         received_at_utc=str(parsed.get("Date") or format_utc_iso()).strip(),
                     )
                 )
+                if hasattr(conn, "store"):
+                    try:
+                        conn.store(num, "+FLAGS", "\\Seen")
+                    except Exception:
+                        pass
             return messages
         finally:
             try:

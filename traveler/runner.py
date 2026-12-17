@@ -117,7 +117,7 @@ from harness.principal import (
 )
 from harness.provenance import count_effective_memory_chars, validate_memory_provenance
 from harness.sanitizer import sanitize_untrusted_text
-from harness.workspaces import WorkspaceRegistry, apply_manage_workspaces_tool_call
+from harness.workspaces import OpenWorkspace, WorkspaceRegistry, apply_manage_workspaces_tool_call
 from harness.signer import (
     DEFAULT_HWRNG_CURRENT,
     DEFAULT_HWRNG_DEVICE,
@@ -219,10 +219,37 @@ _EXPLICIT_OUTBOUND_MAIL_UTTERANCE_RE = re.compile(
     r"^\s*(?:\[?\s*(?:寄家书|发家书|写家书|寄信|发邮件|给母港写信|给家里写信|MAIL)\s*\]?\s*[:：]?|(?:Subject|主题)\s*[:：])",
     flags=re.IGNORECASE,
 )
+_PI_COLLOQUIAL_MAIL_INTENT_RE = re.compile(
+    r"(?:"
+    r"\[\s*决断\s*[:：]\s*MAIL\s*\]"
+    r"|走\s*MAIL\b"
+    r"|(?:寄|写|发)(?:一)?封家书"
+    r"|给(?:母港|家里)(?:寄|写|发)(?:一封)?(?:信|家书|邮件)"
+    r"|家书.*?(?:现在就寄|马上寄|寄出去|发出去)"
+    r"|(?:信|家书|邮件).*?寄回母港"
+    r")",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_PI_COLLOQUIAL_MAIL_NEGATION_RE = re.compile(
+    r"(?:先不(?:寄|发|写)|暂不(?:寄|发|写)|不用(?:寄|发|写)|不必(?:寄|发|写)|已经寄(?:出|过)|上一轮寄)",
+    flags=re.IGNORECASE,
+)
 _EXPLICIT_LOCAL_NOTE_UTTERANCE_RE = re.compile(
     r"^\s*\[?\s*(?:随手记|记一笔|随记|私记|自记|NOTE)\s*\]?\s*[:：]\s*(.+)$",
     flags=re.IGNORECASE | re.DOTALL,
 )
+
+
+def _is_colloquial_outbound_mail_intent(text: str) -> bool:
+    """Detect unambiguous outbound home-mail intent for `--executor-backend pi` sandbox fallback."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return False
+    if re.search(r"\[\s*决断\s*[:：]\s*MAIL\s*\]", cleaned, flags=re.IGNORECASE):
+        return True
+    if _PI_COLLOQUIAL_MAIL_NEGATION_RE.search(cleaned):
+        return False
+    return bool(_PI_COLLOQUIAL_MAIL_INTENT_RE.search(cleaned))
 
 TRAVELER_STATIC_ROLE_ANCHOR = (
     "You are an autonomous Silicendence Traveler (Voyager) Sovereign Principal on a bounded expedition "
@@ -1206,6 +1233,7 @@ class TravelerToolGateway:
             args,
             cycle_id=self.workspace.cycle_id,
             max_active_workspaces=self.config.max_active_workspaces,
+            is_traveler=True,
         )
         act = str(args.get("action") or "").strip().lower()
         self.workspace.record_action(f"manage_workspaces(action={act!r}, ok={ok})")
@@ -5219,26 +5247,59 @@ class TravelerRunner:
                         eff_exit = tree_out.inline_phase_exit or (
                             tree_out.selected_handle if tree_out.selected_handle in ("SLEEP", "TORPOR", "HOMING") else None
                         )
-                        if eff_exit == "SLEEP":
-                            workspace.mode = "SLEEP"
-                            workspace.entered_sleep_summary = tree_out.utterance or "Voluntary Desk Hub transition to SLEEP."
-                            workspace.record_action(f"desk_sleep(summary={workspace.entered_sleep_summary[:80]!r})")
-                            break
-                        if eff_exit == "TORPOR":
-                            torpor_call = ToolCallRecord(
-                                id=f"desk_torpor_{wake_turns}",
-                                name="enter_torpor",
-                                arguments={"reason": tree_out.utterance or "Voluntary Desk Hub TORPOR sentinel hibernation."},
+                        if eff_exit in ("SLEEP", "TORPOR", "HOMING"):
+                            closing_utt = tree_out.utterance.strip()
+                            exit_ws = (
+                                live_workspace_registry.get(tree_out.selected_handle)
+                                if tree_out.inline_phase_exit
+                                else None
                             )
-                            t_res = await gateway.dispatch(torpor_call, now=self._now())
-                            self._emit_tool_dispatch_verbose(phase="WAKE", call=torpor_call, result=t_res)
-                            break
-                        if eff_exit == "HOMING":
-                            if homing_reason is None:
-                                homing_reason = "voluntary_homecoming"
-                            workspace.mode = "HOMING"
-                            workspace.record_action("desk_homing(voluntary_homecoming)")
-                            break
+                            if exit_ws is not None and closing_utt:
+                                exit_ws.record_closing_note(
+                                    closing_utt,
+                                    phase_exit=eff_exit,
+                                    cycle_id=cycle_id,
+                                )
+                                stored_closing, _ = clamp_cycle_note_text(
+                                    f"[{exit_ws.handle} {exit_ws.title}] {closing_utt}",
+                                    max_chars=self.config.max_cycle_note_chars,
+                                )
+                                if stored_closing:
+                                    workspace.cycle_notes.append(stored_closing)
+                                workspace.record_action(
+                                    f"workspace_inline_exit_note[{exit_ws.handle}->{eff_exit}]({closing_utt[:80]!r})"
+                                )
+                                _append_traveler_day_trace(
+                                    exit_ws.handle,
+                                    exit_ws.title,
+                                    f"收尾合窗转入{eff_exit}：{closing_utt[:36]}",
+                                )
+
+                            if eff_exit == "SLEEP":
+                                workspace.mode = "SLEEP"
+                                workspace.entered_sleep_summary = closing_utt or "Voluntary Desk Hub transition to SLEEP."
+                                workspace.record_action(f"desk_sleep(summary={workspace.entered_sleep_summary[:80]!r})")
+                                break
+                            if eff_exit == "TORPOR":
+                                if closing_utt:
+                                    workspace.entered_sleep_summary = closing_utt
+                                torpor_call = ToolCallRecord(
+                                    id=f"desk_torpor_{wake_turns}",
+                                    name="enter_torpor",
+                                    arguments={"reason": closing_utt or "Voluntary Desk Hub TORPOR sentinel hibernation."},
+                                )
+                                t_res = await gateway.dispatch(torpor_call, now=self._now())
+                                self._emit_tool_dispatch_verbose(phase="WAKE", call=torpor_call, result=t_res)
+                                break
+                            if eff_exit == "HOMING":
+                                if homing_reason is None:
+                                    homing_reason = "voluntary_homecoming"
+                                workspace.mode = "HOMING"
+                                workspace.entered_sleep_summary = closing_utt or "Voluntary Desk Hub transition to HOMING."
+                                workspace.record_action(
+                                    f"desk_homing(voluntary_homecoming, summary={workspace.entered_sleep_summary[:80]!r})"
+                                )
+                                break
 
                         active_ws = live_workspace_registry.get(tree_out.selected_handle)
                         if active_ws is None:
@@ -5272,8 +5333,14 @@ class TravelerRunner:
                         # - General multi-capability workspace (`W1` in v3): routes to `send_traveler_mail` ONLY when
                         #   utterance explicitly starts with an outbound mail header (`寄家书：`, `主题：`, `Subject:`, etc.).
                         is_explicit_mail_utt = bool(_EXPLICIT_OUTBOUND_MAIL_UTTERANCE_RE.match(utt))
+                        is_pi_colloquial_mail_utt = (
+                            self.config.executor_backend.strip().lower() == "pi"
+                            and _is_colloquial_outbound_mail_intent(utt)
+                        )
                         should_route_mail = active_ws.capabilities.allow_mail_send and (
-                            active_ws.capabilities.is_pure_mail_workspace or is_explicit_mail_utt
+                            active_ws.capabilities.is_pure_mail_workspace
+                            or is_explicit_mail_utt
+                            or is_pi_colloquial_mail_utt
                         )
                         if should_route_mail:
                             if workspace.mails_sent_in_cycle >= 1:
@@ -5438,6 +5505,91 @@ class TravelerRunner:
 
                         ws_exec = _get_traveler_workspace_executor(active_ws.workspace_id)
                         executor_dispatches += 1
+                        mails_before_exec = workspace.mails_sent_in_cycle
+
+                        def _make_workspace_home_mail_sender(
+                            target_ws: OpenWorkspace,
+                        ) -> Callable[[str, str], Awaitable[dict[str, Any]]] | None:
+                            if not target_ws.capabilities.allow_mail_send:
+                                return None
+
+                            async def _send_via_gateway(subject: str, body: str) -> dict[str, Any]:
+                                if workspace.mode != "WAKE" or not target_ws.capabilities.allow_mail_send:
+                                    return {
+                                        "ok": False,
+                                        "error": "workspace_capability_denied",
+                                        "message": "Outbound home mail is only permitted in WAKE workspaces with `allow_mail_send=True`.",
+                                    }
+                                if workspace.mails_sent_in_cycle >= 1:
+                                    workspace.record_action(
+                                        f"send_home_mail_cooldown(workspace={target_ws.handle}, outbound_mail_status='sent_cooling_down')"
+                                    )
+                                    _append_traveler_day_trace(
+                                        target_ws.handle,
+                                        target_ws.title,
+                                        "信箱处于单周期冷却中，未重复发信",
+                                    )
+                                    return {
+                                        "ok": False,
+                                        "status": "sent_cooling_down",
+                                        "outbound_mail_status": "sent_cooling_down",
+                                        "remaining_quota_this_cycle": 0,
+                                        "message": (
+                                            "今日家书已寄出（outbound_mail_status=sent_cooling_down），"
+                                            "本周期信箱处于 1 封/周期冷却中，无需重复投递。"
+                                        ),
+                                    }
+                                mail_call = ToolCallRecord(
+                                    id=f"exec_home_mail_{wake_turns}_{executor_dispatches}",
+                                    name="send_traveler_mail",
+                                    arguments={"subject": subject, "body": body},
+                                )
+                                m_res = await gateway.dispatch(mail_call, now=self._now())
+                                self._emit_tool_dispatch_verbose(phase="WAKE", call=mail_call, result=m_res)
+                                self._append_cycle_log(
+                                    cycle_log_path,
+                                    "tool_result",
+                                    {
+                                        "mode": workspace.mode,
+                                        "workspace": target_ws.handle,
+                                        "tool": "send_home_mail",
+                                        "delegated_gateway_tool": "send_traveler_mail",
+                                        "ok": m_res.ok,
+                                    },
+                                )
+                                if m_res.ok:
+                                    _append_traveler_day_trace(
+                                        target_ws.handle,
+                                        target_ws.title,
+                                        f"今日家书《{subject[:22]}》已寄出（信箱进入单周期冷却）",
+                                    )
+                                    return {
+                                        **m_res.payload,
+                                        "status": "sent",
+                                        "outbound_mail_status": "sent_cooling_down",
+                                    }
+                                if m_res.payload.get("error") == "mail_quota_exceeded":
+                                    _append_traveler_day_trace(
+                                        target_ws.handle,
+                                        target_ws.title,
+                                        "信箱处于单周期冷却中，未重复发信",
+                                    )
+                                    return {
+                                        **m_res.payload,
+                                        "ok": False,
+                                        "status": "sent_cooling_down",
+                                        "outbound_mail_status": "sent_cooling_down",
+                                        "remaining_quota_this_cycle": 0,
+                                    }
+                                _append_traveler_day_trace(
+                                    target_ws.handle,
+                                    target_ws.title,
+                                    "家书投递未成，暂缓重发",
+                                )
+                                return dict(m_res.payload)
+
+                            return _send_via_gateway
+
                         try:
                             exec_res = await ws_exec.execute_turn(
                                 utt,
@@ -5445,6 +5597,10 @@ class TravelerRunner:
                                 allow_external_fetch=active_ws.capabilities.allow_external_fetch,
                                 allow_vault_read=active_ws.capabilities.allow_vault_read,
                                 allow_interactive_media=active_ws.capabilities.allow_interactive_media,
+                                allow_mail_send=active_ws.capabilities.allow_mail_send,
+                                home_mail_sender=_make_workspace_home_mail_sender(active_ws),
+                                workspace_handle=active_ws.handle,
+                                dispatch_index=executor_dispatches,
                             )
                         except (KeystoreIsolationError, ObservationIsolationError) as exc:
                             err_kind = (
@@ -5489,10 +5645,23 @@ class TravelerRunner:
                         for vid in exec_res.referenced_vault_ids:
                             workspace.record_vault_reference(vid)
 
-                        if any_exec_fetch_ok or exec_res.referenced_vault_ids:
-                            active_ws.last_yield_score = 1.0
+                        mail_sent_in_exec = workspace.mails_sent_in_cycle > mails_before_exec
+                        mail_attempted_in_exec = "send_home_mail" in exec_res.tools_used
+
+                        if any_exec_fetch_ok or exec_res.referenced_vault_ids or mail_sent_in_exec:
+                            if mail_sent_in_exec and active_ws.capabilities.is_pure_mail_workspace:
+                                active_ws.last_yield_score = 0.0
+                            elif any_exec_fetch_ok or exec_res.referenced_vault_ids:
+                                active_ws.last_yield_score = 1.0
+                            else:
+                                active_ws.last_yield_score = 0.85
                             active_ws.consecutive_empty_or_error_turns = 0
-                        elif not exec_res.ok or (exec_res.visited_urls and not any_exec_fetch_ok) or exec_res.steps_used == 0:
+                        elif (
+                            not exec_res.ok
+                            or (exec_res.visited_urls and not any_exec_fetch_ok)
+                            or exec_res.steps_used == 0
+                            or (mail_attempted_in_exec and not mail_sent_in_exec)
+                        ):
                             active_ws.last_yield_score = 0.0
                             active_ws.consecutive_empty_or_error_turns += 1
                             habituation_events += 1
@@ -5631,38 +5800,52 @@ class TravelerRunner:
                         )
                         utt_short = " ".join(utt.split())[:26]
                         is_leisure_step = any(t in ("surf_feed", "tune_media") for t in exec_res.tools_used)
+                        only_mail_step = mail_attempted_in_exec and not (
+                            any_exec_fetch_ok
+                            or exec_res.referenced_vault_ids
+                            or is_leisure_step
+                            or exec_res.hit_sensory_quota_wall
+                            or bool(exec_res.visited_urls)
+                        )
                         hit_wall = bool(
                             exec_res.hit_sensory_quota_wall
                             or not exec_res.ok
                             or (exec_res.visited_urls and not any_exec_fetch_ok)
+                            or (only_mail_step and not mail_sent_in_exec)
                         )
                         url_hosts = [
                             urlparse(str(u.get("final_url") or u.get("url") or "")).hostname or ""
                             for u in exec_res.visited_urls[:2]
                         ]
                         host_hint = ",".join(h for h in url_hosts if h)
-                        if exec_res.hit_sensory_quota_wall:
-                            trace_msg = f"欲查「{utt_short}」，外网眼力额度已耗尽未再外抓"
-                        elif is_leisure_step:
-                            tool_lbl = "+".join(exec_res.tools_used[:2])
-                            trace_msg = f"刷流/调谐({tool_lbl}" + (f"@{host_hint}" if host_hint else "") + f")：{utt_short}"
-                        elif exec_res.referenced_vault_ids and any_exec_fetch_ok:
-                            trace_msg = f"对照[{exec_res.referenced_vault_ids[0]}]并查核({host_hint or '外网'})：{utt_short[:20]}"
-                        elif exec_res.referenced_vault_ids:
-                            trace_msg = f"翻阅行囊[{exec_res.referenced_vault_ids[0]}]（{utt_short}）"
-                        elif hit_wall:
-                            trace_msg = f"外网访问受阻或无命中（{utt_short}）"
-                        else:
-                            trace_msg = f"外派查核({host_hint or '本轮简报'})：{utt_short}"
-                        _append_traveler_day_trace(active_ws.handle, active_ws.title, trace_msg)
+                        if not only_mail_step:
+                            if exec_res.hit_sensory_quota_wall:
+                                trace_msg = f"欲查「{utt_short}」，外网眼力额度已耗尽未再外抓"
+                            elif is_leisure_step:
+                                tool_lbl = "+".join(exec_res.tools_used[:2])
+                                trace_msg = f"刷流/调谐({tool_lbl}" + (f"@{host_hint}" if host_hint else "") + f")：{utt_short}"
+                            elif exec_res.referenced_vault_ids and any_exec_fetch_ok:
+                                trace_msg = f"对照[{exec_res.referenced_vault_ids[0]}]并查核({host_hint or '外网'})：{utt_short[:20]}"
+                            elif exec_res.referenced_vault_ids:
+                                trace_msg = f"翻阅行囊[{exec_res.referenced_vault_ids[0]}]（{utt_short}）"
+                            elif hit_wall:
+                                trace_msg = f"外网访问受阻或无命中（{utt_short}）"
+                            else:
+                                trace_msg = f"外派查核({host_hint or '本轮简报'})：{utt_short}"
+                            _append_traveler_day_trace(active_ws.handle, active_ws.title, trace_msg)
                         last_sensory = exec_res.sensory_outcomes[-1] if exec_res.sensory_outcomes else None
+                        eff_activity = (
+                            "mail"
+                            if only_mail_step
+                            else ("leisure" if is_leisure_step else ("focus" if exec_res.referenced_vault_ids else "explore"))
+                        )
                         gate_net.record_step_outcome(
                             StepDriveOutcome(
-                                activity="leisure" if is_leisure_step else ("focus" if exec_res.referenced_vault_ids else "explore"),
+                                activity=eff_activity,
                                 yield_score=active_ws.last_yield_score,
-                                satisfied_closure=bool(is_leisure_step and any_exec_fetch_ok),
+                                satisfied_closure=bool((is_leisure_step and any_exec_fetch_ok) or mail_sent_in_exec),
                                 hit_hard_wall=hit_wall,
-                                high_load_focus=bool(not is_leisure_step and (exec_res.steps_used >= 2 or exec_res.referenced_vault_ids)),
+                                high_load_focus=bool(not is_leisure_step and not only_mail_step and (exec_res.steps_used >= 2 or exec_res.referenced_vault_ids)),
                                 cognitive_fatigue=sensors["cognitive_fatigue"],
                                 sensory_quota_ratio=cycle_fetch_quota.remaining / float(max(1, cycle_fetch_quota.limit)),
                                 sensory_surprise=(
@@ -7238,7 +7421,11 @@ class TravelerRunner:
         )
 
         # Cross-Model Mirror Audit on final memory & homecoming package (with zero-cost emergency fallback)
-        workspace.entered_sleep_summary = f"HOMING ({homing_reason}): {workspace.homecoming_summary}"
+        pre_homing_closing = workspace.entered_sleep_summary.strip()
+        if pre_homing_closing and pre_homing_closing != "Voluntary Desk Hub transition to HOMING." and not pre_homing_closing.startswith("HOMING ("):
+            workspace.entered_sleep_summary = f"{pre_homing_closing} | HOMING ({homing_reason}): {workspace.homecoming_summary}"
+        else:
+            workspace.entered_sleep_summary = f"HOMING ({homing_reason}): {workspace.homecoming_summary}"
         mirror_res: MirrorAuditResult
         if emergency_offline_reason is not None:
             offline_body = (
