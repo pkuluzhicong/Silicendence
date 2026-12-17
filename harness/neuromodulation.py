@@ -544,6 +544,9 @@ class StepDriveOutcome:
     high_load_focus: bool = False  # intensive multi-tool verification / archival digging
     cognitive_fatigue: float = 0.1
     sensory_quota_ratio: float = 1.0  # remaining_external_fetches / max_external_fetches_per_cycle
+    sensory_surprise: float | None = None  # INTERNAL subcortical prediction surprise [0, 1] (never enters prompt)
+    sensory_resolution: float | None = None  # INTERNAL subcortical prediction resolution [0, 1] (never enters prompt)
+    sensory_regime: str | None = None  # "bored_flat" | "chaotic_noise" | "intriguing_twist" | "aesthetic_groove"
 
 
 def compute_drive_outcome_impulse(
@@ -567,41 +570,95 @@ def compute_drive_outcome_impulse(
     fatigue = _clamp(float(outcome.cognitive_fatigue), 0.0, 1.0)
     quota_ratio = _clamp(float(outcome.sensory_quota_ratio), 0.0, 1.0)
 
+    # Compute base impulse from step outcome
     if outcome.hit_hard_wall:
         wall_mult = min(2, max(0, int(consecutive_wall_hits) - 1))
-        d_explore = -0.30 if quota_ratio <= 0.01 else -0.22
-        d_focus = -0.22
-        d_reflect = 0.24 + 0.08 * wall_mult
-        d_rest = 0.30 + 0.12 * wall_mult
-        return (d_explore, d_focus, d_reflect, d_rest)
-
-    # Monotonous heavy verification at low fatigue & ample sensory quota -> refresh mind via casual exploration!
-    if (
+        base = (
+            -0.30 if quota_ratio <= 0.01 else -0.22,
+            -0.22,
+            0.24 + 0.08 * wall_mult,
+            0.30 + 0.12 * wall_mult,
+        )
+    elif (
         outcome.high_load_focus
         and int(consecutive_focus_steps) >= 2
         and not outcome.satisfied_closure
         and fatigue < 0.45
         and quota_ratio >= 0.40
     ):
+        # Monotonous heavy verification at low fatigue & ample sensory quota -> refresh mind via casual exploration!
         mono_bonus = 0.07 * min(2, max(0, int(consecutive_focus_steps) - 2))
-        return (0.30 + mono_bonus, -0.25, 0.04, -0.04)
-
-    if outcome.satisfied_closure or (y_score >= 0.80 and act in ("mail", "reflect", "leisure")):
+        base = (0.30 + mono_bonus, -0.25, 0.04, -0.04)
+    elif outcome.satisfied_closure or (y_score >= 0.80 and act in ("mail", "reflect", "leisure")):
         if act in ("explore", "leisure"):
-            return (-0.28, -0.10, 0.10, 0.35)
-        if act == "mail":
-            return (-0.16, -0.16, 0.08, 0.38)
-        if act == "reflect":
-            return (-0.12, -0.14, -0.18, 0.36)
-        # Focus / general verification closure
-        return (-0.14, -0.26, 0.12, 0.34)
+            base = (-0.28, -0.10, 0.10, 0.35)
+        elif act == "mail":
+            base = (-0.16, -0.16, 0.08, 0.38)
+        elif act == "reflect":
+            base = (-0.12, -0.14, -0.18, 0.36)
+        else:
+            # Focus / general verification closure
+            base = (-0.14, -0.26, 0.12, 0.34)
+    elif outcome.high_load_focus or act == "focus":
+        base = (-0.04, 0.06 if y_score >= 0.45 else -0.08, 0.02, 0.05)
+    elif act in ("explore", "leisure"):
+        base = (-0.08, 0.02, 0.05, 0.08)
+    else:
+        base = (0.0, 0.0, 0.04, 0.06)
 
-    # Ordinary non-closing step: mild momentum or slight release
-    if outcome.high_load_focus or act == "focus":
-        return (-0.04, 0.06 if y_score >= 0.45 else -0.08, 0.02, 0.05)
-    if act in ("explore", "leisure"):
-        return (-0.08, 0.02, 0.05, 0.08)
-    return (0.0, 0.0, 0.04, 0.06)
+    # Subcortical multimodal predictive-coding drive modulation (Hard Invariants 3 & 6: internal floats only!)
+    regime = str(outcome.sensory_regime or "").strip().lower()
+    has_sensory = (
+        regime in ("bored_flat", "chaotic_noise", "intriguing_twist", "aesthetic_groove")
+        or outcome.sensory_surprise is not None
+        or outcome.sensory_resolution is not None
+    )
+    if not has_sensory or outcome.hit_hard_wall:
+        return base
+
+    surp = _clamp(float(outcome.sensory_surprise if outcome.sensory_surprise is not None else 0.5), 0.0, 1.0)
+    res = _clamp(float(outcome.sensory_resolution if outcome.sensory_resolution is not None else 0.5), 0.0, 1.0)
+    if not regime:
+        if surp < 0.25:
+            regime = "bored_flat"
+        elif surp >= 0.55 and res < 0.25:
+            regime = "chaotic_noise"
+        elif surp >= 0.40 and res >= 0.50:
+            regime = "aesthetic_groove"
+        else:
+            regime = "intriguing_twist"
+
+    de, df, dref, dr = base
+    if regime == "aesthetic_groove":
+        # Fulfilling aesthetic resolution: satisfying closure boosts `rest` & `reflect`, calms restless `explore`
+        de -= 0.08 + 0.08 * res
+        dref += 0.08 * res
+        dr += 0.12 + 0.12 * res
+    elif regime == "intriguing_twist":
+        # Unresolved surprise sparks curiosity: lifts `explore` & `focus`, postpones `rest`
+        de += 0.16 + 0.12 * surp
+        df += 0.08 * surp
+        dr -= 0.10 + 0.08 * surp
+    elif regime == "bored_flat":
+        # Predictable filler triggers channel-flip impulse when fresh, or mild rest nudge when fatigued
+        if fatigue < 0.55 and quota_ratio >= 0.20:
+            de += 0.20 * (1.0 - surp)
+            dr -= 0.14
+        else:
+            de -= 0.08
+            dr += 0.10
+    elif regime == "chaotic_noise":
+        # Unstructured static / noise is mildly exhausting: suppresses explore and lifts rest/reflect
+        de -= 0.12
+        dref += 0.06
+        dr += 0.14 + 0.08 * (1.0 - res)
+
+    return (
+        _clamp(de, -0.55, 0.55),
+        _clamp(df, -0.55, 0.55),
+        _clamp(dref, -0.55, 0.55),
+        _clamp(dr, -0.55, 0.55),
+    )
 
 
 @dataclass(frozen=True)

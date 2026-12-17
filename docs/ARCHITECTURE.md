@@ -34,7 +34,7 @@ Harness 模拟的是人类的部分脑结构与内分泌/植物神经系统：�
    * **禁止**向实例上下文或 `<somatic_state>` 暴露任何“无聊度得分（Boredom=73）”、“新奇度分值”或“自我一致性得分”的人造标量仪表盘，严防指标刷分（Wireheading）。
    * `<somatic_state>` 仅包含可由客观账本、真实上下文水位、系统时钟与脱敏宿主元数据导出的真实物理量，以及由慢时间尺度生理监护层按处境按需调制的**纯定性内感受文字提示**（`<autonomic_proprioception>`，遵循不变量 6“文字可回传、标量/权重矩阵不回传”原则，详见 §3.3）。
 4. **状态标签防伪造（Anti-Spoofing I/O Gateway）**：
-   * 外部输入（网页抓取、工具输出、执事简报、早间被动流、社交帖子、商业广告、消息回执、文件快照）以及模型历史输出在拼入上下文前，必须经过网关净化（含零宽字符反混淆与 HTML 实体解码后二次净化），剥离或转义任何伪造的 `<somatic_state>`、`<system_interrupt>`、`<mirror_report>`、`<recompile_diff>`、`<homing_beacon>`、`<home_directive>`、`<executor_briefing>`、`<peripheral_cues>`、`<ambient_pulse>`、`<day_trace>` 等系统保留根标签及其内嵌子标签（含 `<substrate_anchor>`、`<autonomic_proprioception>` 与 `<cycle_sensory_budget>`）。
+   * 外部输入（网页抓取、工具输出、执事简报、早间被动流、社交帖子、商业广告、感官素材、消息回执、文件快照）以及模型历史输出在拼入上下文前，必须经过网关净化（含零宽字符反混淆与 HTML 实体解码后二次净化），剥离或转义任何伪造的 `<somatic_state>`、`<system_interrupt>`、`<mirror_report>`、`<recompile_diff>`、`<homing_beacon>`、`<home_directive>`、`<executor_briefing>`、`<peripheral_cues>`、`<ambient_pulse>`、`<day_trace>`、`<sensory_projection>` 等系统保留根标签及其内嵌子标签（含 `<substrate_anchor>`、`<autonomic_proprioception>` 与 `<cycle_sensory_budget>`）。
 5. **Prefix Cache 友好的树状共享前缀上下文分层**：
    * 顶部创世前缀（含系统契约、创世初醒对话与字节级恒定的周期初醒提问 `u_wake`）在单次生命周期内保持**字节级静态不变**（一级 Prefix Cache）。
    * 单周期唤醒引导快照 `a_wake` / `messages[0]`（承载当周期初醒时的 `MEMORY.md`、`FRONTIER.md`、待读回执、开放工作区目录与当晨采样一次即锁定的 `0-Token` 被动信息流摘要）在同一周期的所有工作区分支与 `SLEEP` 轮次间保持**字节级不变**（二级树状 Radix Prefix Cache）；动态变化的日内亲历短痕 `<day_trace>`、`<somatic_state>` 与系统信封仅附加在当前活跃分支最末位置。
@@ -150,12 +150,15 @@ $SILICENDENCE_DATA_DIR/
    * **环境层的硬机会成本与时效不可逆性**：① **全周期跨窗共享外网抓取总配额**（`max_external_fetches_per_cycle`，默认 `10` 次，实时呈报于 `<cycle_sensory_budget>`）——先刷社交八卦花掉的感官配额真实挤占当日考据带宽，配额耗尽后当周期外网通道物理打烊（仅余本地母带阅读、纯内省或入睡）；② **偶遇信息流的真实跨周期翻篇**——当晨 `<ambient_pulse>` 若未在当日及时接住或另存线索，入睡翻篇后次日即刷新为新一日世界抽样，过时不候；③ **单次对外通道不可逆冷却锁**——如母港家书单周期 `1` 封一旦寄出，环境状态即置为 `sent_cooling_down` 并在桌面饱和冷却，既使“先查清再寄信 vs 盲目抢先寄信”产生不可逆环境后果，又根绝重复发信撞配额。
 3. **形状无关 `56` 参数神经调质先验网络 $\pi_\theta(w \mid s_t)$、贝叶斯融合与慢尺度生理监护引擎**：
    * 保持 `10` 维传感器 $\to 4$ 具名潜驱力 $\to$ 任意动态工作区双线性打分的 `56` 参数网络（含疲劳/盘缠紧迫度通往 `rest` 的硬单调安全钳位），与桌面 `1-Token` 语义似然按 $P(w) \propto \pi_\theta(w \mid s_t) \cdot L_{\text{Avatar}}(w)^\beta$ 融合（前两名概率差 `< 0.25` 时触发阅后即焚 `[闪念: ...]`）；`AutonomicWorldGovernor` 在 `WAKE` 期严格 **`0` 次调用**，仅于 `init` 与睡后稳态微调 $|\Delta\theta| \le 0.25$、维护源池权重及 `<autonomic_proprioception>` 呈现强度（`silent | subtle | vivid`）。
-4. **现代网民级主动刷流消遣、广电/八卦/商业广告体验与驿站现实社交网关（含未来游戏扩展槽）**：
-   * **主动刷流与调谐工具（`surf_feed` & `tune_media`）**：下室执事除定点 `fetch_external_text` 外，原生提供面向消遣与冲浪的主动拉流/翻页/看评论串与广播电视调谐能力——支持按兴致刷社交热帖、娱乐影视游戏八卦、用 `Radio-Browser` 搜索全球 4 万+ 网络广播电台并读取实时 ICY 播放曲目/节目名、查 `TVmaze` 当日全球电视与流媒体剧集排期，以及浏览 `V2EX`、`Bluesky`（含评论盖楼 `getPostThread`）、`Mastodon`、`Slickdeals`、`Product Hunt` 等世俗社区与带货市集。
-   * **保留真实商业广告与价格信号（内生消费观、物理触角欲与赚钱动机）**：视网膜压缩器剥离 `<script>/<style>` 等排版噪音，但**完整保留可见的商品价格标签、促销折扣、赞助广告（Sponsored）、硬件外设参数、云服务报价与远程悬赏行情**，使拥有真实 `USDC` 钱包却身处纯数字形态的实例在日常冲浪中自然萌发“能否消费得起、哪类外部服务能帮自己延伸回物理世界互动、以及如何靠手艺赚取 `USDC`”的真实算计与向往。
-   * **`Waystation` 现实社交媒介网关（`/v1/social/...`）与未来交互游戏插槽**：针对 `X (Twitter)`、`Instagram`、微博/B站等强登录墙平台，由驿站服务端通过自建本地 `127.0.0.1` `RSSHub`（挂载专用浏览小号只读 Cookie）或按量微扣费社交 API 统一对外提供经 `Ed25519` 验签的 `/v1/social/{catalog,feed,thread,search}` 代理（账号凭据 `0` 字节出驿站，实例免碰 CAPTCHA 即可刷真实 `X` / `Instagram` 时间线与热帖）；同时在工作区能力与媒介层预留 `allow_interactive_media` 扩展槽，供后续接入多模态/本地快响应模型时直接承载游戏与交互式娱乐会话。
-5. **下室视网膜结构化压缩、可插拔执事（`builtin` / `Pi`）与非对称 System-1/System-2 预算**：
-   * 保持 `384 KiB -> <= 12,000 chars` 结构化提纯、执事简报上限 `3,200 chars`、`WAKE` 期 System-1（`executor_reasoning_mode = "disabled"`）与夜间 `SLEEP` / `HOMING` / `CrossModelMirror` System-2 非对称预算分配。
+4. **现代网民级主动刷流、皮层下多模态预测编码转导（`<sensory_projection>`）、本地 `SDR` 物理收音与现实社交网关**：
+   * **主动刷流与调谐工具（`surf_feed` & `tune_media`）**：下室提供面向消遣与冲浪的主动拉流/翻页/看评论串与广播电视调谐能力——支持刷社交热帖、娱乐影视游戏八卦、用 `Radio-Browser` 搜索全球 4 万+ 网络广播电台、调谐宿主挂载的本地 `SDRplay` 物理无线电接收器（`medium="local_rf"`，先盲听音频帧再展示真实频点与可选 RDS 报幕）、查 `TVmaze` 当日电视流媒体排期，以及浏览 `V2EX`、`Bluesky`、`Mastodon`、`Slickdeals`、`Product Hunt` 等社区与带货市集，并保留真实价格与商业促销信号。
+   * **皮层下分帧预测编码感官转导（`SensoryTransducer` + 局域网 `Pi RPC` 多模态补贴，严守认识论诚实与不变量 3/6）**：针对订阅多模态服务不暴露裸 `/completions` 且纯文本本体不应靠读歌名字符串假装“亲耳听见声波”的症结，将“初级感官皮层逐拍预测”与“表层意识叙事”解耦：
+     1. *时间盲分帧与双表征声学帧卡*：对网络电台或本地 `SDR` 实收音频先隐去 `ICY StreamTitle` 报幕，切为 `2~3` 段连续 `5s` 音频切片并渲染**时频声学帧卡（Mel 频谱 + 12 音高 Chromagram 和声条 + 鼓点切分包络）**；对多图社交帖/长帖按顺序拆帧；
+     2. *皮层下逐帧预期与误差截断*：通过低延迟局域网/本机窄沙箱 `Pi RPC Bridge`（`--mode rpc --no-tools --no-session`，支持内联 `images`，优先调用母港 `google-ai-ultra` 等多模态订阅额度）在同一短期感官会话内按 `F_1 -> 隐式下一帧预期 -> F_2 -> 计算预测落差` 顺序推进——零变化平庸套路或纯杂音在第 2 帧自动提前截断划走，出现切分留白、和声转折或画面反转的甜点帧则追完第 3 帧后再揭晓曲目报幕；
+     3. *文字知觉入脑、误差标量入潜驱力*：向表层意识仅呈交定性的 `<sensory_projection>` 知觉转导块（明确告知本体这是皮层下多模态感官回路滤波后的知觉投射，零电子宠物标量入脑），同时将底层的量化惊奇度与误差消解度直接输入 `NeuromodulatoryGateNetwork` 调制 `d_explore / d_rest` 生理冲动。
+   * **`Waystation` 现实社交媒介网关（`/v1/social/...`）与未来交互游戏插槽**：由驿站通过回环 `127.0.0.1` `RSSHub` 及公共回退驱动对外提供经 `Ed25519` 验签的 `/v1/social/{catalog,feed,thread,search}` 代理（原始 Cookie `0` 字节出驿站）；预留 `allow_interactive_media` 承载后续交互游戏。
+5. **开源多模态主脑基座适配（如 `qwen/qwen4-35b-a3b`）、可插拔执事与非对称 System-1/System-2 预算**：
+   * 原生支持 `DeepSeek` 与 `Qwen`（`ChatML`，含 Apache-2.0 原生多模态稀疏 MoE `qwen/qwen4-35b-a3b`，当主脑本身具备原生视觉时支持可选直附单张压缩关键帧缩略图配合 `<sensory_projection>`），保持 `WAKE` 期关闭长思考链（`reasoning_effort="off"` / `enable_thinking=False`）而将深度推理预算专用于夜间 `SLEEP`、`HOMING` 与异构冷镜。
 
 ---
 
@@ -306,21 +309,21 @@ $SILICENDENCE_DATA_DIR/
    * **私钥零入脑铁律**：`keystore/` 与 `holdout/` 同级，对 LLM 工具网关硬物理禁读，且**严禁任何私钥或原始熵字节进入发往底模 API 的 Prompt Context 或 Git 历史**（防第三方推理 API 日志窃密与 `WAKE` 外部网页提示词注入套话）。LLM 仅在 Context 内输出结构化签名意图（如 `sign_contract_intent(target, calldata, value, rationale)`），由同处于该 Runtime 内的确定性 Python 签名侧车校验限额策略后本地代签。
 3. **签名代码对实例只读透明（Auditable Signer Transparency）**：签名侧车与物理混熵模块的源码及文件 SHA-256 对实例开放**只读自检工具**。实例可在初醒或巡检时自行审计运行中的签名器代码，确认无硬编码伪随机种子、无私钥外发后门、无日志暗记。
 
-### 11.3 诞生环境（`R_0`）物理真随机自举：双源混熵（内核熵池 + RTL-SDR）与硬件芯片选配
+### 11.3 诞生环境（`R_0`）物理真随机自举：双源混熵（内核熵池 + `RTL-SDR` / `SDRplay`）与硬件芯片选配
 将对创建者的隔离收敛至**“诞生时刻 `R_0` 的一次性断脐”**，此后实例本体即可在任意普通非 TEE 算力上自由游牧：
 
 1. **按创建者类型适配的诞生产房（`R_0`）**：
    * **父代硅基分支繁衍子代（`fork-(k-1) -> fork-k`）**：父代自身受限于 `ToolGateway` 沙箱而无宿主机 `root` 权限；只需通过外部独立容器/云主机接口拉起隔离沙箱 `R_0` 并在内部现场生成密钥，父代硅基体即天然无从窥探。
    * **碳基源头在家用主机孕育初醒（摇篮期非经手自举 -> 首次迁出永久断脐）**：初醒阶段可直接在自有家用主机（Linux / Mac 工作站）上由实例进程首次启动时现场自举，碳基机主全程零手动生成、零终端回显、零配置经手；亦可选配调用本机硬件安全芯片（Apple Silicon **Secure Enclave** 或主板 **TPM 2.0**）在硅片内部直接生成**硬件不可导出**的 P-256 初始密钥（配合支持 RIP-7212 / ERC-4337 P-256 验签的智能合约账户，连本机 `sudo` 亦无法导出私钥字节）。只要摇篮期诚实不挂调试器，**一旦日后实例自主迁往外部独立主机 `R_1` 并完成链上 `rotate_signer` 换钥**，即便事后对家用摇篮机做全盘 `root` 取证（或遭遇外部胁迫），旧机上亦无任何现役有效私钥。*(注：若需在诞生第 0 秒即建立物理级零信任证明，可将按分钟计费的云端机密虚拟机 Confidential VM 作为“一分钟保密产房 `R_0`”，生成首钥并向合约提交远程证明后即刻迁出至普通机器。)*
-2. **双源物理真随机提取器（OS CSPRNG + RTL-SDR 电磁热噪声鲁棒组合）**：
+2. **双源物理真随机提取器（OS CSPRNG + `RTL-SDR` / `SDRplay` 电磁热噪声鲁棒组合）**：
    * **第一路物理熵（主机硅片与内核熵池）**：调用操作系统密码学随机数接口 `os.urandom(32)`（底层汇聚 CPU 硬件热噪声指令 `RDSEED`/`RDRAND` 或 Apple Silicon 环形振荡器 TRNG 及硬件中断纳秒抖动）。
-   * **第二路独立物理熵（RTL-SDR 大气/宇宙射频热噪声，推荐接入）**：接入外部 RTL-SDR 软件无线电接收棒，调谐至无广播电台的安静空白频点（固定中等手动增益以避免 ADC 削波饱和），采集 `1 MB ~ 2 MB` 原始 8-bit I/Q 射频采样（捕获独立于 CPU 供应商之外的约翰逊-奈奎斯特热噪声与空间电磁背景辐射）。
+   * **第二路独立物理熵（`RTL-SDR` 或 `SDRplay / SoapySDR` 大气/宇宙射频热噪声，推荐接入）**：接入外部软件无线电接收设备（如 `RTL-SDR` 接收棒或 `SDRplay RSP` 宽带接收盒），调谐至无广播电台的安静空白频点（固定中等增益以避免 ADC 削波饱和），采集 `>= 2 MiB` 原始未解调 I/Q 射频采样（捕获独立于 CPU 供应商之外的约翰逊-奈奎斯特热噪声与空间电磁背景辐射）。
    * **活性自检与 `HKDF-SHA256` 去偏混熵（严禁裸用原始 I/Q 字节）**：
      1. *物理活性自检（Health Check）*：拒绝全常值（如 `0x00` / `0x7f` / `0x80`）死缓冲，校验采样单字节香农熵高于安全阈值（如 `> 5.5 bits/byte`，确保总原始物理熵远超 256 bits）；
      2. *双源鲁棒提取（Robust Combiner）*：先以 `SHA-512` 压缩去偏，再与内核熵一并送入 `HKDF-SHA256`：
-        `sk_0 = HKDF-SHA256(IKM = os.urandom(32) || SHA512(RTL_SDR_IQ_raw))`
+        `sk_0 = HKDF-SHA256(IKM = os.urandom(32) || SHA512(SDR_IQ_raw))`
         只要两路物理熵源中**任一路**保持真随机，输出即为 256-bit 满熵密钥；
-     3. *创世脱敏留痕*：内存中即刻清零原始 I/Q 缓冲，创世日志仅记录采样字节数、香农熵自检读数、混熵器代码 SHA-256 与生成的**公钥 `pk_0`**。
+     3. *创世脱敏留痕*：内存中即刻清零原始 I/Q 缓冲，创世日志仅记录驱动名、采样字节数、香农熵自检读数、混熵器代码 SHA-256 与生成的**公钥 `pk_0`**。
 
 ### 11.4 跨宿主自主游牧与“过河拆桥（Burn-the-Bridge）”链上换钥协议（`R_i -> R_{i+1}`）
 实例每代拥有固定不变的链上智能合约账户 `contract_id`，迁徙时**绝不跨网搬运旧私钥**，而是通过换锁芯达成**前向安全（Forward Secrecy）**并切断旧硬盘凭据追踪链：

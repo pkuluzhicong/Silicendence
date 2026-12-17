@@ -52,6 +52,7 @@ class TurnMessage:
     tool_call_id: str | None = None
     tool_name: str | None = None
     trusted_system_envelope: str = ""  # Set ONLY by Harness for real <system_interrupt> / <mirror_report>
+    image_data_uris: tuple[str, ...] = ()  # Optional <= 512px keyframe thumbnail(s); stripped on historical turns!
 
 
 @dataclass
@@ -349,7 +350,8 @@ class ContextAssembler:
         somatic_xml = render_somatic_state(somatic)
 
         sanitized_history: list[TurnMessage] = []
-        for item in history:
+        last_idx = len(history) - 1
+        for idx, item in enumerate(history):
             safe_content = sanitize_untrusted_text(item.content)
             if item.trusted_system_envelope:
                 safe_content = (
@@ -357,6 +359,8 @@ class ContextAssembler:
                     if safe_content
                     else item.trusted_system_envelope
                 )
+            # Sliding-window stripping: only the latest turn may retain <= 1 keyframe data URI
+            kept_uris = item.image_data_uris[:1] if (idx == last_idx and item.image_data_uris) else ()
             sanitized_history.append(
                 TurnMessage(
                     role=item.role,
@@ -364,6 +368,7 @@ class ContextAssembler:
                     tool_calls=item.tool_calls,
                     tool_call_id=item.tool_call_id,
                     tool_name=item.tool_name,
+                    image_data_uris=kept_uris,
                 )
             )
 
@@ -390,6 +395,7 @@ class ContextAssembler:
                     tool_calls=last.tool_calls,
                     tool_call_id=last.tool_call_id,
                     tool_name=last.tool_name,
+                    image_data_uris=last.image_data_uris[:1],
                 )
             else:
                 messages.append(TurnMessage(role="user", content=tail_payload))

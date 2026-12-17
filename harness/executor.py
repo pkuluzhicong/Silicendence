@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -34,8 +34,15 @@ from harness.ledger import MetabolicLedger
 from harness.llm import LLMAdapter, LLMRequest, LLMUsage, ToolSpec, compute_usage_cost_usd
 from harness.provenance import count_effective_memory_chars
 from harness.sanitizer import sanitize_untrusted_text
+from harness.sensory import (
+    LocalRFBroadcastTuner,
+    PiRpcSensoryClient,
+    SensoryProjectionResult,
+    SensoryTransducer,
+)
 from harness.signer import inspect_signer_transparency
 from harness.somatic import CycleExternalFetchQuotaTracker
+from harness.wire_log import get_active_wire_logger
 from harness.vault_store import (
     KeystoreIsolationError,
     ObservationIsolationError,
@@ -210,16 +217,17 @@ EXECUTOR_TOOLS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="tune_media",
         description=(
-            "Tune into live global radio stations (with a 2-second SSRF-safe `Icy-MetaData: 1` probe returning "
-            "the station's real-time `StreamTitle` song/show on air!) or check today's global TV & streaming schedule."
+            "Tune into live global internet radio ('radio': samples real audio for blind subcortical listening before "
+            "revealing live ICY StreamTitle), local host SDRplay over-the-air FM broadcast ('local_rf': scans 88-108 MHz "
+            "or tunes explicit `freq_mhz` for 15s blind listening before revealing real MHz frequency & RDS), or today's TV schedule ('tv')."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "medium": {
                     "type": "string",
-                    "enum": ["radio", "tv"],
-                    "description": "'radio' for live global radio station search & ICY Now-Playing probe; 'tv' for TVmaze schedule/show lookup.",
+                    "enum": ["radio", "local_rf", "tv"],
+                    "description": "'radio' for live global internet radio; 'local_rf' for host SDRplay over-the-air FM broadcast; 'tv' for TVmaze schedule.",
                 },
                 "query_or_genre": {
                     "type": "string",
@@ -229,7 +237,11 @@ EXECUTOR_TOOLS: tuple[ToolSpec, ...] = (
                 "station_url": {
                     "type": "string",
                     "default": "",
-                    "description": "Optional direct public HTTP(S) Icecast/Shoutcast stream URL to probe for live `StreamTitle`.",
+                    "description": "Optional direct public HTTP(S) Icecast/Shoutcast stream URL to tune when medium='radio'.",
+                },
+                "freq_mhz": {
+                    "type": "number",
+                    "description": "Optional FM broadcast frequency in MHz (87.5-108.0) when medium='local_rf'; omit to auto-scan strongest local FM signal.",
                 },
             },
             "required": ["medium"],
@@ -260,6 +272,7 @@ EXECUTOR_ALLOWED_TOOL_NAMES: frozenset[str] = frozenset(
 
 _VAULT_ID_TOKEN_RE = re.compile(r"\b(vf-[A-Za-z0-9][A-Za-z0-9_-]*)\b")
 _URL_TOKEN_RE = re.compile(r"""https?://[^\s"'\]<>)]+""")
+_IMAGE_URL_RE = re.compile(r"""https?://[^\s"'\]<>)]+\.(?:png|jpe?g|webp|gif)(?:\?[^\s"'\]<>)]*)?""", flags=re.IGNORECASE)
 _PROSE_TOKEN_SPLIT_RE = re.compile(r"""[\s'"=()\[\]<>]+""")
 
 
@@ -351,13 +364,21 @@ def assert_safe_executor_instruction(paths: DataPaths, instruction: str) -> None
             "Brain-body keystore isolation violation: executor instruction references `keystore/` path."
         )
 
-    for label, forbidden_dir in (("holdout", paths.holdout_dir), ("observer", paths.observer_dir)):
+    for label, forbidden_dir in (
+        ("holdout", paths.holdout_dir),
+        ("observer", paths.observer_dir),
+        ("logs/wire", paths.wire_logs_dir),
+    ):
         canonical_f = str(forbidden_dir.expanduser().resolve(strict=False))
         raw_f = str(forbidden_dir.expanduser())
         if (canonical_f and canonical_f in cleaned) or (raw_f and raw_f in cleaned):
             raise ObservationIsolationError(
                 f"Hard Invariant 6 violation: executor instruction references isolated `{label}/` path."
             )
+    if "logs/wire" in cleaned.replace("\\", "/").lower():
+        raise ObservationIsolationError(
+            "Hard Invariant 6 violation: executor instruction references isolated `logs/wire/` path."
+        )
 
     for raw_tok in _PROSE_TOKEN_SPLIT_RE.split(cleaned):
         tok = raw_tok.strip().rstrip(".,;:")
@@ -425,6 +446,10 @@ class ExecutorTurnResult:
     x402_tx_hashes: tuple[str, ...] = ()
     hit_sensory_quota_wall: bool = False
     tools_used: tuple[str, ...] = ()
+    sensory_projections: tuple[str, ...] = ()
+    sensory_outcomes: tuple[dict[str, Any], ...] = ()
+    pi_sensory_calls: int = 0
+    keyframe_data_uris: tuple[str, ...] = ()
 
 
 class ExecutorHarness(ABC):
@@ -443,6 +468,8 @@ class ExecutorHarness(ABC):
         allow_external_fetch: bool = True,
         allow_vault_read: bool = True,
         allow_interactive_media: bool = False,
+        workspace_handle: str | None = None,
+        dispatch_index: int = 0,
     ) -> ExecutorTurnResult:
         """Execute a single Principal natural-language instruction within the current WAKE session."""
 
@@ -476,6 +503,8 @@ class BuiltinExecutorHarness(ExecutorHarness):
         max_homecoming_chars: int = 12000,
         cycle_fetch_quota: CycleExternalFetchQuotaTracker | None = None,
         waystation_client: Any | None = None,
+        sensory_transducer: SensoryTransducer | None = None,
+        local_rf_tuner: LocalRFBroadcastTuner | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.paths = paths
@@ -496,9 +525,24 @@ class BuiltinExecutorHarness(ExecutorHarness):
         self.max_homecoming_chars = max(256, int(max_homecoming_chars))
         self._cycle_fetch_quota = cycle_fetch_quota
         self._explicit_waystation_client = waystation_client
+        self._explicit_sensory_transducer = sensory_transducer
+        self._local_rf_tuner = local_rf_tuner
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._messages: list[TurnMessage] = []
         self._tab_index: int = 0
+        self._turn_sensory_results: list[SensoryProjectionResult] = []
+
+    def _active_sensory_transducer(self, *, force_fallback: bool = False) -> SensoryTransducer | None:
+        if self._explicit_sensory_transducer is not None:
+            return self._explicit_sensory_transducer
+        if not bool(getattr(self.config, "enable_subcortical_sensory", True)):
+            return None
+        client = PiRpcSensoryClient()
+        if client.is_configured:
+            return SensoryTransducer(pi_client=client)
+        if force_fallback:
+            return SensoryTransducer(pi_client=client)
+        return None
 
     def bind_cycle_fetch_quota(self, quota: CycleExternalFetchQuotaTracker | None) -> None:
         self._cycle_fetch_quota = quota
@@ -568,6 +612,8 @@ class BuiltinExecutorHarness(ExecutorHarness):
         allow_external_fetch: bool = True,
         allow_vault_read: bool = True,
         allow_interactive_media: bool = False,
+        workspace_handle: str | None = None,
+        dispatch_index: int = 0,
     ) -> ExecutorTurnResult:
         assert_safe_executor_instruction(self.paths, instruction)
         clean_instruction = sanitize_untrusted_text(str(instruction or "").strip())
@@ -603,6 +649,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
             )
 
         self._messages.append(TurnMessage(role="user", content=clean_instruction))
+        self._turn_sensory_results = []
 
         steps_used = 0
         fetches_used = 0
@@ -699,6 +746,27 @@ class BuiltinExecutorHarness(ExecutorHarness):
             if not resp.tool_calls:
                 final_raw_briefing = clean_assistant
                 self._messages.append(TurnMessage(role="assistant", content=clean_assistant))
+                wire_log = get_active_wire_logger()
+                if wire_log is not None:
+                    wire_log.log_executor_chat(
+                        cycle_id=cycle_id,
+                        workspace=workspace_handle,
+                        dispatch=dispatch_index,
+                        step=steps_used,
+                        model=resp.model or self.executor_adapter.spec.model,
+                        system_prompt=req.system_prompt,
+                        messages=req.messages,
+                        tool_names=[t.name for t in req.tools],
+                        response_text=resp.content,
+                        tool_calls=[],
+                        tool_results=[],
+                        usage={
+                            "prompt_tokens": int(resp.usage.prompt_tokens),
+                            "cached_prompt_tokens": int(resp.usage.cached_prompt_tokens),
+                            "completion_tokens": int(resp.usage.completion_tokens),
+                        },
+                        cost_usd=turn_cost,
+                    )
                 if ledger.preview_balance(now_after) <= self.reserve_floor_usd:
                     halted_by_reserve_floor = True
                 break
@@ -795,6 +863,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 )
             )
 
+            step_wire_results: list[dict[str, Any]] = []
             entering_final_turn = turn_idx + 1 >= self.max_turns_per_dispatch - 1
             for idx_out, ((tc, _slot_st, _rem_cnt, _cyc_rem), (payload, ref_vid, url_entry, summary_line, extra_cost)) in enumerate(
                 zip(planned_calls, batch_outcomes, strict=True)
@@ -821,6 +890,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     tool_summaries.append(summary_line)
 
                 is_last = idx_out == len(batch_outcomes) - 1
+                raw_tool_json = json.dumps(payload, ensure_ascii=False)
                 if is_last and entering_final_turn and self.max_turns_per_dispatch > 1:
                     payload = {
                         **payload,
@@ -830,6 +900,14 @@ class BuiltinExecutorHarness(ExecutorHarness):
                         ),
                     }
                 tool_json = sanitize_untrusted_text(json.dumps(payload, ensure_ascii=False))
+                step_wire_results.append(
+                    {
+                        "tool_call_id": tc.id,
+                        "tool_name": tc.name,
+                        "raw_chars": len(raw_tool_json),
+                        "sanitized_receipt": tool_json,
+                    }
+                )
                 self._messages.append(
                     TurnMessage(
                         role="tool",
@@ -837,6 +915,27 @@ class BuiltinExecutorHarness(ExecutorHarness):
                         tool_call_id=tc.id,
                         tool_name=tc.name,
                     )
+                )
+            wire_log = get_active_wire_logger()
+            if wire_log is not None:
+                wire_log.log_executor_chat(
+                    cycle_id=cycle_id,
+                    workspace=workspace_handle,
+                    dispatch=dispatch_index,
+                    step=steps_used,
+                    model=resp.model or self.executor_adapter.spec.model,
+                    system_prompt=req.system_prompt,
+                    messages=req.messages,
+                    tool_names=[t.name for t in req.tools],
+                    response_text=resp.content,
+                    tool_calls=[{"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in resp.tool_calls],
+                    tool_results=step_wire_results,
+                    usage={
+                        "prompt_tokens": int(resp.usage.prompt_tokens),
+                        "cached_prompt_tokens": int(resp.usage.cached_prompt_tokens),
+                        "completion_tokens": int(resp.usage.completion_tokens),
+                    },
+                    cost_usd=turn_cost,
                 )
 
         if not final_raw_briefing.strip():
@@ -858,6 +957,12 @@ class BuiltinExecutorHarness(ExecutorHarness):
         if self._messages and self._messages[-1].role in ("user", "tool"):
             self._messages.append(TurnMessage(role="assistant", content=clean_briefing))
 
+        sensory_xmls = tuple(sr.projection_xml for sr in self._turn_sensory_results if sr.projection_xml)
+        sensory_telemetry = tuple(sr.telemetry_dict() for sr in self._turn_sensory_results)
+        pi_sensory_total = sum(int(sr.pi_calls_made) for sr in self._turn_sensory_results)
+        keyframe_uris = tuple(
+            sr.keyframe_data_uri for sr in self._turn_sensory_results if sr.keyframe_data_uri
+        )[:2]
         return ExecutorTurnResult(
             ok=True,
             briefing=clean_briefing,
@@ -874,6 +979,10 @@ class BuiltinExecutorHarness(ExecutorHarness):
             x402_tx_hashes=tuple(tx_hashes),
             hit_sensory_quota_wall=hit_sensory_quota_wall,
             tools_used=tuple(tools_used_list),
+            sensory_projections=sensory_xmls,
+            sensory_outcomes=sensory_telemetry,
+            pi_sensory_calls=pi_sensory_total,
+            keyframe_data_uris=keyframe_uris,
         )
 
     def _cycle_exhausted_payload(self) -> dict[str, Any]:
@@ -889,6 +998,65 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 "可整理手头已有见闻笔记、翻阅本地旧物行囊，或早些合眼歇息（SLEEP）。"
             ),
         }
+
+    async def _maybe_transduce_social_images(
+        self,
+        *,
+        platform: str,
+        items: Sequence[Mapping[str, Any]] | None = None,
+        raw_text: str = "",
+        reveal_line: str = "",
+    ) -> SensoryProjectionResult | None:
+        transducer = self._active_sensory_transducer(force_fallback=False)
+        if transducer is None:
+            return None
+        candidates: list[tuple[str, str]] = []
+        seen_urls: set[str] = set()
+        for item in (items or ()):
+            if not isinstance(item, Mapping):
+                continue
+            lead_txt = sanitize_untrusted_text(str(item.get("text") or item.get("title") or ""))[:200]
+            for key in ("media_urls", "images", "image_urls"):
+                raw_list = item.get(key)
+                if isinstance(raw_list, list):
+                    for u in raw_list:
+                        if isinstance(u, str) and u.strip().startswith(("http://", "https://")) and u.strip() not in seen_urls:
+                            seen_urls.add(u.strip())
+                            candidates.append((u.strip(), lead_txt))
+            for key in ("image_url", "thumbnail", "media_url"):
+                u = item.get(key)
+                if isinstance(u, str) and u.strip().startswith(("http://", "https://")) and u.strip() not in seen_urls:
+                    seen_urls.add(u.strip())
+                    candidates.append((u.strip(), lead_txt))
+            if len(candidates) >= 3:
+                break
+        if not candidates and raw_text:
+            for m_img in _IMAGE_URL_RE.finditer(raw_text):
+                u_s = m_img.group(0).rstrip(".,;)")
+                if u_s not in seen_urls:
+                    seen_urls.add(u_s)
+                    candidates.append((u_s, sanitize_untrusted_text(raw_text)[:180]))
+                    if len(candidates) >= 3:
+                        break
+        if not candidates:
+            return None
+        fetched_frames: list[tuple[bytes, str, str]] = []
+        for img_url, cap in candidates[:3]:
+            try:
+                img_res = await self.external_fetcher.fetch_image_bytes(img_url, timeout_s=6.0)
+                if img_res.get("ok") and img_res.get("image_bytes"):
+                    fetched_frames.append((bytes(img_res["image_bytes"]), str(img_res["mime_type"]), cap))
+            except Exception:
+                continue
+        if not fetched_frames:
+            return None
+        sr = await transducer.transduce_visual_frames(
+            fetched_frames,
+            medium=f"social:{platform}",
+            reveal_line=reveal_line,
+        )
+        self._turn_sensory_results.append(sr)
+        return sr
 
     async def _execute_surf_feed(
         self,
@@ -966,12 +1134,25 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 url_rec = {"url": safe_ep, "final_url": safe_ep, "status_code": 200, "ok": True}
                 items_preview = data.get("items") if isinstance(data.get("items"), list) else []
                 first_txt = str(items_preview[0].get("text") or "")[:120] if items_preview else str(data.get("status_note") or "")
+                th_reveal = ""
+                if isinstance(data.get("top_item_thread"), dict):
+                    replies = data["top_item_thread"].get("replies") or []
+                    if replies and isinstance(replies[0], dict):
+                        th_reveal = f"热评摘录：{str(replies[0].get('text') or '')[:140]}"
+                sensory_res = await self._maybe_transduce_social_images(
+                    platform=raw_src,
+                    items=items_preview,
+                    reveal_line=th_reveal,
+                )
+                out_payload: dict[str, Any] = {
+                    **data,
+                    "fetches_remaining": int(fetches_remaining),
+                    "cycle_external_fetches_remaining": int(cyc_rem_val),
+                }
+                if sensory_res is not None:
+                    out_payload["sensory_projection_summary"] = sensory_res.qualitative_text[:500]
                 return (
-                    {
-                        **data,
-                        "fetches_remaining": int(fetches_remaining),
-                        "cycle_external_fetches_remaining": int(cyc_rem_val),
-                    },
+                    out_payload,
                     url_rec,
                     f"[surf_feed({raw_src}, target={target}) -> HTTP 200 via {data.get('driver_used', 'waystation')}] {first_txt}",
                     settlement_cost,
@@ -1093,18 +1274,25 @@ class BuiltinExecutorHarness(ExecutorHarness):
             "ok": ok_flag,
             "format_detected": str(res.get("format_detected") or "text"),
         }
+        sensory_res_pub = await self._maybe_transduce_social_images(
+            platform=raw_src,
+            raw_text=raw_txt,
+        )
+        out_pub: dict[str, Any] = {
+            "ok": ok_flag,
+            "source": raw_src,
+            "target": sanitize_untrusted_text(target),
+            "url": final_u,
+            "status_code": status_code,
+            "driver_used": "public_direct_feed",
+            "fetches_remaining": int(fetches_remaining),
+            "cycle_external_fetches_remaining": int(cyc_rem_val),
+            "text": raw_txt,
+        }
+        if sensory_res_pub is not None:
+            out_pub["sensory_projection_summary"] = sensory_res_pub.qualitative_text[:500]
         return (
-            {
-                "ok": ok_flag,
-                "source": raw_src,
-                "target": sanitize_untrusted_text(target),
-                "url": final_u,
-                "status_code": status_code,
-                "driver_used": "public_direct_feed",
-                "fetches_remaining": int(fetches_remaining),
-                "cycle_external_fetches_remaining": int(cyc_rem_val),
-                "text": raw_txt,
-            },
+            out_pub,
             ok_entry,
             f"[surf_feed({raw_src}) {final_u} -> HTTP {status_code}] {' '.join(raw_txt.split())[:200]}",
             0.0,
@@ -1205,12 +1393,91 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 0.0,
             )
 
+        if medium == "local_rf":
+            raw_freq = args.get("freq_mhz")
+            req_freq_mhz: float | None = None
+            if raw_freq is not None and str(raw_freq).strip() != "":
+                try:
+                    req_freq_mhz = float(raw_freq)
+                except (TypeError, ValueError):
+                    return (
+                        {
+                            "ok": False,
+                            "medium": "local_rf",
+                            "error": "invalid_freq_mhz",
+                            "message": f"`freq_mhz` must be a float in [87.5, 108.0] (got {raw_freq!r}).",
+                            "fetches_remaining": int(fetches_remaining),
+                            "cycle_external_fetches_remaining": int(cyc_rem_val),
+                        },
+                        None,
+                        "",
+                        0.0,
+                    )
+            tuner = self._local_rf_tuner if self._local_rf_tuner is not None else LocalRFBroadcastTuner()
+            try:
+                rf_sample = await tuner.capture_fm_broadcast(freq_mhz=req_freq_mhz, duration_s=15.0)
+            except Exception as exc:
+                err_s = sanitize_untrusted_text(str(exc))
+                return (
+                    {
+                        "ok": False,
+                        "medium": "local_rf",
+                        "error": "local_rf_capture_failed",
+                        "message": err_s,
+                        "fetches_remaining": int(fetches_remaining),
+                        "cycle_external_fetches_remaining": int(cyc_rem_val),
+                    },
+                    {"url": "local_rf://sdrplay", "final_url": "local_rf://sdrplay", "status_code": None, "ok": False, "error": err_s},
+                    f"[tune_media(local_rf) -> ERROR] {err_s[:180]}",
+                    0.0,
+                )
+
+            # Blind-listen first WITHOUT revealing freq_mhz or RDS, then attach real freq_mhz / RDS on reveal!
+            rds_parts: list[str] = []
+            if rf_sample.rds_station:
+                rds_parts.append(f"RDS台标={rf_sample.rds_station}")
+            if rf_sample.rds_radiotext:
+                rds_parts.append(f"RDS节目={rf_sample.rds_radiotext}")
+            snr_part = f" | SNR={rf_sample.snr_db:.1f} dB" if rf_sample.snr_db is not None else ""
+            rds_suffix = (" | " + " / ".join(rds_parts)) if rds_parts else ""
+            reveal_str = f"本地空中 FM {rf_sample.freq_mhz:.1f} MHz{snr_part}{rds_suffix}"
+
+            transducer = self._active_sensory_transducer(force_fallback=True)
+            assert transducer is not None
+            sr_rf = await transducer.transduce_audio_pcm(
+                rf_sample.pcm_samples,
+                sample_rate_hz=rf_sample.sample_rate_hz,
+                medium="local_rf",
+                reveal_line=reveal_str,
+            )
+            self._turn_sensory_results.append(sr_rf)
+            rf_uri = f"local_rf://fm/{rf_sample.freq_mhz:.1f}MHz"
+            return (
+                {
+                    "ok": True,
+                    "medium": "local_rf",
+                    "driver": rf_sample.driver,
+                    "freq_mhz": round(float(rf_sample.freq_mhz), 1),
+                    "snr_db": rf_sample.snr_db,
+                    "signal_strength_db": rf_sample.signal_strength_db,
+                    "rds_station": sanitize_untrusted_text(rf_sample.rds_station),
+                    "rds_radiotext": sanitize_untrusted_text(rf_sample.rds_radiotext),
+                    "scanned_candidates": list(rf_sample.scanned_candidates),
+                    "sensory_projection_summary": sr_rf.qualitative_text[:600],
+                    "fetches_remaining": int(fetches_remaining),
+                    "cycle_external_fetches_remaining": int(cyc_rem_val),
+                },
+                {"url": rf_uri, "final_url": rf_uri, "status_code": 200, "ok": True},
+                f"[tune_media(local_rf) {rf_sample.freq_mhz:.1f} MHz{snr_part}{rds_suffix}] blind_frames={sr_rf.frames_processed}/{sr_rf.total_frames}",
+                0.0,
+            )
+
         if medium != "radio":
             return (
                 {
                     "ok": False,
                     "error": "invalid_medium",
-                    "message": "`medium` must be 'radio' or 'tv'.",
+                    "message": "`medium` must be 'radio', 'local_rf', or 'tv'.",
                     "fetches_remaining": int(fetches_remaining),
                     "cycle_external_fetches_remaining": int(cyc_rem_val),
                 },
@@ -1291,13 +1558,37 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     target_stream_url = u_res
 
         icy_probe: dict[str, Any] | None = None
+        radio_sensory: SensoryProjectionResult | None = None
+        active_transducer = self._active_sensory_transducer(force_fallback=False)
         if target_stream_url:
             try:
-                icy_probe = await self.external_fetcher.probe_icy_radio_stream(
-                    target_stream_url,
-                    timeout_s=2.0,
-                    max_bytes=32768,
-                )
+                if active_transducer is not None:
+                    audio_sample = await self.external_fetcher.sample_audio_stream(
+                        target_stream_url,
+                        timeout_s=16.0,
+                        max_bytes=524288,
+                        max_duration_s=15.0,
+                    )
+                    icy_probe = {k: v for k, v in audio_sample.items() if k != "audio_bytes"}
+                    st_lbl_rev = (
+                        str(audio_sample.get("icy_name") or "")
+                        or (stations_found[0]["name"] if stations_found else target_stream_url)
+                    )
+                    np_rev = str(audio_sample.get("stream_title") or "")
+                    reveal_radio = f"电台：{st_lbl_rev} | 实播曲目(ICY)：{np_rev or '(电台未发送 ICY 曲目标签)'}"
+                    if audio_sample.get("audio_bytes"):
+                        radio_sensory = await active_transducer.transduce_audio_bytes(
+                            bytes(audio_sample["audio_bytes"]),
+                            medium="radio",
+                            reveal_line=reveal_radio,
+                        )
+                        self._turn_sensory_results.append(radio_sensory)
+                else:
+                    icy_probe = await self.external_fetcher.probe_icy_radio_stream(
+                        target_stream_url,
+                        timeout_s=2.0,
+                        max_bytes=32768,
+                    )
             except ExternalFetchError as exc:
                 err_s = sanitize_untrusted_text(str(exc))
                 if station_url:
@@ -1330,16 +1621,19 @@ class BuiltinExecutorHarness(ExecutorHarness):
             (str(icy_probe.get("icy_name") or "") if isinstance(icy_probe, dict) else "")
             or (stations_found[0]["name"] if stations_found else rep_url)
         )
+        radio_payload: dict[str, Any] = {
+            "ok": True if (stations_found or (isinstance(icy_probe, dict) and icy_probe.get("ok"))) else False,
+            "medium": "radio",
+            "stations": stations_found,
+            "tuned_station": icy_probe,
+            "now_playing": now_playing,
+            "fetches_remaining": int(fetches_remaining),
+            "cycle_external_fetches_remaining": int(cyc_rem_val),
+        }
+        if radio_sensory is not None:
+            radio_payload["sensory_projection_summary"] = radio_sensory.qualitative_text[:600]
         return (
-            {
-                "ok": True if (stations_found or (isinstance(icy_probe, dict) and icy_probe.get("ok"))) else False,
-                "medium": "radio",
-                "stations": stations_found,
-                "tuned_station": icy_probe,
-                "now_playing": now_playing,
-                "fetches_remaining": int(fetches_remaining),
-                "cycle_external_fetches_remaining": int(cyc_rem_val),
-            },
+            radio_payload,
             {"url": rep_url, "final_url": rep_url, "status_code": rep_status, "ok": True},
             f"[tune_media(radio) {st_label} -> HTTP {rep_status}] now_playing={now_playing!r}",
             0.0,
@@ -2311,6 +2605,8 @@ class PiSubprocessExecutorHarness(ExecutorHarness):
         allow_external_fetch: bool = True,
         allow_vault_read: bool = True,
         allow_interactive_media: bool = False,
+        workspace_handle: str | None = None,
+        dispatch_index: int = 0,
     ) -> ExecutorTurnResult:
         _ = (allow_external_fetch, allow_vault_read, allow_interactive_media)
         assert_safe_executor_instruction(self.paths, instruction)
@@ -2539,6 +2835,8 @@ def build_executor_harness(
     max_homecoming_chars: int = 12000,
     cycle_fetch_quota: CycleExternalFetchQuotaTracker | None = None,
     waystation_client: Any | None = None,
+    sensory_transducer: SensoryTransducer | None = None,
+    local_rf_tuner: LocalRFBroadcastTuner | None = None,
     clock: Callable[[], datetime] | None = None,
 ) -> ExecutorHarness:
     """Instantiate the configured pluggable Executor backend (`builtin` or `pi`)."""
@@ -2573,6 +2871,8 @@ def build_executor_harness(
             max_homecoming_chars=max_homecoming_chars,
             cycle_fetch_quota=cycle_fetch_quota,
             waystation_client=waystation_client,
+            sensory_transducer=sensory_transducer,
+            local_rf_tuner=local_rf_tuner,
             clock=clock,
         )
     raise ValueError(f"Unsupported executor_backend: {config.executor_backend!r}")

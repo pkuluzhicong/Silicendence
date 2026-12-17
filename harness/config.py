@@ -225,6 +225,10 @@ class DataPaths:
     def recompile_dir(self) -> Path:
         return self.logs_dir / "recompile"
 
+    @property
+    def wire_logs_dir(self) -> Path:
+        return self.logs_dir / "wire"
+
 
 def infer_model_family(provider: str, model: str, explicit_family: str | None = None) -> str:
     """Normalize or infer canonical model lineage family for cross-model mirror validation."""
@@ -445,7 +449,34 @@ _KNOWN_X402_PRICING_USD_PER_1M: dict[str, tuple[float, float, float | None]] = {
     "openai/gpt-4.1": (2.00, 8.00, 0.50),
     "openai/gpt-4.1-mini": (0.40, 1.60, 0.10),
     "qwen/qwen3.8-flash": (0.15, 0.47, 0.015),
+    "qwen/qwen4-35b-a3b": (0.024, 0.144, 0.0012),
 }
+
+
+def is_native_vlm_model(model_id: str) -> bool:
+    """Return True if `model_id` is a native Vision-Language Model capable of direct keyframe thumbnails."""
+    low = str(model_id or "").strip().lower()
+    if not low:
+        return False
+    return any(
+        marker in low
+        for marker in (
+            "qwen4",
+            "qwen-vl",
+            "qwen2.5-vl",
+            "qwen3.5-vl",
+            "gemini",
+            "claude-3",
+            "claude-4",
+            "claude-sonnet",
+            "claude-haiku",
+            "claude-opus",
+            "gpt-4o",
+            "gpt-4.1",
+            "gpt-5",
+            "gpt-6",
+        )
+    )
 
 
 def build_x402_model_spec(model_id: str, *, role: str = "primary") -> ModelSpec:
@@ -594,6 +625,10 @@ class HarnessConfig:
     passive_stream_max_chars: int = 2000
     governor_enabled: bool = True
     governor_cadence_cycles: int = 1
+
+    # Iteration A7.5: Subcortical Pi RPC Multimodal Sensory Transduction & Native VLM Direct Vision
+    enable_subcortical_sensory: bool = True
+    principal_direct_vision: bool = False
 
     # Metabolic ledger defaults
     initial_balance_usd: float = 5.00
@@ -898,6 +933,8 @@ class HarnessConfig:
             passive_stream_max_chars=int(data.get("passive_stream_max_chars", 2000)),
             governor_enabled=bool(data.get("governor_enabled", True)),
             governor_cadence_cycles=int(data.get("governor_cadence_cycles", 1)),
+            enable_subcortical_sensory=bool(data.get("enable_subcortical_sensory", True)),
+            principal_direct_vision=bool(data.get("principal_direct_vision", False)),
             initial_balance_usd=float(data.get("initial_balance_usd", 5.00)),
             daily_allowance_usd=float(data.get("daily_allowance_usd", 1.50)),
             max_buffer_usd=float(data.get("max_buffer_usd", 15.00)),

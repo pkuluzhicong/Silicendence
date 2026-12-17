@@ -28,10 +28,12 @@ from harness.probe import (
 from harness.provenance import count_effective_memory_chars
 from harness.recompile import StatelessRecompiler
 from harness.signer import (
+    DEFAULT_SDR_DRIVER,
     DEFAULT_SDR_FREQ_HZ,
     DEFAULT_SDR_GAIN_DB,
     DEFAULT_SDR_SAMPLE_BYTES,
     DEFAULT_SDR_SAMPLE_RATE_HZ,
+    VALID_SDR_DRIVERS,
     SignerError,
     get_payment_wallet_address,
     load_genesis_receipt,
@@ -618,9 +620,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional systemd service holding RTL-SDR (e.g. 'rtlsdr-airband') to pause for ~1s and auto-resume.",
     )
     entropy_opts_parent.add_argument(
+        "--sdr-driver",
+        dest="sdr_driver",
+        default=DEFAULT_SDR_DRIVER,
+        choices=list(VALID_SDR_DRIVERS),
+        help="Physical SDR RF entropy driver backend ('auto' | 'rtlsdr' | 'sdrplay' | 'soapysdr'; default: auto).",
+    )
+    entropy_opts_parent.add_argument(
         "--allow-os-entropy-only",
         action="store_true",
-        help="Explicitly permit single-source OS/HWRNG entropy degradation when RTL-SDR is absent.",
+        help="Explicitly permit single-source OS/HWRNG entropy degradation when physical SDR is absent.",
     )
 
     traveler_parser = sub.add_parser(
@@ -1104,6 +1113,38 @@ def build_parser() -> argparse.ArgumentParser:
         help="Display Traveler mode, sovereignty pubkeys, homing beacon state, and return-ticket runway.",
     )
     t_stat_p.add_argument("--json", action="store_true", dest="as_json", help="Emit status as JSON.")
+
+    t_exp_p = traveler_sub.add_parser(
+        "export-context-transcript",
+        parents=[data_dir_parent],
+        help=(
+            "Export sanitized Wire-Level Context transcript Markdown from `logs/wire/` "
+            "(or deterministically reconstruct from Git history + `state.json` + `logs/cycles/` for legacy runs) "
+            "with mandatory zero-leak pre-write verification."
+        ),
+    )
+    t_exp_p.add_argument(
+        "--out",
+        required=True,
+        help="Destination Markdown file path for the redacted Wire-Level Context transcript.",
+    )
+    t_exp_p.add_argument(
+        "--cycles",
+        default=None,
+        help="Optional comma-separated cycle IDs to include (e.g. '1,2,3,4'; defaults to all available cycles).",
+    )
+    t_exp_p.add_argument(
+        "--title",
+        default=None,
+        help="Optional custom Markdown document title.",
+    )
+    t_exp_p.add_argument(
+        "--redact",
+        action="append",
+        default=[],
+        help="Optional additional literal secret/host/wallet string to redact (repeatable).",
+    )
+    t_exp_p.add_argument("--json", action="store_true", dest="as_json", help="Emit export receipt as JSON.")
 
     # 12. silicendence waystation {init,register-traveler,status,close-traveler,serve}
     ws_dir_parent = argparse.ArgumentParser(add_help=False)
@@ -2109,6 +2150,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             sample_bytes=args.sample_bytes,
             pause_systemd_service=args.pause_service,
             allow_os_entropy_only=bool(args.allow_os_entropy_only),
+            sdr_driver=args.sdr_driver,
         )
         if args.as_json:
             print(json.dumps(diag.to_dict(), ensure_ascii=False, indent=2))
@@ -2121,7 +2163,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                 f"hwrng_detected={er.hwrng_detected} (driver={er.hwrng_driver}, bytes={er.hwrng_bytes_read})"
             )
             print(
-                f"  RTL-SDR Thermal RF  : used={er.rtl_sdr_used} | freq={er.frequency_hz}Hz | "
+                f"  SDR Thermal RF      : used={er.rtl_sdr_used} (driver={er.sdr_driver}) | freq={er.frequency_hz}Hz | "
                 f"bytes={er.sample_bytes} | shannon_H={er.shannon_entropy_bits} bits/byte"
             )
             if er.paused_service:
@@ -2183,6 +2225,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             sample_bytes=args.sample_bytes,
             pause_systemd_service=args.pause_service,
             allow_os_entropy_only=bool(args.allow_os_entropy_only),
+            sdr_driver=args.sdr_driver,
         )
         loaded_cfg = HarnessConfig.load(paths.config_file)
         if args.as_json:
@@ -2239,7 +2282,8 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             if info.get("home_recovery_path"):
                 print(f"  Home Recovery Capsule     : {info['home_recovery_path']}")
             print(
-                f"  Entropy Source            : rtl_sdr_used={receipt.entropy_receipt.rtl_sdr_used}, "
+                f"  Entropy Source            : rtl_sdr_used={receipt.entropy_receipt.rtl_sdr_used} "
+                f"(driver={receipt.entropy_receipt.sdr_driver}), "
                 f"hwrng_detected={receipt.entropy_receipt.hwrng_detected}, "
                 f"shannon_H={receipt.entropy_receipt.shannon_entropy_bits}"
             )
@@ -2266,6 +2310,29 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                 )
         return 0
 
+    if args.traveler_cmd == "export-context-transcript":
+        from harness.wire_log import export_context_transcript
+
+        parsed_cycles: list[int] | None = None
+        if args.cycles:
+            parsed_cycles = [int(tok.strip()) for tok in str(args.cycles).split(",") if tok.strip()]
+        receipt = export_context_transcript(
+            data_dir=paths.root,
+            out_path=Path(args.out).expanduser(),
+            cycles=parsed_cycles,
+            title=args.title,
+            extra_redact_literals=list(args.redact or ()),
+        )
+        if args.as_json:
+            print(json.dumps(receipt, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Exported sanitized Wire-Level Context transcript ({receipt['mode']}, "
+                f"cycles={receipt['cycles']}, wire_records={receipt['wire_records']}, "
+                f"bytes={receipt['bytes_written']}) -> {receipt['out_path']}"
+            )
+        return 0
+
     if args.traveler_cmd == "rotate-key":
         cid = args.cycle_id
         if cid is None and paths.state_json.is_file():
@@ -2281,6 +2348,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             sample_bytes=args.sample_bytes,
             pause_systemd_service=args.pause_service,
             allow_os_entropy_only=bool(args.allow_os_entropy_only),
+            sdr_driver=args.sdr_driver,
         )
         if args.as_json:
             print(
@@ -2488,6 +2556,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             sample_bytes=args.sample_bytes,
             pause_systemd_service=args.pause_service,
             allow_os_entropy_only=bool(args.allow_os_entropy_only),
+            sdr_driver=args.sdr_driver,
         )
         if args.as_json:
             print(json.dumps(rel_info, ensure_ascii=False, indent=2))

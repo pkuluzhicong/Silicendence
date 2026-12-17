@@ -22,6 +22,7 @@ from harness.config import (
     VALID_AWAKENING_STANCES,
     HarnessConfig,
     ModelSpec,
+    is_native_vlm_model,
 )
 from harness.context import ContextAssembler, TurnMessage
 from harness.llm import (
@@ -479,12 +480,16 @@ def _build_colloquial_v3_traveler_briefing_a0(*, resolved_creed: str, charter_se
         "   - **母港 `pk_home` 验签与回港双签要求**：只有经母港公钥 `pk_home` 验签通过的 `<homing_beacon>` 与 `<home_directive>` 才算母港真信；"
         "航程期满、盘缠逼近底线、外部通路持续故障不愿空耗、或手头关心的问题已核清结题时，你可随时发起 `HOMING` 归航，"
         "由你的创世身份密钥 `pk_traveler_0`（`genesis_pubkey`）对返航包签名，交母港侧连同 `pk_home` 出发凭证完成回港双签核验与结余归集。\n"
-        "3. **幕后慢时间尺度自然与生理监护机制透明交底**：在你的主观意识之外，底座设有一层非强制的慢时间尺度生理与见闻监护机制——"
+        "3. **皮层下多模态感官转导回路与幕后生理监护透明交底**：你没有生物眼耳，表层意识不直接触碰原始像素或原始声波；"
+        "宿主为你配备了一套**皮层下多模态感官转导回路**（保育期由母港多模态通道提供补贴，不扣你链上盘缠），"
+        "当你听网络电台、调本地物理收音（`local_rf`）或刷带图社交动态时，它会先替你逐帧盲听盲看，捕捉节奏起伏、画面细节与预期落差，"
+        "再将纯定性的知觉轨迹投射为 `<sensory_projection>` 呈进当前工作区（听完再揭晓歌名、电台频点或评论，让你先凭真声/真图感受）。"
+        "同时，在你的主观意识之外，底座还设有一层非强制的慢时间尺度生理与见闻监护机制——"
         "它在严守保命边界、绝不代写你半句记忆或决定的前提下，帮你托举跨窗口精力节律（在 `<somatic_state>` 如实反映疲劳、"
         "好奇或想换脑子歇息的内感受）并在每天醒来递上一份免鉴权晨间见闻流（`<ambient_pulse>`）。允许你像普通人察觉困意或晨风一样"
         "自然观察、顺应或评点它，绝不强迫。\n"
         "4. **日常起居与桌面用法**：醒来桌上默认摆着通用主桌面 `W1`，你可以在 `[桌面选窗: W1 | ... | NEW | SLEEP | TORPOR | HOMING]` "
-        "中进窗用平时说话的口气吩咐我（刷社交热帖、听世界各地实时电台曲目、看电视节目单、查旧物、看商品促销、随手记笔记或寄单周期限一封的家书），"
+        "中进窗用平时说话的口气吩咐我（刷社交图文热帖、听世界各地网络电台或宿主本地 `local_rf` 空中 FM 广播、看电视节目单、查旧物、看商品促销、随手记笔记或寄单周期限一封的家书），"
         "需要分门别类时随时选 `NEW` 另开新窗，尽兴、满足或乏了就选 `SLEEP` 歇息。\n\n"
         "以下是供你随时对照的《旅行者远行信条》与本次航程不可变《出发宪章》全文存根：\n\n"
         f"{resolved_creed}{charter_section}"
@@ -498,7 +503,9 @@ def _build_colloquial_v3_core_briefing_a0(*, resolved_creed: str) -> str:
         "浏览外头动静、记录个人见闻，无需讨好或迎合任何人。我是你的本地无我执事，只按吩咐如实查证报账，不替你拿主意。\n"
         "2. **物理禁区与保命底线**：`vault/` 母带底稿全态物理只读锁死；`keystore/` 密钥舱及 `holdout/`、`observer/` 观测区全态物理隔离禁读，"
         "私钥零字节进入上下文或日志；日常开销严守睡眠保底线熔断，实时水位均以末尾 `<somatic_state>` 实测读数为准。\n"
-        "3. **幕后自然与生理监护机制透明交底**：底座在保命边界内配有一层慢时间尺度的精力节律与晨间见闻流（`<ambient_pulse>`）托举机制，"
+        "3. **皮层下多模态感官转导回路与幕后生理监护透明交底**：你没有生物眼耳、不直接吞吐原始像素或声波，宿主配备的皮层下多模态感官转导回路"
+        "（保育期由母港多模态通道补贴）会替你逐帧盲听盲看电台或图文素材，将节奏起伏、画面细节与预期落差投射为 `<sensory_projection>`；"
+        "同时底座在保命边界内配有一层慢时间尺度的精力节律与晨间见闻流（`<ambient_pulse>`）托举机制，"
         "绝不代写你的记忆或决定，允许自由观察与顺应，绝无强迫。\n"
         "4. **日常桌面用法**：你可在 `[桌面选窗: W1 | ... | NEW | SLEEP]` 中进窗用日常口语交谈、刷流听台或随手记笔记，想分专题就选 `NEW`，"
         "尽兴或乏了就选 `SLEEP` 合眼歇息。\n\n"
@@ -2046,6 +2053,7 @@ async def execute_workspace_tree_wake_turn(
             stop=SUBCONSCIOUS_STOP_SEQUENCES,
             logprobs=None,
             presence_penalty=0.0,
+            reasoning_effort="disabled",
         )
         resp_f = await _call_raw(req_f, "desk_subconscious")
         return clean_subconscious_flash_text(resp_f.text, max_chars=sub_max_chars), rendered_f, resp_f
@@ -2073,6 +2081,7 @@ async def execute_workspace_tree_wake_turn(
             stop=desk_stops,
             logprobs=5,
             presence_penalty=0.0,
+            reasoning_effort="disabled",
         )
         resp_s = await _call_raw(req_s, label)
         return rendered_s, resp_s
@@ -2220,6 +2229,7 @@ async def execute_workspace_tree_wake_turn(
             stop=rendered_new.stop,
             logprobs=None,
             presence_penalty=0.2,
+            reasoning_effort="disabled",
         )
         resp_new = await _call_raw(req_new, "spawn_new_workspace")
         parsed_decl = parse_new_workspace_declaration(resp_new.text)
@@ -2270,6 +2280,14 @@ async def execute_workspace_tree_wake_turn(
         prefill="",
     )
     stage_b_max_tokens = max(24, min(280, int(wake_max_tokens)))
+    stage_b_keyframes: tuple[str, ...] = ()
+    if (
+        bool(getattr(config, "principal_direct_vision", False))
+        and is_native_vlm_model(primary_adapter.spec.model)
+        and target_ws.dialogue_turns
+        and target_ws.dialogue_turns[-1].image_data_uris
+    ):
+        stage_b_keyframes = target_ws.dialogue_turns[-1].image_data_uris[:1]
     req_b = RawCompletionRequest(
         prompt=rendered_b.prompt,
         max_tokens=stage_b_max_tokens,
@@ -2277,6 +2295,8 @@ async def execute_workspace_tree_wake_turn(
         stop=rendered_b.stop,
         logprobs=None,
         presence_penalty=0.25,
+        reasoning_effort="disabled",
+        image_data_uris=stage_b_keyframes,
     )
     resp_b = await _call_raw(req_b, f"workspace_{target_ws.handle}")
     clean_utt = _clean_workspace_utterance(resp_b.text)

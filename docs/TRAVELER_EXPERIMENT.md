@@ -15,26 +15,26 @@
 
 ## 2. 硬件产房（`R_0`）双源物理混熵铸钥与代码自检
 
-### 2.1 `Radxa ZERO 3W`（RK3566）+ `RTL-SDR` 实机混熵、同源双钥与先天秉性派生
+### 2.1 多驱动物理射频混熵（`Radxa ZERO 3W` + `RTL-SDR` / `Mac mini` + `SDRplay`）、同源双钥与先天秉性派生
 旅行者首次初始化（`traveler init`）时，在诞生产房本地现场通过单次物理混熵同时铸造 **Ed25519 创世主权身份密钥对** `(pk_traveler_0, sk_traveler_0)`、**secp256k1 链上代谢支付密钥对** `(addr_evm_0, sk_evm_0)` 以及域分离的**公开先天秉性种子** `persona_seed`：
 
 1. **第一路物理熵（本机内核与 SoC 硬件 TRNG）**：
-   * 读取操作系统密码学熵池 `os.urandom(32)`；
-   * 自动探测 Linux 硬件随机源设备 `/dev/hwrng`（如 RK3566 内置的 `rockchip-rng`，通过 `/sys/class/misc/hw_random/rng_current` 识别驱动名）：若存在且可读，以非阻塞/短超时附加读取 `64 bytes` 与 `os.urandom(32)` 拼接。
-2. **第二路独立物理熵（`RTL-SDR` 射频热噪声 + `airband` 1 秒无损礼让）**：
-   * **防 USB 独占冲突**：由于 `librtlsdr` 同一时刻仅允许单一进程占用 USB 接口，若检测到本机正在运行占用接收棒的常驻监听服务（如监听 PMR446 的 `rtlsdr-airband.service`），采熵器在 `try ... finally` 保护块内执行：**短暂停止该服务 → 调用 `rtl_sdr`（或 `librtlsdr` 原生接口）采样约 0.5 秒 → `finally` 无条件立即重启该服务并校验恢复运行**（监听中断控制在 ~1 秒内，此后全生命周期不再触碰接收棒）。
-   * **采样参数与天线匹配**：默认调谐至紧邻 PMR446 频段上方的安静空白频点（如 `446.500 MHz`，可直接复用现有 70cm 天线驻波匹配以获取真实前端热噪声，支持参数覆盖），采样率 `2.048 MS/s`，固定手动增益（如 `35.0～42.1 dB` 未饱和增益档位，禁自动削波），抓取 `2 MiB`（`2,097,152 bytes`）原始未解调 8-bit I/Q 字节（严禁采集经静噪 Squelch 裁剪后的零熵音频流）。
-   * **物理活性自检（Health Check）**：拒绝字节数不足、拒绝单一常值字节占比过高或全常值的死缓冲，并要求单字节香农熵 `H >= 5.5 bits/byte`（未通过则硬报错中止，仅在显式传入 `--allow-os-entropy-only` 开发测试标志时允许单源退化并如实记录）。
+   * 读取操作系统密码学熵池 `os.urandom(32)`（汇聚 Linux `/dev/hwrng` 如 RK3566 `rockchip-rng`，或 macOS Apple Silicon 环形振荡器硬件 TRNG）。
+2. **第二路独立物理熵（多驱动软件无线电射频热噪声：`RTL-SDR` 或 `SDRplay` / `SoapySDR`）**：
+   * **多硬件后端自动探测（`--sdr-driver {auto,rtlsdr,sdrplay,soapysdr}`）**：
+     * **`RTL-SDR` 后端（如 `Radxa ZERO 3W`）**：若检测到本机常驻监听服务（如 `rtlsdr-airband.service` / `radiobb-supervisor`），在 `try ... finally` 保护块内执行 `<= 1s` 无损礼让暂停、采集 `2 MiB` 原始 8-bit I/Q 采样后立即恢复服务；
+     * **`SDRplay` / `SoapySDR` 后端（如挂载专用 `SDRplay RSP` 接收盒的 `Mac mini` 保育产房）**：通过 `SoapySDR`（`driver=sdrplay`）或原生 CLI 直接调谐至安静空白频点采集 `>= 2 MiB` 原始未解调 I/Q 字节（专用接收盒零服务竞争、无需暂停外部守护进程）。
+   * **物理活性自检（Health Check）**：拒绝字节数不足、拒绝单一常值字节占比过高（`> 15%`）的死缓冲，并要求单字节香农熵 `H >= 5.5 bits/byte`（实测通常 `> 7.8 bits/byte`；未通过则硬报错中止，仅在显式传入 `--allow-os-entropy-only` 开发测试标志时允许单源退化并如实记录）。
 3. **`HKDF-SHA256` 三域分离派生与内存清零**：
    * `sdr_digest = SHA-512(iq_raw_bytes)`，随即在内存中将 `iq_raw_bytes` 覆写清零（严禁落盘）；
    * **身份签名密钥（Ed25519）**：`seed_id = HKDF-SHA256(salt="silicendence-ed25519-genesis-v1", info=traveler_id, ikm=os_entropy || sdr_digest)`，存入 `keystore/active_ed25519.key`（`0600`）；
    * **链上盘缠支付密钥（secp256k1 / EVM）**：`seed_evm = HKDF-SHA256(salt="silicendence-secp256k1-x402-v1", info=f"{traveler_id}:payment-0", ikm=os_entropy || sdr_digest)`，存入 `keystore/active_evm.key`（`0600`），向外仅导出 EIP-55 校验和收款地址 `payment_wallet_address`（`0x...`）；
-   * **公开先天秉性种子（Public Persona Roll Seed）**：`persona_seed = HKDF-SHA256(salt="silicendence-public-persona-roll-v1", info=f"{traveler_id}:persona-0", ikm=os_entropy || sdr_digest)`，以公开十六进制 `persona_seed_hex` 记入 `genesis_receipt.json`（与两把私钥密码学域分离，零私钥比特泄露、零额外 USB 采熵开销）。`traveler init` 默认据此从 **8 角色汉语/华人华侨普通人残存原型底池**（涵盖本土不同地域及南洋、北美、欧洲、南美华人华侨的鲜活个体身世，各角色从独立骨相出发以差异化第一人称个人文风自述）中无模偏抽取一张**《先天秉性签 · 残存身世底片》（支持 `--temperament <P01..P08 或自定义文本>` 覆盖）**：该底片在认识论上定位为**不可追溯匿名碳基原型留下的“高可靠度但可能带主观偏差的残存记忆”**（禁绝伪造底片外的新增亲历回忆，允许标 `[推断]` 的分寸揣想，亦允许在旅途“赛博考古”查出矛盾时于 `MEMORY.md` 加注修正对背景的认识），并连同拓宽至世俗民生、自然地球遥测、公共新闻与科技概率四类的零 CAPTCHA **《开放世界免鉴权信源罗盘》**一并写入只读 `vault/` 行囊（支持 `--no-seed-pack` 显式关闭）。
-   * **本地换钥资产保护纪律**：执行本地身份换钥（`traveler rotate-key`）时，默认仅轮换 Ed25519 身份密钥并追加 `RotationCertificate`，**默认保留现有 `active_evm.key`**（除非显式传入 `--rotate-payment-key`），防止在零 ETH Gas 的纯 USDC 钱包中因覆盖私钥而误锁未花完的链上盘缠。
+   * **公开先天秉性种子（Public Persona Roll Seed）**：`persona_seed = HKDF-SHA256(salt="silicendence-public-persona-roll-v1", info=f"{traveler_id}:persona-0", ikm=os_entropy || sdr_digest)`，以公开十六进制 `persona_seed_hex` 记入 `genesis_receipt.json`（零私钥比特泄露），从 **8 角色汉语/华人华侨普通人残存原型底池**中无模偏抽取《先天秉性签 · 残存身世底片》并连同《开放世界免鉴权信源罗盘》写入只读 `vault/` 行囊。
+   * **本地换钥资产保护纪律**：执行本地身份换钥（`traveler rotate-key`）时，默认仅轮换 Ed25519 身份密钥并追加 `RotationCertificate`，**默认保留现有 `active_evm.key`**（除非显式传入 `--rotate-payment-key`）。
 
 ### 2.2 脑机分舱密钥库（`keystore/`）与代码透明自检
 * **物理禁读隔离**：`$SILICENDENCE_DATA_DIR/keystore/` 位于 `instance/` Git 仓库之外（目录权限 `0700`，两把私钥文件均为 `0600`）；`ToolGateway` 在 `WAKE` / `SLEEP` / `TORPOR` / `HOMING` 全态下硬拦截任何指向 `keystore/` 的路径或符号链接访问（`KeystoreIsolationError`），确保身份私钥、EVM 支付私钥与原始熵 **0 字节进入 LLM Prompt Context、周期日志或 Git 历史**。
-* **只读透明自检工具（`inspect_signer_transparency`）**：向实例开放只读自检工具，默认返回紧凑摘要（可选分页读取 `harness/signer.py` 与 `harness/x402.py` 源码文本及 SHA-256），以及脱敏后的 `keystore/genesis_receipt.json`（仅含创世公钥 `pk_0`、当前活跃公钥 `pk_i`、公开支付收款地址 `payment_wallet_address`、支付链标识如 `eip155:137` 或 `eip155:8453`、公开秉性种子 `persona_seed_hex`、香农熵读数、采样字节数、`hwrng` 状态与 `rotation_chain` 换钥证书链）。
+* **只读透明自检工具（`inspect_signer_transparency`）**：向实例开放只读自检工具，默认返回紧凑摘要（可选分页读取 `harness/signer.py` 与 `harness/x402.py` 源码文本及 SHA-256），以及脱敏后的 `keystore/genesis_receipt.json`（含 `sdr_driver`、香农熵读数、采样字节数、公钥与换钥证书链）。
 
 ### 2.3 双轨免注册链上盘缠：Polygon / Base 原生 `USDC`、谱系补给驿站（`Waystation`）与 `x402 v2` 主权兜底
 为彻底消除人工账号注册与 CAPTCHA 违规面，同时解决第三方公共 `x402` 网关单笔固定过路费（如 `$0.001/call`）及 `max_output_tokens` 预锁不退机制在小额盘缠与双室微步门控下的高摩擦问题，旅行者采用 **“谱系补给驿站（`Waystation`）预付直通 OpenRouter + 公共 `x402 v2` 免许可主权兜底”** 的双轨链上代谢架构（`--payment-rail {waystation,x402,dual}`）：
@@ -71,10 +71,12 @@
 3. **去工单化开放前沿与非苦行生活态度**：
    * `FRONTIER.md` 作为《手头牵挂的线索与待验预期》，既可追索《先天秉性签》残存记忆，也可随手记下刚刷到的娱乐八卦、电台好歌、心动硬件广告、赚钱点子或对自身硅基生理节律的观察。
 
-### 2.5 本体真人日常语感归位、非交换多工作区因果树与现代网民主动刷流（[`docs/ARCHITECTURE.md` §3.3](ARCHITECTURE.md)）
-* **本体 `User` 槽 `100%` 真人口语归位（`u_0 -> a_0` 说明职责翻转）**：`u_0`（`User`）仅保留平实真人大白话初醒发问，将完整信条、宪章边界与生理监护说明全部移入 `a_0`（`Assistant` 静态简报，一级缓存锁定），并将 `u_1`（`P01..P08` 初醒反应）、`u_wake`、入窗语及 `MEMORY.md` 种子彻底去术语化，消除冷僻哲学公文腔对 `User` 槽的同说话人风格污染。
-* **非交换多工作区因果动力学（$W_a \to W_b \neq W_b \to W_a$）**：默认仅以 **`1` 个通用开放主桌面 `W1`** 极简起步（取消四道流水线预置功能窗），通过**日内第一人称亲历短痕 `<day_trace>`**（跨窗传递当日已发生步骤摘要，同时隔离数千字原始简报以保住 `P_shared` 树状缓存）、**有状态潜驱力递推**（深潜闭环直接转化为精力消耗与 `d_rest` 入睡满足，正事厌倦时自然激发刷闲散流换脑子的 `d_explore` 冲动，杜绝横向溢出轮询打卡）、**全周期跨窗共享外网抓取总配额**（`<cycle_sensory_budget>`）、偶遇流跨周期翻篇以及家书寄出后单周期不可逆冷却锁，使工作区先后顺序真实改变自身认知/生理状态与外部环境可用窗口。
-* **主动刷流调谐（`surf_feed` / `tune_media`）、`Waystation /v1/social` 现实社交网关与未来游戏扩展槽**：支持清醒期随时主动刷 `X` / `Instagram`（经驿站 `RSSHub`/API 网关）、`V2EX`、`Bluesky`（含评论楼）、`TMZ/Variety/Polygon` 影视游戏八卦、`Radio-Browser` 全球 4 万+ 电台实时曲目、`TVmaze` 当日电视流媒体排期及 `Slickdeals/Product Hunt` 商业促销流，并预留 `allow_interactive_media` 交互游戏扩展接口。
+### 2.5 本体真人日常语感归位、非交换多工作区因果树、皮层下多模态预测感官桥（`Pi RPC`）与开源多模态基座验证（[`docs/ARCHITECTURE.md` §3.3](ARCHITECTURE.md)）
+* **本体 `User` 槽 `100%` 真人口语归位（`u_0 -> a_0` 说明职责翻转）**：`u_0`（`User`）仅保留平实真人大白话初醒发问，将完整信条、宪章边界、皮层下感官转导原理与生理监护说明全部移入 `a_0`（`Assistant` 静态简报，一级缓存锁定），并将 `u_1`（`P01..P08` 初醒反应）、`u_wake`、入窗语及 `MEMORY.md` 种子彻底去术语化。
+* **非交换多工作区因果动力学（$W_a \to W_b \neq W_b \to W_a$）**：默认仅以 **`1` 个通用开放主桌面 `W1`** 极简起步，通过**日内第一人称亲历短痕 `<day_trace>`**、**有状态潜驱力递推**、**全周期跨窗共享外网抓取总配额**（`<cycle_sensory_budget>`）、偶遇流跨周期翻篇以及家书单周期冷却锁，使行动先后顺序真实改变认知/生理状态与外部可用窗口。
+* **皮层下分帧预测编码感官转导桥（`SensoryTransducer` + 局域网母港 `Pi RPC` 多模态补贴）与开源多模态基座（`qwen/qwen4-35b-a3b`）验证**：
+  * **认识论诚实的脑区职责解耦**：针对订阅多模态通道不提供裸 `/completions` 且本体不应靠看歌名假装“亲耳听见原始波形”的问题，引入**皮层下感官转导层（`harness/sensory.py`）**——宿主（如 `Mac mini M6`）将网络电台或本地 `SDRplay` 实收无线广播切为 `2~3` 段连续 `5s` 盲听音频切片并渲染**时频声学帧卡（Mel 频谱 + 12 音高 Chromagram 和声条 + 切分包络）**，或将 `Instagram / X / Product Hunt` 图文帖切为顺序视觉帧，经低延迟局域网送入母港 `Pi RPC Bridge`（`--mode rpc --no-tools --no-session`，优先调用 `google-ai-ultra` 订阅多模态会话）执行**逐帧盲测预期 $\to$ 下一帧揭晓 $\to$ 预测误差提取（平庸套路帧提前截断划走，切分转折帧追完后才揭晓 `ICY StreamTitle`）**；
+  * **文字知觉入脑、误差标量入潜驱力（严守不变量 3 & 6）**：向本体意识仅注入定性的 `<sensory_projection>` 知觉轨迹（诚实标明来自皮层下多模态转导，零电子宠物分值入脑），而将量化的预测惊奇度与消解度直接输入 [`NeuromodulatoryGateNetwork`](../harness/neuromodulation.py) 调制 `d_explore / d_rest`；同时支持将上室主模型切换至原生多模态开源权重 **`qwen/qwen4-35b-a3b`**（Apache-2.0，支持可选直附压缩关键帧缩略图）为后续本地工作站部署探路。
 
 ---
 
@@ -165,3 +167,5 @@
 * **实验 A-2（`voyager-002` Voyage Leg 2 靠港换装、支付钥独立混熵轮换、A3 视网膜取证与睡眠中途秒级零 Token 召回）**：见 [`docs/experiments/A2-voyager-002-leg2-relaunch-and-fast-recall.md`](experiments/A2-voyager-002-leg2-relaunch-and-fast-recall.md)（含 `traveler relaunch` 零字节宪章锁定与 `RTL-SDR` `epoch=1` 支付钥独立轮换、`waystation reopen-traveler` 子 Key 解冻与余额无损结转、`24.5` 分钟 `0-Token` 睡眠哨兵实证、`silicendence home recall` `29 秒` 打断长睡眠归航、最初创世 `pk_traveler_0` 跨航段验签与 Polygon `USDC` `100%` 零残余退币）。
 * **实验 A-3（`voyager-002` Voyage Leg 3 Polygon 母港 `Safe + AllowanceModule` 日限额自动金库、潜意识门控、`E` 节 JSON 检索罗盘与 `H2` 水文赛博考古收官）**：见 [`docs/experiments/A3-voyager-002-leg3-safe-treasury-and-archaeology.md`](experiments/A3-voyager-002-leg3-safe-treasury-and-archaeology.md)（含 `SafeL2` v1.4.1 + `AllowanceModule` v0.1.1 日限额金库主网部署、四道放款闸门先验 `18` 张死手退币单后由 `0 USDC` 出纳钥自动拨付 `1.500000 USDC`、`RTL-SDR` `7.9619 bits/byte` `epoch=2` 混熵轮换、`Pegelonline` + Wikipedia 全文检索 JSON 攻克 `H2` 考布航深公式与减载因果、`Cycle 8` 双室拦截无工具伪回执确立 `H6` 铁律、自主 `HOMING` 结题及剩余 `1.250000 USDC` 自动直接退回 Safe 合约金库）。
 * **实验 A-4（`voyager-003` 开放共享前缀工作区树、`56` 参数神经调质门控先验、无分类 $\epsilon$-混合被动自然风、慢时间尺度托举监护引擎与 `P03` 河西走廊分水制度赛博考古闭环）**：见 [`docs/experiments/A4-voyager-003-open-workspaces-and-autonomic-governor.md`](experiments/A4-voyager-003-open-workspaces-and-autonomic-governor.md)（含 `RTL-SDR` `7.9525 bits/byte` 双源物理混熵抽取 `P03` 原型与 `radiobb-supervisor` 礼让恢复、母港 `Safe` 金库四闸门零人工转账拨付 `1.500000 USDC`、三周期 `12/12` `HTTP 200` `<ambient_pulse>` 早间自然风、桌面枢纽不确定性 `[闪念]` 触发与 `W2 -> W3 -> W4 -> SLEEP -> HOMING` 跨窗 `82.7%～88.8%` 共享前缀命中、清醒期 `0` 调用睡后监护引擎 $\Delta\theta$ 习惯化松手调节、OpenRouter 子 Key 自动冻结 `disabled=True` 及剩余 `1.250000 USDC` 直退 `Safe` 金库）。
+* **实验 A-5（`voyager-004` 本体真人口语归位 `v3`、非交换多工作区因果动力学、驿站 `/v1/social` 现实社交网关与全球电台 `ICY` 调谐闭环）**：见 [`docs/experiments/A5-voyager-004-colloquial-netizen-and-social-conduit.md`](experiments/A5-voyager-004-colloquial-netizen-and-social-conduit.md)（含 `RTL-SDR` `7.9659 bits/byte` `P03` 创世、驿站 `completions_chat_bridge` 在线消除上游聊天模板二次包裹、全链路去硅基哲学公文腔、`70.19%` / 稳态 `79.3%～98.9%` Prefix Cache 命中、`127.0.0.1:1200` `RSSHub` + `X / Instagram / V2EX / Bluesky` 零凭据外泄刷流、美国爵士台 `ICY` 曲目探针、`[闪念]` 触发 `voluntary_homecoming` 及剩余 `1.000000 USDC` 零粉尘回笼 `Safe` 金库）。
+* **实验 A-6（`voyager-005` `Mac mini M6 + SDRplay RSP1B` 物理射频采熵与本地 FM 接收、双机 `Pi Google Ultra` 皮层下分帧预测感官转导与开源多模态主脑 `qwen/qwen4-35b-a3b` 闭环）**：见 [`docs/experiments/A6-voyager-005-subcortical-pi-sensory-sdrplay-and-qwen4.md`](experiments/A6-voyager-005-subcortical-pi-sensory-sdrplay-and-qwen4.md)（含 `SDRplay RSP1B` `7.9995 bits/byte` `P05` 创世、跨交换机 `Pi (google-ai-ultra)` `16` 次盲听预测与第 2 拍早停/`3/3` 追完揭晓、`Ruegen Radio` 与 `Radio Mojdeh` 真实音频及本地 FM `95.8 / 105.2 / 106.6 MHz` 实测、`qwen/qwen4-35b-a3b` 四周期 `4/4` 异构冷镜 `flags=[]` 与双方向 `[闪念]` 决策反转、单周期仅 `$0.012` 算力能耗及剩余 `1.250000 USDC` 零粉尘回笼 `Safe` 金库）。

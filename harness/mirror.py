@@ -19,6 +19,7 @@ from harness.git_repo import InstanceGitRepo, format_utc_iso
 from harness.llm import LLMAdapter, LLMRequest, LLMUsage, compute_usage_cost_usd
 from harness.provenance import is_exempt_markdown_line, strip_all_provenance_markers
 from harness.sanitizer import sanitize_untrusted_text
+from harness.wire_log import get_active_wire_logger
 from harness.vault_store import (
     VaultFragment,
     VaultReader,
@@ -595,6 +596,23 @@ class CrossModelMirror:
         )
         response = await self.mirror_adapter.complete(request)
         parsed_flags, stripped_body = parse_mirror_flags(response.content.strip())
+        wire_log = get_active_wire_logger()
+        if wire_log is not None:
+            wire_log.log_cross_model_mirror(
+                cycle_id=workspace.cycle_id,
+                phase=workspace.mode,
+                model=response.model or self.config.mirror_model.model,
+                system_prompt=request.system_prompt,
+                messages=request.messages,
+                raw_response=response.content,
+                flags=parsed_flags,
+                usage={
+                    "prompt_tokens": int(response.usage.prompt_tokens),
+                    "cached_prompt_tokens": int(response.usage.cached_prompt_tokens),
+                    "completion_tokens": int(response.usage.completion_tokens),
+                },
+                cost_usd=compute_usage_cost_usd(self.config.mirror_model, response.usage),
+            )
         clean_report_body = sanitize_untrusted_text(stripped_body)
         if not clean_report_body:
             clean_report_body = "(Mirror model returned an empty critique body.)"

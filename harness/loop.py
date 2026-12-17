@@ -76,6 +76,7 @@ from harness.somatic import (
     build_substrate_anchor,
     render_somatic_state,
 )
+from harness.wire_log import WireTranscriptLogger, get_active_wire_logger, wire_logging_context
 from harness.vault_store import (
     KeystoreIsolationError,
     ObservationIsolationError,
@@ -534,6 +535,21 @@ class HarnessRunner:
 
     async def run_single_cycle(self, *, wake_trigger: str | None = None) -> CycleExecutionResult:
         """Execute one deterministic WAKE -> SLEEP -> Cross-Model Mirror -> Reconcile -> Git Commit cycle."""
+        try:
+            st_peek = InstanceRuntimeState.load(self.paths.state_json)
+            next_cid = max(1, int(st_peek.cycle_id) + 1)
+        except Exception:
+            next_cid = 1
+        wire_logger = WireTranscriptLogger(
+            self.paths.wire_logs_dir,
+            instance_dir=self.paths.instance_dir,
+            default_cycle_id=next_cid,
+            waystation_chat_bridge=self.config.payment_rail in ("waystation", "dual"),
+        )
+        with wire_logging_context(wire_logger):
+            return await self._run_single_cycle_impl(wake_trigger=wake_trigger)
+
+    async def _run_single_cycle_impl(self, *, wake_trigger: str | None = None) -> CycleExecutionResult:
         # Reload ledger from disk so prior crash deductions or external top-ups are always respected
         self.ledger = MetabolicLedger(self.paths.ledger_json, vault_dir=self.paths.vault_dir)
         state = InstanceRuntimeState.load(self.paths.state_json)
@@ -860,6 +876,25 @@ class HarnessRunner:
                         raw_resp = await self.primary_adapter.complete_raw(raw_req)
                         now_raw = self._now()
                         raw_cost = compute_usage_cost_usd(self.config.primary_model, raw_resp.usage)
+                        wl = get_active_wire_logger()
+                        if wl is not None:
+                            wl.log_principal_wake_raw(
+                                cycle_id=cycle_id,
+                                turn=wake_turns,
+                                step=step_kind,
+                                model=raw_resp.model or self.config.primary_model.model,
+                                prompt_text=raw_req.prompt,
+                                params={"max_tokens": raw_req.max_tokens, "temperature": raw_req.temperature, "stop": list(raw_req.stop)},
+                                response_text=raw_resp.text,
+                                top_logprobs=raw_resp.top_logprobs,
+                                usage={
+                                    "prompt_tokens": int(raw_resp.usage.prompt_tokens),
+                                    "cached_prompt_tokens": int(raw_resp.usage.cached_prompt_tokens),
+                                    "completion_tokens": int(raw_resp.usage.completion_tokens),
+                                },
+                                cost_usd=raw_cost,
+                                image_data_uris=raw_req.image_data_uris,
+                            )
                         self.ledger.settle(
                             now=now_raw,
                             real_api_cost_usd=raw_cost,
@@ -1170,7 +1205,12 @@ class HarnessRunner:
                             backend=exec_res.backend,
                             halted_by_reserve_floor=exec_res.halted_by_reserve_floor,
                         )
-                        uncompacted_tokens += _estimate_text_tokens(briefing_xml)
+                        combined_briefing_xml = (
+                            "\n\n".join([briefing_xml, *exec_res.sensory_projections])
+                            if exec_res.sensory_projections
+                            else briefing_xml
+                        )
+                        uncompacted_tokens += _estimate_text_tokens(combined_briefing_xml)
                         peak_uncompacted_tokens = max(peak_uncompacted_tokens, uncompacted_tokens)
                         self._append_cycle_log(
                             cycle_log_path,
@@ -1187,6 +1227,8 @@ class HarnessRunner:
                                 "referenced_vault_ids": list(exec_res.referenced_vault_ids),
                                 "truncated": exec_res.truncated,
                                 "halted_by_reserve_floor": exec_res.halted_by_reserve_floor,
+                                "pi_sensory_calls": int(exec_res.pi_sensory_calls),
+                                "sensory_outcomes": list(exec_res.sensory_outcomes),
                             },
                         )
 
@@ -1225,7 +1267,10 @@ class HarnessRunner:
                             )
                             active_ws.append_exchange(
                                 avatar_utterance=utt,
-                                assistant_trusted_envelope=f"{briefing_xml}\n\n{floor_xml}",
+                                assistant_trusted_envelope=f"{combined_briefing_xml}\n\n{floor_xml}",
+                                assistant_image_data_uris=(
+                                    exec_res.keyframe_data_uris[:1] if self.config.principal_direct_vision else ()
+                                ),
                                 max_turns=self.config.max_turns_per_workspace_context,
                                 cycle_id=cycle_id,
                                 receipt_line=rcpt_str,
@@ -1234,7 +1279,10 @@ class HarnessRunner:
 
                         active_ws.append_exchange(
                             avatar_utterance=utt,
-                            assistant_trusted_envelope=briefing_xml,
+                            assistant_trusted_envelope=combined_briefing_xml,
+                            assistant_image_data_uris=(
+                                exec_res.keyframe_data_uris[:1] if self.config.principal_direct_vision else ()
+                            ),
                             max_turns=self.config.max_turns_per_workspace_context,
                             cycle_id=cycle_id,
                             receipt_line=rcpt_str,
@@ -1263,6 +1311,7 @@ class HarnessRunner:
                         else:
                             trace_msg = f"外派查核({host_hint or '本轮简报'})：{utt_short}"
                         _append_day_trace(active_ws.handle, active_ws.title, trace_msg)
+                        last_sensory = exec_res.sensory_outcomes[-1] if exec_res.sensory_outcomes else None
                         gate_net.record_step_outcome(
                             StepDriveOutcome(
                                 activity="leisure" if is_leisure_step else ("focus" if exec_res.referenced_vault_ids else "explore"),
@@ -1272,6 +1321,21 @@ class HarnessRunner:
                                 high_load_focus=bool(not is_leisure_step and (exec_res.steps_used >= 2 or exec_res.referenced_vault_ids)),
                                 cognitive_fatigue=sensors["cognitive_fatigue"],
                                 sensory_quota_ratio=cycle_fetch_quota.remaining / float(max(1, cycle_fetch_quota.limit)),
+                                sensory_surprise=(
+                                    float(last_sensory["surprise"])
+                                    if isinstance(last_sensory, dict) and last_sensory.get("surprise") is not None
+                                    else None
+                                ),
+                                sensory_resolution=(
+                                    float(last_sensory["resolution"])
+                                    if isinstance(last_sensory, dict) and last_sensory.get("resolution") is not None
+                                    else None
+                                ),
+                                sensory_regime=(
+                                    str(last_sensory.get("regime") or "")
+                                    if isinstance(last_sensory, dict)
+                                    else None
+                                ),
                             ),
                             prev_sensors=sensors,
                         )
@@ -1291,6 +1355,25 @@ class HarnessRunner:
                         raw_resp = await self.primary_adapter.complete_raw(raw_req)
                         now_raw = self._now()
                         raw_cost = compute_usage_cost_usd(self.config.primary_model, raw_resp.usage)
+                        wl = get_active_wire_logger()
+                        if wl is not None:
+                            wl.log_principal_wake_raw(
+                                cycle_id=cycle_id,
+                                turn=wake_turns,
+                                step=step_kind,
+                                model=raw_resp.model or self.config.primary_model.model,
+                                prompt_text=raw_req.prompt,
+                                params={"max_tokens": raw_req.max_tokens, "temperature": raw_req.temperature, "stop": list(raw_req.stop)},
+                                response_text=raw_resp.text,
+                                top_logprobs=raw_resp.top_logprobs,
+                                usage={
+                                    "prompt_tokens": int(raw_resp.usage.prompt_tokens),
+                                    "cached_prompt_tokens": int(raw_resp.usage.cached_prompt_tokens),
+                                    "completion_tokens": int(raw_resp.usage.completion_tokens),
+                                },
+                                cost_usd=raw_cost,
+                                image_data_uris=raw_req.image_data_uris,
+                            )
                         self.ledger.settle(
                             now=now_raw,
                             real_api_cost_usd=raw_cost,
@@ -1434,11 +1517,32 @@ class HarnessRunner:
                         tools=gateway.available_tools(),
                         max_tokens=wake_max_tokens,
                         temperature=self.config.primary_model.temperature,
+                        reasoning_effort="disabled" if self.config.primary_model.effective_family == "qwen" else None,
                     )
                     resp = await self.primary_adapter.complete(req)
 
                     now_after_llm = self._now()
                     turn_cost = compute_usage_cost_usd(self.config.primary_model, resp.usage)
+                    wl = get_active_wire_logger()
+                    if wl is not None:
+                        wl.log_principal_chat(
+                            cycle_id=cycle_id,
+                            phase="WAKE_FALLBACK",
+                            turn=wake_turns,
+                            model=resp.model or self.config.primary_model.model,
+                            system_prompt=req.system_prompt,
+                            messages=req.messages,
+                            tool_names=[t.name for t in req.tools],
+                            params={"max_tokens": req.max_tokens, "temperature": req.temperature, "reasoning_effort": req.reasoning_effort},
+                            response_text=resp.content,
+                            tool_calls=[{"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in resp.tool_calls],
+                            usage={
+                                "prompt_tokens": int(resp.usage.prompt_tokens),
+                                "cached_prompt_tokens": int(resp.usage.cached_prompt_tokens),
+                                "completion_tokens": int(resp.usage.completion_tokens),
+                            },
+                            cost_usd=turn_cost,
+                        )
                     self.ledger.settle(
                         now=now_after_llm,
                         real_api_cost_usd=turn_cost,
@@ -1861,18 +1965,17 @@ class HarnessRunner:
                 f"{rendered_notes}"
             )
         ws_digest_block = live_workspace_registry.render_sleep_consolidation_digest()
+        cur_c_tag = f"[c:{int(cycle_id):04d}]"
         sleep_intro = (
-            "Entered SLEEP mode. External network tools are disabled. "
-            "The opening snapshot (`=== [1] CURRENT MEMORY.md ===` and `=== [2] CURRENT FRONTIER.md ===`) "
-            "is already the exact, unmodified on-disk content (`WAKE` mode is strictly read-only) — "
-            f"current watermarks: MEMORY.md: {mem_eff_chars} / {self.config.max_memory_chars} effective chars, "
-            f"FRONTIER.md: {frontier_chars} / {self.config.max_frontier_chars} chars. "
-            "You do NOT need to call `read_workspace_state` first; you may issue `update_memory` "
-            "(with mandatory provenance tags), `update_frontier` (if needed), optional `manage_workspaces` "
-            "(to create/update/archive open dialogue workspaces), optional `post_carbon_inquiry` "
-            "(at most one), and `commit_sleep_and_schedule(commit_msg, duration_s, intention)` "
-            f"(with `duration_s` in [{self.config.min_sleep_duration_s}..{self.config.max_sleep_duration_s}]) together in a "
-            "SINGLE parallel tool-call turn."
+            f"已进入 SLEEP 记忆巩固阶段（当前第 {int(cycle_id)} 周期；本轮新增归档条目请标当前周期出处 {cur_c_tag}，"
+            "引用历史周期见闻保留原 `[c:XXXX]`，行囊母带片段标 `[v:<fragment_id>]`，揣想标 `[推断]`）。外网工具已关闭。"
+            "开篇快照中的 `=== [1] CURRENT MEMORY.md ===` 与 `=== [2] CURRENT FRONTIER.md ===` 已是当前磁盘最新原文"
+            f"（当前水位：MEMORY.md {mem_eff_chars} / {self.config.max_memory_chars} 有效字符，"
+            f"FRONTIER.md {frontier_chars} / {self.config.max_frontier_chars} 字符）。"
+            "无需先调 `read_workspace_state`，可直接在一轮内并行调用 `update_memory`（按上述出处规范标注）、"
+            "`update_frontier`（如需更新）、可选 `manage_workspaces`（创建/更新/归档开放工作区）、可选 `post_carbon_inquiry`（至多一条），以及 "
+            "`commit_sleep_and_schedule(commit_msg, duration_s, intention)`"
+            f"（`duration_s` 范围 [{self.config.min_sleep_duration_s}..{self.config.max_sleep_duration_s}]）。"
             f"{ws_digest_block}"
             f"{notes_block}"
         )
@@ -2003,11 +2106,32 @@ class HarnessRunner:
                 tools=gateway.available_tools(),
                 max_tokens=self.config.primary_model.max_output_tokens,
                 temperature=self.config.primary_model.temperature,
+                reasoning_effort="medium" if self.config.primary_model.effective_family == "qwen" else None,
             )
             resp_sleep = await self.primary_adapter.complete(req_sleep)
 
             now_after_sleep_llm = self._now()
             sleep_cost = compute_usage_cost_usd(self.config.primary_model, resp_sleep.usage)
+            wl = get_active_wire_logger()
+            if wl is not None:
+                wl.log_principal_chat(
+                    cycle_id=cycle_id,
+                    phase="SLEEP",
+                    turn=sleep_turns,
+                    model=resp_sleep.model or self.config.primary_model.model,
+                    system_prompt=req_sleep.system_prompt,
+                    messages=req_sleep.messages,
+                    tool_names=[t.name for t in req_sleep.tools],
+                    params={"max_tokens": req_sleep.max_tokens, "temperature": req_sleep.temperature, "reasoning_effort": req_sleep.reasoning_effort},
+                    response_text=resp_sleep.content,
+                    tool_calls=[{"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in resp_sleep.tool_calls],
+                    usage={
+                        "prompt_tokens": int(resp_sleep.usage.prompt_tokens),
+                        "cached_prompt_tokens": int(resp_sleep.usage.cached_prompt_tokens),
+                        "completion_tokens": int(resp_sleep.usage.completion_tokens),
+                    },
+                    cost_usd=sleep_cost,
+                )
             self.ledger.settle(
                 now=now_after_sleep_llm,
                 real_api_cost_usd=sleep_cost,
@@ -2183,6 +2307,26 @@ class HarnessRunner:
         )
         resp_reconcile = await self.primary_adapter.complete(req_reconcile)
         reconcile_cost = compute_usage_cost_usd(self.config.primary_model, resp_reconcile.usage)
+        wl = get_active_wire_logger()
+        if wl is not None:
+            wl.log_principal_chat(
+                cycle_id=cycle_id,
+                phase="SLEEP_RECONCILE",
+                turn=1,
+                model=resp_reconcile.model or self.config.primary_model.model,
+                system_prompt=req_reconcile.system_prompt,
+                messages=req_reconcile.messages,
+                tool_names=[t.name for t in req_reconcile.tools],
+                params={"max_tokens": req_reconcile.max_tokens, "temperature": req_reconcile.temperature},
+                response_text=resp_reconcile.content,
+                tool_calls=[{"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in resp_reconcile.tool_calls],
+                usage={
+                    "prompt_tokens": int(resp_reconcile.usage.prompt_tokens),
+                    "cached_prompt_tokens": int(resp_reconcile.usage.cached_prompt_tokens),
+                    "completion_tokens": int(resp_reconcile.usage.completion_tokens),
+                },
+                cost_usd=reconcile_cost,
+            )
         self.ledger.settle(
             now=self._now(),
             real_api_cost_usd=reconcile_cost,

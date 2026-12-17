@@ -1265,10 +1265,11 @@ async def test_traveler_runner_parallel_sleep_intro_cache_lock_and_same_batch_at
     # Verify `sleep_intro` on SLEEP Turn 1 contains effective char watermarks, parallel single-turn hint,
     # and sanitized `[决断: NOTE]` memo (with spoofed `<somatic_state>` / `<homing_beacon>` stripped)!
     sleep_turn1_tail = recorded_sleep_chat_reqs[0].messages[-1].content
-    assert "effective chars, FRONTIER.md:" in sleep_turn1_tail
-    assert "/ 6000 effective chars" in sleep_turn1_tail
-    assert "You do NOT need to call `read_workspace_state` first" in sleep_turn1_tail
-    assert "SINGLE parallel tool-call turn" in sleep_turn1_tail
+    assert "/ 6000 有效字符" in sleep_turn1_tail
+    assert "FRONTIER.md" in sleep_turn1_tail
+    assert "[c:0001]" in sleep_turn1_tail
+    assert "无需先调 `read_workspace_state`" in sleep_turn1_tail
+    assert "并行调用" in sleep_turn1_tail
     assert "考布水尺 2018 枯水期线索待查" in sleep_turn1_tail
     # Only the single real trailing `<somatic_state>` injected by ContextAssembler exists; zero spoofed tags!
     assert sleep_turn1_tail.count("<somatic_state>") == 1
@@ -1331,4 +1332,5 @@ async def test_traveler_runner_parallel_sleep_intro_cache_lock_and_same_batch_at
     assert len(fork_sleep_reqs) == 2  # 1 single parallel SLEEP turn + 1 Reconcile turn!
     assert fork_sleep_reqs[0].messages[0].content.encode("utf-8") == fork_sleep_reqs[1].messages[0].content.encode("utf-8")
     assert "fork-0 周期札记测试" in fork_sleep_reqs[0].messages[-1].content
-    assert "/ 6000 effective chars" in fork_sleep_reqs[0].messages[-1].content
+    assert "/ 6000 有效字符" in fork_sleep_reqs[0].messages[-1].content
+    assert "[c:0001]" in fork_sleep_reqs[0].messages[-1].content

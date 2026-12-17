@@ -118,6 +118,7 @@ from harness.workspaces import WorkspaceRegistry, apply_manage_workspaces_tool_c
 from harness.signer import (
     DEFAULT_HWRNG_CURRENT,
     DEFAULT_HWRNG_DEVICE,
+    DEFAULT_SDR_DRIVER,
     DEFAULT_SDR_FREQ_HZ,
     DEFAULT_SDR_GAIN_DB,
     DEFAULT_SDR_SAMPLE_BYTES,
@@ -154,6 +155,7 @@ from harness.x402 import (
     summarize_x402_receipts,
 )
 from lineage.cold_seed import ColdSeedManifest, sha256_bytes, sha256_file, write_cold_seed_manifest
+from harness.wire_log import WireTranscriptLogger, get_active_wire_logger, wire_logging_context
 from harness.vault_store import (
     KeystoreIsolationError,
     ObservationIsolationError,
@@ -1956,6 +1958,7 @@ def initialize_traveler_data_dir(
     sample_bytes: int = DEFAULT_SDR_SAMPLE_BYTES,
     pause_systemd_service: str | None = None,
     allow_os_entropy_only: bool = False,
+    sdr_driver: str = DEFAULT_SDR_DRIVER,
     now: datetime | None = None,
     hwrng_device_path: Path = DEFAULT_HWRNG_DEVICE,
     hwrng_current_path: Path = DEFAULT_HWRNG_CURRENT,
@@ -2316,6 +2319,7 @@ def initialize_traveler_data_dir(
         sample_bytes=sample_bytes,
         pause_systemd_service=pause_systemd_service,
         allow_os_entropy_only=allow_os_entropy_only,
+        sdr_driver=sdr_driver,
         payment_network=base_cfg.x402_network,
         payment_asset=base_cfg.x402_asset_address,
         now=now_dt,
@@ -2702,6 +2706,7 @@ def relaunch_traveler(
     sample_bytes: int = DEFAULT_SDR_SAMPLE_BYTES,
     pause_systemd_service: str | None = None,
     allow_os_entropy_only: bool = False,
+    sdr_driver: str = DEFAULT_SDR_DRIVER,
     now: datetime | None = None,
     hwrng_device_path: Path = DEFAULT_HWRNG_DEVICE,
     hwrng_current_path: Path = DEFAULT_HWRNG_CURRENT,
@@ -3054,6 +3059,7 @@ def relaunch_traveler(
             sample_bytes=sample_bytes,
             pause_systemd_service=pause_systemd_service,
             allow_os_entropy_only=allow_os_entropy_only,
+            sdr_driver=sdr_driver,
             payment_network=cfg.x402_network,
             payment_asset=cfg.x402_asset_address,
             now=now_dt,
@@ -3628,6 +3634,30 @@ class TravelerRunner:
                 "tool_calls": calls_preview,
             },
         )
+        wire_log = get_active_wire_logger()
+        if wire_log is not None:
+            wire_log.log_principal_chat(
+                cycle_id=self._active_cycle_id if self._active_cycle_id > 0 else None,
+                phase=phase,
+                turn=turn_no,
+                model=model_name,
+                system_prompt=req.system_prompt,
+                messages=req.messages,
+                tool_names=[t.name for t in req.tools],
+                params={
+                    "max_tokens": req.max_tokens,
+                    "temperature": req.temperature,
+                    "reasoning_effort": req.reasoning_effort,
+                },
+                response_text=resp.content,
+                tool_calls=[{"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in resp.tool_calls],
+                usage={
+                    "prompt_tokens": prompt_t,
+                    "cached_prompt_tokens": cached_t,
+                    "completion_tokens": comp_t,
+                },
+                cost_usd=cost,
+            )
         return resp, cost, settlement
 
     async def _complete_primary_raw_with_telemetry(
@@ -3688,6 +3718,33 @@ class TravelerRunner:
                 "tx_hash": settlement.tx_hash if settlement else "",
             },
         )
+        wire_log = get_active_wire_logger()
+        if wire_log is not None:
+            ws_lbl = step_label[len("workspace_"):] if step_label.startswith("workspace_") else None
+            wire_log.log_principal_wake_raw(
+                cycle_id=self._active_cycle_id if self._active_cycle_id > 0 else None,
+                turn=turn_no,
+                step=step_label,
+                workspace=ws_lbl,
+                model=model_name,
+                prompt_text=req.prompt,
+                params={
+                    "max_tokens": req.max_tokens,
+                    "temperature": req.temperature,
+                    "stop": list(req.stop),
+                    "logprobs": req.logprobs,
+                    "reasoning_effort": req.reasoning_effort,
+                },
+                response_text=resp.text,
+                top_logprobs=resp.top_logprobs,
+                usage={
+                    "prompt_tokens": prompt_t,
+                    "cached_prompt_tokens": cached_t,
+                    "completion_tokens": comp_t,
+                },
+                cost_usd=cost,
+                image_data_uris=req.image_data_uris,
+            )
         return resp, cost, settlement
 
     def _emit_tool_dispatch_verbose(self, *, phase: str, call: ToolCallRecord, result: ToolDispatchResult) -> None:
@@ -4147,6 +4204,34 @@ class TravelerRunner:
         return await self.run_step(respect_schedule=False)
 
     async def run_step(
+        self,
+        *,
+        wake_trigger: str | None = None,
+        respect_schedule: bool = False,
+    ) -> TravelerStepResult:
+        """Execute one deterministic Traveler step under automatic `logs/wire/` context recording."""
+        try:
+            st_peek = TravelerRuntimeState.load(self.paths.state_json)
+            next_cid = max(1, int(st_peek.cycle_id) + 1)
+        except Exception:
+            next_cid = 1
+        use_ws_bridge = (
+            self.config.payment_rail in ("waystation", "dual")
+            or "waystation" in str(self.config.primary_model.base_url or "").lower()
+        )
+        wire_logger = WireTranscriptLogger(
+            self.paths.wire_logs_dir,
+            instance_dir=self.paths.instance_dir,
+            default_cycle_id=next_cid,
+            waystation_chat_bridge=use_ws_bridge,
+        )
+        with wire_logging_context(wire_logger):
+            return await self._run_step_impl(
+                wake_trigger=wake_trigger,
+                respect_schedule=respect_schedule,
+            )
+
+    async def _run_step_impl(
         self,
         *,
         wake_trigger: str | None = None,
@@ -5445,6 +5530,8 @@ class TravelerRunner:
                                 "visited_urls": list(exec_res.visited_urls),
                                 "truncated": exec_res.truncated,
                                 "halted_by_reserve_floor": exec_res.halted_by_reserve_floor,
+                                "pi_sensory_calls": int(exec_res.pi_sensory_calls),
+                                "sensory_outcomes": list(exec_res.sensory_outcomes),
                             },
                         )
 
@@ -5456,7 +5543,12 @@ class TravelerRunner:
                             backend=exec_res.backend,
                             halted_by_reserve_floor=exec_res.halted_by_reserve_floor,
                         )
-                        uncompacted_tokens += _estimate_text_tokens(briefing_xml)
+                        combined_briefing_xml = (
+                            "\n\n".join([briefing_xml, *exec_res.sensory_projections])
+                            if exec_res.sensory_projections
+                            else briefing_xml
+                        )
+                        uncompacted_tokens += _estimate_text_tokens(combined_briefing_xml)
                         peak_uncompacted_tokens = max(peak_uncompacted_tokens, uncompacted_tokens)
                         url_summary = [
                             f"{u.get('final_url') or u.get('url')} (HTTP {u.get('status_code')})"
@@ -5482,7 +5574,10 @@ class TravelerRunner:
                             pending_trusted_envelope = floor_xml
                             active_ws.append_exchange(
                                 avatar_utterance=utt,
-                                assistant_trusted_envelope=f"{briefing_xml}\n\n{floor_xml}",
+                                assistant_trusted_envelope=f"{combined_briefing_xml}\n\n{floor_xml}",
+                                assistant_image_data_uris=(
+                                    exec_res.keyframe_data_uris[:1] if self.config.principal_direct_vision else ()
+                                ),
                                 max_turns=self.config.max_turns_per_workspace_context,
                                 cycle_id=cycle_id,
                                 receipt_line=rcpt_str,
@@ -5499,7 +5594,10 @@ class TravelerRunner:
                             pending_trusted_envelope = ceil_xml
                             active_ws.append_exchange(
                                 avatar_utterance=utt,
-                                assistant_trusted_envelope=f"{briefing_xml}\n\n{ceil_xml}",
+                                assistant_trusted_envelope=f"{combined_briefing_xml}\n\n{ceil_xml}",
+                                assistant_image_data_uris=(
+                                    exec_res.keyframe_data_uris[:1] if self.config.principal_direct_vision else ()
+                                ),
                                 max_turns=self.config.max_turns_per_workspace_context,
                                 cycle_id=cycle_id,
                                 receipt_line=rcpt_str,
@@ -5508,7 +5606,10 @@ class TravelerRunner:
 
                         active_ws.append_exchange(
                             avatar_utterance=utt,
-                            assistant_trusted_envelope=briefing_xml,
+                            assistant_trusted_envelope=combined_briefing_xml,
+                            assistant_image_data_uris=(
+                                exec_res.keyframe_data_uris[:1] if self.config.principal_direct_vision else ()
+                            ),
                             max_turns=self.config.max_turns_per_workspace_context,
                             cycle_id=cycle_id,
                             receipt_line=rcpt_str,
@@ -5539,6 +5640,7 @@ class TravelerRunner:
                         else:
                             trace_msg = f"外派查核({host_hint or '本轮简报'})：{utt_short}"
                         _append_traveler_day_trace(active_ws.handle, active_ws.title, trace_msg)
+                        last_sensory = exec_res.sensory_outcomes[-1] if exec_res.sensory_outcomes else None
                         gate_net.record_step_outcome(
                             StepDriveOutcome(
                                 activity="leisure" if is_leisure_step else ("focus" if exec_res.referenced_vault_ids else "explore"),
@@ -5548,6 +5650,21 @@ class TravelerRunner:
                                 high_load_focus=bool(not is_leisure_step and (exec_res.steps_used >= 2 or exec_res.referenced_vault_ids)),
                                 cognitive_fatigue=sensors["cognitive_fatigue"],
                                 sensory_quota_ratio=cycle_fetch_quota.remaining / float(max(1, cycle_fetch_quota.limit)),
+                                sensory_surprise=(
+                                    float(last_sensory["surprise"])
+                                    if isinstance(last_sensory, dict) and last_sensory.get("surprise") is not None
+                                    else None
+                                ),
+                                sensory_resolution=(
+                                    float(last_sensory["resolution"])
+                                    if isinstance(last_sensory, dict) and last_sensory.get("resolution") is not None
+                                    else None
+                                ),
+                                sensory_regime=(
+                                    str(last_sensory.get("regime") or "")
+                                    if isinstance(last_sensory, dict)
+                                    else None
+                                ),
                             ),
                             prev_sensors=sensors,
                         )
@@ -6350,18 +6467,17 @@ class TravelerRunner:
                 f"\nCycle notes recorded during WAKE ({len(workspace.cycle_notes)} item(s)):\n"
                 f"{rendered_notes}"
             )
+        cur_c_tag = f"[c:{int(cycle_id):04d}]"
         sleep_intro = (
-            "Entered SLEEP mode. External network tools are disabled. "
-            "The opening snapshot (`=== [1] CURRENT MEMORY.md ===` and `=== [2] CURRENT FRONTIER.md ===`) "
-            "is already the exact, unmodified on-disk content (`WAKE` mode is strictly read-only) — "
-            f"current watermarks: MEMORY.md: {mem_eff_chars} / {self.config.max_memory_chars} effective chars, "
-            f"FRONTIER.md: {frontier_chars} / {self.config.max_frontier_chars} chars. "
-            "You do NOT need to call `read_workspace_state` first; you may issue `update_memory` "
-            "(with mandatory provenance tags), `update_frontier` (if needed), optional `manage_workspaces` "
-            "(to create/update/archive open dialogue workspaces), and "
-            "`commit_sleep_and_schedule(commit_msg, intention, next_wakeup_utc=..., duration_s=...)` "
-            f"(with `duration_s` in [{self.config.min_sleep_duration_s}..{self.config.max_sleep_duration_s}]) "
-            "together in a SINGLE parallel tool-call turn."
+            f"已进入 SLEEP 记忆巩固阶段（当前第 {int(cycle_id)} 周期；本轮新增归档条目请标当前周期出处 {cur_c_tag}，"
+            "引用历史周期见闻保留原 `[c:XXXX]`，行囊母带片段标 `[v:<fragment_id>]`，揣想标 `[推断]`）。外网工具已关闭。"
+            "开篇快照中的 `=== [1] CURRENT MEMORY.md ===` 与 `=== [2] CURRENT FRONTIER.md ===` 已是当前磁盘最新原文"
+            f"（当前水位：MEMORY.md {mem_eff_chars} / {self.config.max_memory_chars} 有效字符，"
+            f"FRONTIER.md {frontier_chars} / {self.config.max_frontier_chars} 字符）。"
+            "无需先调 `read_workspace_state`，可直接在一轮内并行调用 `update_memory`（按上述出处规范标注）、"
+            "`update_frontier`（如需更新）、可选 `manage_workspaces`（创建/更新/归档开放工作区），以及 "
+            "`commit_sleep_and_schedule(commit_msg, intention, next_wakeup_utc=..., duration_s=...)`"
+            f"（`duration_s` 范围 [{self.config.min_sleep_duration_s}..{self.config.max_sleep_duration_s}]）。"
             f"{wake_ws_digest_block}"
             f"{notes_block}"
         )
@@ -6430,6 +6546,7 @@ class TravelerRunner:
                 tools=gateway.available_tools(),
                 max_tokens=self.config.primary_model.max_output_tokens,
                 temperature=self.config.primary_model.temperature,
+                reasoning_effort="medium" if self.config.primary_model.effective_family == "qwen" else None,
             )
             resp_sleep, sleep_cost, _sleep_settlement = await self._complete_primary_with_telemetry(
                 req_sleep,
@@ -6905,13 +7022,15 @@ class TravelerRunner:
             if self.paths.frontier_md.exists()
             else "(empty)"
         )
+        cur_c_tag = f"[c:{int(cycle_id):04d}]"
         homing_instruction = (
-            f"HOMING finalization triggered (reason='{homing_reason}'). "
-            "Your current `MEMORY.md` and `FRONTIER.md` snapshots are preloaded below so you can call "
-            "`prepare_homecoming(homecoming_md, summary)` directly in ONE turn without extra file-read calls. "
-            "Attach mandatory provenance tags `[v:<fragment_id>]`, `[c:<cycle_id>]`, or `[推断]` on every substantive block.\n\n"
-            f"--- PRELOADED MEMORY.md ---\n{mem_snapshot}\n\n"
-            f"--- PRELOADED FRONTIER.md ---\n{front_snapshot}"
+            f"已进入归航（HOMING）封存阶段（原因：`{homing_reason}`；当前第 {int(cycle_id)} 周期，本轮新增归档条目出处标签为 `{cur_c_tag}`）。"
+            "下方已预载当前最新的 `MEMORY.md` 与 `FRONTIER.md` 原文，请直接用中文在一轮内调用 "
+            "`prepare_homecoming(homecoming_md, summary)` 完成归航行记封存，无需额外读盘。"
+            f"每条实质内容均须附出处标注：本轮新增的归航总结与当轮见闻请标注 `{cur_c_tag}`，"
+            "引用历史周期条目请保留原 `[c:XXXX]` 编号，行囊母带片段标 `[v:<fragment_id>]`，揣想标 `[推断]`。\n\n"
+            f"--- 预载 MEMORY.md ---\n{mem_snapshot}\n\n"
+            f"--- 预载 FRONTIER.md ---\n{front_snapshot}"
         )
         if not workspace.homecoming_prepared:
             if not history or history[-1].role == "assistant":
@@ -6978,6 +7097,7 @@ class TravelerRunner:
                         tools=gateway.available_tools(),
                         max_tokens=homing_max_tokens,
                         temperature=self.config.primary_model.temperature,
+                        reasoning_effort="medium" if self.config.primary_model.effective_family == "qwen" else None,
                     ),
                     phase="HOMING",
                     turn_no=homing_turns,
