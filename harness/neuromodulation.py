@@ -387,7 +387,7 @@ def default_neuromodulatory_params() -> NeuromodulatoryParams:
     b_d = [-0.20, 0.10, -0.30, -1.15]
     drive_gain = [1.35, 1.35, 1.15, 1.80]
     local_state_weights = [0.25, 0.65, -1.10, 0.30]
-    role_biases = [0.15, -0.35, -0.45, -1.35]
+    role_biases = [0.15, -0.08, -0.45, -1.35]
     return clamp_neuromodulatory_params(
         NeuromodulatoryParams(
             U=u_matrix,
@@ -590,15 +590,40 @@ def compute_drive_outcome_impulse(
         mono_bonus = 0.07 * min(2, max(0, int(consecutive_focus_steps) - 2))
         base = (0.30 + mono_bonus, -0.25, 0.04, -0.04)
     elif outcome.satisfied_closure or (y_score >= 0.80 and act in ("mail", "reflect", "leisure")):
+        # Decouple early-morning curious dopamine from tired/depleted adenosine closure:
+        # - Low fatigue (< 0.45) & ample sensory quota (>= 0.35): release old focus (-0.16..-0.22),
+        #   lift outward exploration (+0.14..+0.22), and keep rest nudge minimal (0.00..+0.06).
+        # - High fatigue (>= 0.45 -> 1.0) or depleted quota (< 0.20): smoothly interpolate to strong
+        #   adenosine rest (+0.30..+0.40) and negative explore.
+        f_blend = 0.0 if fatigue < 0.45 else _clamp((fatigue - 0.45) / 0.20, 0.0, 1.0)
+        if quota_ratio >= 0.35:
+            q_blend = 0.0
+        elif quota_ratio <= 0.20:
+            q_blend = 1.0
+        else:
+            q_blend = _clamp((0.35 - quota_ratio) / 0.15, 0.0, 1.0)
+        adenosine_w = max(f_blend, q_blend)
+
         if act in ("explore", "leisure"):
-            base = (-0.28, -0.10, 0.10, 0.35)
+            fresh_vec = (0.16, -0.18, 0.06, 0.03)
+            tired_vec = (-0.26, -0.12, 0.10, 0.35)
         elif act == "mail":
-            base = (-0.16, -0.16, 0.08, 0.38)
+            fresh_vec = (0.18, -0.18, 0.06, 0.04)
+            tired_vec = (-0.18, -0.16, 0.08, 0.38)
         elif act == "reflect":
-            base = (-0.12, -0.14, -0.18, 0.36)
+            fresh_vec = (0.16, -0.18, 0.02, 0.04)
+            tired_vec = (-0.14, -0.14, -0.16, 0.36)
         else:
             # Focus / general verification closure
-            base = (-0.14, -0.26, 0.12, 0.34)
+            fresh_vec = (0.20, -0.20, 0.08, 0.02)
+            tired_vec = (-0.16, -0.26, 0.12, 0.34)
+
+        base = (
+            (1.0 - adenosine_w) * fresh_vec[0] + adenosine_w * tired_vec[0],
+            (1.0 - adenosine_w) * fresh_vec[1] + adenosine_w * tired_vec[1],
+            (1.0 - adenosine_w) * fresh_vec[2] + adenosine_w * tired_vec[2],
+            (1.0 - adenosine_w) * fresh_vec[3] + adenosine_w * tired_vec[3],
+        )
     elif outcome.high_load_focus or act == "focus":
         base = (-0.04, 0.06 if y_score >= 0.45 else -0.08, 0.02, 0.05)
     elif act in ("explore", "leisure"):
@@ -630,10 +655,11 @@ def compute_drive_outcome_impulse(
 
     de, df, dref, dr = base
     if regime == "aesthetic_groove":
-        # Fulfilling aesthetic resolution: satisfying closure boosts `rest` & `reflect`, calms restless `explore`
-        de -= 0.08 + 0.08 * res
+        # Fulfilling aesthetic resolution: gentle relaxation when fresh, stronger rest boost when fatigued
+        rest_scale = 0.45 if (fatigue < 0.45 and quota_ratio >= 0.35) else 1.0
+        de -= (0.06 + 0.08 * res)
         dref += 0.08 * res
-        dr += 0.12 + 0.12 * res
+        dr += (0.12 + 0.12 * res) * rest_scale
     elif regime == "intriguing_twist":
         # Unresolved surprise sparks curiosity: lifts `explore` & `focus`, postpones `rest`
         de += 0.16 + 0.12 * surp

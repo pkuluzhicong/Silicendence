@@ -72,11 +72,60 @@ _SCALAR_LEAK_RE = re.compile(
 )
 
 _SUBCORTICAL_AUDIO_SYSTEM_PROMPT = (
-    "你是皮层下听觉预测编码转导回路（Subcortical Auditory Transducer），不是聊天助手。"
-    "你看到的是连续 5 秒盲听音频的时频声学帧卡（上图：Mel 频谱图，呈现人声、乐器与高频泛音；"
-    "中图：12 音高类 Chromagram 和声条，呈现调性与和弦走向；下图：RMS 瞬态包络曲线，呈现鼓点、节奏律动与切分留白）。"
-    "请严格用简短、具体的中文听觉质感描述每一拍（禁止寒暄、禁止臆测歌名或电台名）。"
+    "你是人类的皮层下听觉区（Subcortical Auditory Cortex），不是看图员，也不是聊天助手。\n"
+    "输入是连续 5 秒盲听广播或电台声音的耳蜗时频投影（上方对应人声咬字、管弦泛音与高音空气感；"
+    "中部对应和弦冷暖与调性转折；下方对应鼓点轻重弹性、语流停顿与呼吸起伏）。\n"
+    "铁律：你必须把输入 100% 还原为「人耳亲耳听到的真实声音质感」（例如鼓点轻重弹性、贝斯与和弦冷暖、"
+    "男女主持人语速语气与大致语种腔调感、器乐音色、电台电流底噪或断续感）。"
+    "严禁在输出的任何文字中提及：声学帧卡、帧卡、频谱图、频谱、Mel、梅尔、Chromagram、12音高、和声条带、"
+    "RMS、瞬态包络、包络曲线、上图/中图/下图、色带、亮带、横轴纵轴等任何图像渲染或信号工程术语！"
+    "禁止寒暄，禁止臆测歌名或电台名。"
 )
+
+FORBIDDEN_ACOUSTIC_JARGON_MARKERS: tuple[str, ...] = (
+    "声学帧卡",
+    "帧卡",
+    "chromagram",
+    "mel频谱",
+    "mel 频谱",
+    "梅尔频谱",
+    "频谱图",
+    "频谱",
+    "rms",
+    "瞬态包络",
+    "包络曲线",
+    "12音高",
+    "12 音高",
+    "和声条带",
+    "和声条",
+)
+
+_ACOUSTIC_JARGON_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?:时频)?(?:声学|音频)?帧卡", flags=re.IGNORECASE), "这段声音"),
+    (re.compile(r"(?:12\s*音高(?:类)?\s*)?chromagram(?:\s*和声条(?:带)?)?", flags=re.IGNORECASE), "和弦走向"),
+    (re.compile(r"(?:mel|梅尔)\s*频谱(?:图)?", flags=re.IGNORECASE), "中高音层次"),
+    (re.compile(r"\bmel\b", flags=re.IGNORECASE), "音色"),
+    (re.compile(r"频谱图|时频图|谱图|频谱", flags=re.IGNORECASE), "音色层次"),
+    (re.compile(r"rms\s*(?:瞬态)?包络(?:曲线)?", flags=re.IGNORECASE), "鼓点与响度起伏"),
+    (re.compile(r"瞬态包络(?:曲线)?|包络曲线|(?:振幅|能量)包络", flags=re.IGNORECASE), "节奏轻重起伏"),
+    (re.compile(r"\brms\b", flags=re.IGNORECASE), "音量动态"),
+    (re.compile(r"12\s*音高(?:类)?", flags=re.IGNORECASE), "和弦音高"),
+    (re.compile(r"和声(?:条带|色带|条)", flags=re.IGNORECASE), "和弦铺底"),
+    (re.compile(r"(?:上|顶)(?:方|部|面)?(?:图(?:层|面板|区)?|面板)", flags=re.IGNORECASE), "高音泛音处"),
+    (re.compile(r"中(?:间|部)?(?:图(?:层|面板|区)?|面板)", flags=re.IGNORECASE), "中音和弦处"),
+    (re.compile(r"(?:下|底)(?:方|部|面)?(?:图(?:层|面板|区)?|面板)", flags=re.IGNORECASE), "低音节拍处"),
+    (re.compile(r"(?:横向|水平|高亮)?(?:亮带|色带|条带)", flags=re.IGNORECASE), "持续声线"),
+)
+
+
+def scrub_subcortical_acoustic_jargon(text: str) -> str:
+    """Deterministically purify any leaked spectrogram/card engineering jargon into natural auditory prose."""
+    if not text:
+        return ""
+    out = str(text)
+    for pattern, repl in _ACOUSTIC_JARGON_REPLACEMENTS:
+        out = pattern.sub(repl, out)
+    return out
 
 _SUBCORTICAL_VISUAL_SYSTEM_PROMPT = (
     "你是皮层下视觉预测编码转导回路（Subcortical Visual Transducer），不是聊天助手。"
@@ -478,9 +527,23 @@ def _mel_to_hz(mel: float) -> float:
     return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
 
 
+def encode_pcm_16k_wav(samples: Sequence[float], *, sample_rate_hz: int = 16000) -> bytes:
+    """Encode mono float PCM `[-1, 1]` into a compact 16-bit PCM `audio/wav` byte buffer."""
+    sr = max(8000, int(sample_rate_hz))
+    clamped = [max(-32768, min(32767, int(round(max(-1.0, min(1.0, float(x))) * 32767.0)))) for x in samples]
+    pcm_i16 = struct.pack(f"<{len(clamped)}h", *clamped) if clamped else b""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm_i16)
+    return buf.getvalue()
+
+
 @dataclass(frozen=True)
 class AcousticFrameCard:
-    """One rendered 5s time-frequency PNG acoustic frame card + objective DSP summary hints."""
+    """One rendered 5s time-frequency PNG acoustic frame card + 16kHz mono WAV slice + objective DSP hints."""
 
     frame_index: int
     start_s: float
@@ -490,10 +553,15 @@ class AcousticFrameCard:
     rms_peak: float
     silence_ratio: float
     dominant_pitch_class: str
+    wav_bytes: bytes = b""
 
     @property
     def png_base64(self) -> str:
         return base64.b64encode(self.png_bytes).decode("ascii")
+
+    @property
+    def wav_base64(self) -> str:
+        return base64.b64encode(self.wav_bytes).decode("ascii") if self.wav_bytes else ""
 
 
 _PITCH_CLASS_NAMES: tuple[str, ...] = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
@@ -796,6 +864,7 @@ class AcousticFrameRenderer:
             rms_peak=round(rms_peak, 5),
             silence_ratio=round(silence_ratio, 4),
             dominant_pitch_class=_PITCH_CLASS_NAMES[dom_pc_idx],
+            wav_bytes=encode_pcm_16k_wav(samples, sample_rate_hz=sample_rate_hz),
         )
 
     def render_frames_from_pcm(
@@ -1222,8 +1291,12 @@ def _clamp01(v: Any, default: float = 0.5) -> float:
     return max(0.0, min(1.0, f))
 
 
-def parse_and_strip_subcortical_eval(raw_text: str) -> tuple[str, dict[str, Any]]:
-    """Extract internal `{regime, surprise, resolution, continue}` JSON and strip ALL scalars from qualitative prose."""
+def parse_and_strip_subcortical_eval(
+    raw_text: str,
+    *,
+    medium: str = "audio",
+) -> tuple[str, dict[str, Any]]:
+    """Extract internal `{regime, surprise, resolution, continue}` JSON, strip ALL scalars, and purify acoustic jargon."""
     text = str(raw_text or "").strip()
     meta: dict[str, Any] = {
         "regime": "intriguing_twist",
@@ -1256,6 +1329,8 @@ def parse_and_strip_subcortical_eval(raw_text: str) -> tuple[str, dict[str, Any]
     cleaned = _TRAILING_JSON_BLOCK_RE.sub("", text)
     cleaned = _INLINE_JSON_SCORE_RE.sub("", cleaned)
     cleaned = _SCALAR_LEAK_RE.sub("", cleaned)
+    if str(medium or "audio").strip().lower() in ("audio", "radio", "local_rf"):
+        cleaned = scrub_subcortical_acoustic_jargon(cleaned)
     cleaned = sanitize_untrusted_text(cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip(" \t\r\n,;:-—")
     return cleaned, meta
@@ -1268,13 +1343,13 @@ def build_trusted_sensory_projection_xml(
     frames_label: str = "3/3",
     medium: str = "audio",
 ) -> str:
-    """Wrap sanitized, zero-scalar qualitative perception in `<sensory_projection>` envelope."""
+    """Wrap sanitized, zero-scalar, jargon-free qualitative perception in `<sensory_projection>` envelope."""
     attr_quotes = {'"': "&quot;"}
     safe_source = xml_escape(sanitize_untrusted_text(str(source or "pi_subcortical_subsidy").strip()), attr_quotes)
     safe_frames = xml_escape(sanitize_untrusted_text(str(frames_label or "1/1").strip()), attr_quotes)
     safe_medium = xml_escape(sanitize_untrusted_text(str(medium or "audio").strip()), attr_quotes)
-    # Re-apply scalar strip & reserved-tag sanitization defensively
-    scrubbed, _ = parse_and_strip_subcortical_eval(qualitative_body)
+    # Re-apply scalar strip, acoustic jargon scrubbing & reserved-tag sanitization defensively
+    scrubbed, _ = parse_and_strip_subcortical_eval(qualitative_body, medium=medium)
     safe_body = xml_escape(scrubbed)
     return (
         f'<sensory_projection source="{safe_source}" medium="{safe_medium}" frames="{safe_frames}">\n'
@@ -1325,9 +1400,13 @@ class SensoryTransducer:
         *,
         pi_client: PiRpcSensoryClient | None = None,
         frame_renderer: AcousticFrameRenderer | None = None,
+        prefer_inline_audio: bool = False,
     ) -> None:
         self.pi_client = pi_client if pi_client is not None else PiRpcSensoryClient()
         self.frame_renderer = frame_renderer if frame_renderer is not None else AcousticFrameRenderer()
+        # Note: Pi CLI 1.9.0 `agent-session.js -> image-process.js` strips `audio/wav` (`image/*` schema allowlist),
+        # so default to 3-panel AcousticFrameRenderer PNG cards while allowing `prefer_inline_audio=True` with auto-fallback.
+        self.prefer_inline_audio = bool(prefer_inline_audio)
 
     @staticmethod
     def _build_dsp_fallback_audio_result(
@@ -1402,25 +1481,46 @@ class SensoryTransducer:
                 fallback_note="未配置 PI_SENSORY_BRIDGE_URL/TOKEN",
             )
 
+        def _card_attachment(card: AcousticFrameCard, *, use_audio: bool) -> list[dict[str, str]]:
+            if use_audio and card.wav_bytes:
+                return [{"type": "image", "data": card.wav_base64, "mimeType": "audio/wav"}]
+            return [{"type": "image", "data": card.png_base64, "mimeType": "image/png"}]
+
         session: PiSensorySessionHandle | None = None
         pi_calls = 0
         try:
             session = await self.pi_client.open_session(system_prompt=_SUBCORTICAL_AUDIO_SYSTEM_PROMPT)
             f1 = cards[0]
+            use_inline_audio = bool(self.prefer_inline_audio and f1.wav_bytes)
             prompt_1 = (
-                "【第 1 拍盲听（0–5 秒声学帧卡，刻意隐去任何台标与歌名）】\n"
-                "请用 2~3 句具体中文描述这 5 秒的节奏密度、低音/和声色彩与人声/器乐纹理，"
-                "并给出你对接下来第 2 拍（5–10 秒）声音走向的具体预期。"
+                "【第 1 拍盲听（0–5 秒真实广播/电台声音，已隐去任何台标与歌名）】\n"
+                "请直接以人耳听感，用 2~3 句自然鲜活的中文描述这 5 秒听见的声音质感（例如鼓点节拍的轻重弹性、"
+                "低音贝斯与和弦的冷暖、人声呼吸/语速语气与大致语种感或乐器音色、是否有电台电流沙沙底噪），"
+                "并说说耳朵顺着这股劲儿预期接下来第 2 拍（5–10 秒）声音会怎么往下走。"
+                "（严禁出现帧卡、频谱、Mel、Chromagram、RMS、包络、条带、上图下图等任何图像渲染工程词！）"
             )
+            att_1 = _card_attachment(f1, use_audio=use_inline_audio)
             raw_1 = await self.pi_client.send_prompt(
                 session.session_id,
                 prompt_1,
-                images=[{"type": "image", "data": f1.png_base64, "mimeType": "image/png"}],
+                images=att_1,
             )
             pi_calls += 1
-            desc_1, _ = parse_and_strip_subcortical_eval(raw_1)
+            if use_inline_audio and any(
+                omitted_kw in raw_1
+                for omitted_kw in ("没有听到任何音频", "请提供音频", "未收到音频", "Image omitted", "没有音频")
+            ):
+                use_inline_audio = False
+                att_1 = _card_attachment(f1, use_audio=False)
+                raw_1 = await self.pi_client.send_prompt(
+                    session.session_id,
+                    prompt_1,
+                    images=att_1,
+                )
+                pi_calls += 1
+            desc_1, _ = parse_and_strip_subcortical_eval(raw_1, medium=medium)
             wire_frames: list[tuple[int, str, list[dict[str, str]], str]] = [
-                (1, prompt_1, [{"type": "image", "data": f1.png_base64, "mimeType": "image/png"}], raw_1)
+                (1, prompt_1, att_1, raw_1)
             ]
 
             frames_done = 1
@@ -1434,23 +1534,27 @@ class SensoryTransducer:
             if len(cards) >= 2:
                 f2 = cards[1]
                 prompt_2 = (
-                    "【第 2 拍盲听揭晓（5–10 秒真实声学帧卡，仍隐去歌名台标）】\n"
-                    "请对比这张真实的第 2 拍帧卡与你上一拍的预期：它是平庸套路死板重复（bored_flat）、"
-                    "无序杂音静电底噪（chaotic_noise）、意外悬念反转（intriguing_twist），还是预期被打破却结构优美接通的切分/转调（aesthetic_groove）？\n"
-                    "先用 2~3 句纯定性中文写下对比体感（文中不要写任何小数或打分），最后另起一行只附内部 JSON：\n"
+                    "【第 2 拍盲听揭晓（5–10 秒真实声音，仍隐去歌名台标）】\n"
+                    "请以人耳听感对比这第 2 拍真实声音与你上一拍的预期，并严格按以下标准判定类别：\n"
+                    "- `bored_flat`（`\"continue\": false` 早停）：**仅当**声音确属缺乏音乐或语言信息量的死板机械死循环、平直空洞无内容填充音或死寂时才选此项；\n"
+                    "- `chaotic_noise`（`\"continue\": false` 早停）：刺耳纯静电嘶声或完全听不清的无线电杂音干扰；\n"
+                    "- `aesthetic_groove`（`\"continue\": true` 继续听第 3 拍）：编曲连贯推进的正常乐曲，或有实质内容的电台人声谈话/播报（**哪怕平稳顺畅地印证了第 1 拍的律动或语流预期，只要有正常音乐/语言内容就应判为 `aesthetic_groove` 并继续听完**）；\n"
+                    "- `intriguing_twist`（`\"continue\": true` 继续听第 3 拍）：遇到意外转调、切分留白、新乐器切入或主持人话题/语气突转。\n"
+                    "先用 2~3 句纯定性自然中文写下人耳听感变化（文中严禁写任何小数打分，严禁出现帧卡、频谱、包络、条带、Chromagram、RMS 等工程词），最后另起一行只附内部 JSON：\n"
                     '{"regime":"bored_flat|chaotic_noise|intriguing_twist|aesthetic_groove","surprise":0.0,"resolution":0.0,"continue":true}'
                 )
+                att_2 = _card_attachment(f2, use_audio=use_inline_audio)
                 raw_2 = await self.pi_client.send_prompt(
                     session.session_id,
                     prompt_2,
-                    images=[{"type": "image", "data": f2.png_base64, "mimeType": "image/png"}],
+                    images=att_2,
                 )
                 pi_calls += 1
                 frames_done = 2
                 wire_frames.append(
-                    (2, prompt_2, [{"type": "image", "data": f2.png_base64, "mimeType": "image/png"}], raw_2)
+                    (2, prompt_2, att_2, raw_2)
                 )
-                desc_2, eval_2 = parse_and_strip_subcortical_eval(raw_2)
+                desc_2, eval_2 = parse_and_strip_subcortical_eval(raw_2, medium=medium)
                 surprise = float(eval_2["surprise"])
                 resolution = float(eval_2["resolution"])
                 regime = str(eval_2["regime"])
@@ -1460,24 +1564,26 @@ class SensoryTransducer:
 
                 if not should_continue:
                     early_stopped = True
-                    narrative_parts.append("[皮层下早停] 第 2 拍流于平庸重复或杂乱底噪，已提前截断划走，未再继续消耗第 3 拍。")
+                    narrative_parts.append("[皮层下早停] 第 2 拍确属无内容机械循环或静电杂音，已提前拧走换台，未再消耗第 3 拍。")
                 elif len(cards) >= 3:
                     f3 = cards[2]
                     prompt_3 = (
-                        "【第 3 拍盲听收束（10–15 秒真实声学帧卡）】\n"
-                        "请用 2 句纯定性中文描述这段 15 秒听觉弧线最终如何收束或展开（禁止出现数字打分或 JSON）。"
+                        "【第 3 拍盲听收束（10–15 秒真实声音）】\n"
+                        "请直接以人耳听感用 2 句自然中文描述这段 15 秒声音最终如何推进、收束或留有余味"
+                        "（严禁出现数字打分、JSON，或帧卡、频谱、包络、条带等任何工程词）。"
                     )
+                    att_3 = _card_attachment(f3, use_audio=use_inline_audio)
                     raw_3 = await self.pi_client.send_prompt(
                         session.session_id,
                         prompt_3,
-                        images=[{"type": "image", "data": f3.png_base64, "mimeType": "image/png"}],
+                        images=att_3,
                     )
                     pi_calls += 1
                     frames_done = 3
                     wire_frames.append(
-                        (3, prompt_3, [{"type": "image", "data": f3.png_base64, "mimeType": "image/png"}], raw_3)
+                        (3, prompt_3, att_3, raw_3)
                     )
-                    desc_3, _ = parse_and_strip_subcortical_eval(raw_3)
+                    desc_3, _ = parse_and_strip_subcortical_eval(raw_3, medium=medium)
                     narrative_parts.append(f"[第 3 拍收束] {desc_3}")
 
             if reveal_line:
@@ -1627,7 +1733,7 @@ class SensoryTransducer:
                 images=[{"type": "image", "data": b64_1, "mimeType": mime1}],
             )
             pi_calls += 1
-            desc_1, _ = parse_and_strip_subcortical_eval(raw_1)
+            desc_1, _ = parse_and_strip_subcortical_eval(raw_1, medium=medium)
             wire_v_frames: list[tuple[int, str, list[dict[str, str]], str]] = [
                 (1, prompt_1, [{"type": "image", "data": b64_1, "mimeType": mime1}], raw_1)
             ]
@@ -1654,7 +1760,7 @@ class SensoryTransducer:
                 pi_calls += 1
                 frames_done = 2
                 wire_v_frames.append((2, prompt_2, [{"type": "image", "data": b64_2, "mimeType": mime2}], raw_2))
-                desc_2, eval_2 = parse_and_strip_subcortical_eval(raw_2)
+                desc_2, eval_2 = parse_and_strip_subcortical_eval(raw_2, medium=medium)
                 surprise = float(eval_2["surprise"])
                 resolution = float(eval_2["resolution"])
                 regime = str(eval_2["regime"])
@@ -1675,7 +1781,7 @@ class SensoryTransducer:
                     pi_calls += 1
                     frames_done = 3
                     wire_v_frames.append((3, prompt_3, [{"type": "image", "data": b64_3, "mimeType": mime3}], raw_3))
-                    desc_3, _ = parse_and_strip_subcortical_eval(raw_3)
+                    desc_3, _ = parse_and_strip_subcortical_eval(raw_3, medium=medium)
                     narrative_parts.append(f"[第 3 帧收束] {desc_3}")
 
             if reveal_line:
@@ -1756,6 +1862,7 @@ __all__ = [
     "AcousticFrameCard",
     "AcousticFrameRenderer",
     "DEFAULT_PI_SENSORY_PROVIDERS",
+    "FORBIDDEN_ACOUSTIC_JARGON_MARKERS",
     "LocalRFBroadcastSample",
     "LocalRFBroadcastTuner",
     "PiRpcSensoryClient",
@@ -1766,7 +1873,9 @@ __all__ = [
     "SensoryTransducer",
     "VALID_SENSORY_REGIMES",
     "build_trusted_sensory_projection_xml",
+    "encode_pcm_16k_wav",
     "iter_strict_lf_bytes",
     "load_pi_sensory_config",
     "parse_and_strip_subcortical_eval",
+    "scrub_subcortical_acoustic_jargon",
 ]

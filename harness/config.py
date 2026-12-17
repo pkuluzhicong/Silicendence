@@ -434,6 +434,9 @@ MIN_PASSIVE_STREAM_EPSILON_FLOOR = 0.35
 
 
 _KNOWN_X402_PRICING_USD_PER_1M: dict[str, tuple[float, float, float | None]] = {
+    "deepseek/deepseek-v4.1-flash-1214": (0.034, 0.46, 0.009),
+    "~deepseek/deepseek-flash-latest": (0.034, 0.46, 0.009),
+    "deepseek/deepseek-flash-latest": (0.034, 0.46, 0.009),
     "deepseek/deepseek-v4.1-flash": (0.093, 0.186, 0.005),
     "deepseek/deepseek-chat": (0.093, 0.186, 0.005),
     "deepseek/deepseek-v4-pro": (1.32, 3.96, 0.132),
@@ -453,6 +456,24 @@ _KNOWN_X402_PRICING_USD_PER_1M: dict[str, tuple[float, float, float | None]] = {
 }
 
 
+def lookup_known_pricing_usd_per_1m(
+    model_id: str,
+) -> tuple[float, float, float | None] | None:
+    """Resolve `(input_per_1m, output_per_1m, cached_per_1m)` across canonical IDs, `~` aliases, and `:variant` tags."""
+    low = str(model_id or "").strip().lower()
+    if not low:
+        return None
+    if low in _KNOWN_X402_PRICING_USD_PER_1M:
+        return _KNOWN_X402_PRICING_USD_PER_1M[low]
+    base = low.split(":", 1)[0]
+    if base in _KNOWN_X402_PRICING_USD_PER_1M:
+        return _KNOWN_X402_PRICING_USD_PER_1M[base]
+    stripped = base.lstrip("~")
+    if stripped in _KNOWN_X402_PRICING_USD_PER_1M:
+        return _KNOWN_X402_PRICING_USD_PER_1M[stripped]
+    return None
+
+
 def is_native_vlm_model(model_id: str) -> bool:
     """Return True if `model_id` is a native Vision-Language Model capable of direct keyframe thumbnails."""
     low = str(model_id or "").strip().lower()
@@ -461,6 +482,9 @@ def is_native_vlm_model(model_id: str) -> bool:
     return any(
         marker in low
         for marker in (
+            "deepseek-v4.1",
+            "deepseek-v4-flash-vision",
+            "deepseek-flash-latest",
             "qwen4",
             "qwen-vl",
             "qwen2.5-vl",
@@ -489,9 +513,8 @@ def build_x402_model_spec(model_id: str, *, role: str = "primary") -> ModelSpec:
     provider = "x402_anthropic" if is_anthropic else "x402_openai"
     base_url = "https://blockrun.ai/api" if is_anthropic else "https://blockrun.ai/api/v1"
     family = infer_model_family(provider, clean)
-    in_cost, out_cost, cached_cost = _KNOWN_X402_PRICING_USD_PER_1M.get(
-        lower,
-        (2.0, 10.0, 0.20) if is_anthropic else (1.0, 4.0, 0.10),
+    in_cost, out_cost, cached_cost = lookup_known_pricing_usd_per_1m(lower) or (
+        (2.0, 10.0, 0.20) if is_anthropic else (1.0, 4.0, 0.10)
     )
     if role in ("scout", "executor"):
         max_out, temp = 1536, 0.1
@@ -532,9 +555,8 @@ def build_waystation_model_spec(
     lower = clean_model.lower()
     is_anthropic = lower.startswith("anthropic/") or "claude" in lower
     family = infer_model_family(provider, clean_model)
-    in_cost, out_cost, cached_cost = _KNOWN_X402_PRICING_USD_PER_1M.get(
-        lower,
-        (2.0, 10.0, 0.20) if is_anthropic else (1.0, 4.0, 0.10),
+    in_cost, out_cost, cached_cost = lookup_known_pricing_usd_per_1m(lower) or (
+        (2.0, 10.0, 0.20) if is_anthropic else (1.0, 4.0, 0.10)
     )
     if role in ("scout", "executor"):
         max_out, temp = 1536, 0.1
@@ -603,7 +625,7 @@ class HarnessConfig:
     stopping_hazard_step_growth: float = 0.55
     stopping_hazard_no_gap_bonus: float = 0.75
     enable_peripheral_cues: bool = True
-    principal_wake_max_tokens: int = 600
+    principal_wake_max_tokens: int = 640
     max_consecutive_idle_wake_ticks: int = 2
     max_cycle_note_chars: int = 360
     executor_max_turns_per_dispatch: int = 6
@@ -908,7 +930,7 @@ class HarnessConfig:
             stopping_hazard_step_growth=float(data.get("stopping_hazard_step_growth", 0.55)),
             stopping_hazard_no_gap_bonus=float(data.get("stopping_hazard_no_gap_bonus", 0.75)),
             enable_peripheral_cues=bool(data.get("enable_peripheral_cues", True)),
-            principal_wake_max_tokens=int(data.get("principal_wake_max_tokens", 600)),
+            principal_wake_max_tokens=int(data.get("principal_wake_max_tokens", 640)),
             max_consecutive_idle_wake_ticks=int(data.get("max_consecutive_idle_wake_ticks", 2)),
             max_cycle_note_chars=int(data.get("max_cycle_note_chars", 360)),
             executor_max_turns_per_dispatch=int(data.get("executor_max_turns_per_dispatch", 6)),

@@ -28,7 +28,59 @@ from harness.x402 import (
 logger = logging.getLogger("silicendence.llm")
 
 VALID_TOOL_CHOICES = frozenset({"auto", "required", "none"})
-VALID_REASONING_EFFORTS = frozenset({"disabled", "none", "low", "medium", "high", "auto"})
+VALID_REASONING_EFFORTS = frozenset({"disabled", "none", "low", "medium", "high", "max", "auto"})
+DEEPSEEK_SUPPORTED_REASONING_EFFORTS = frozenset({"low", "high", "max"})
+
+
+def resolve_wake_reasoning_effort(spec: ModelSpec) -> str | None:
+    """Explicitly disable reasoning during `WAKE` for DeepSeek & Qwen families to preserve zero-CoT colloquial voice."""
+    if spec.effective_family in ("deepseek", "qwen"):
+        return "disabled"
+    return None
+
+
+def resolve_reflective_reasoning_effort(
+    spec: ModelSpec,
+    *,
+    deepseek_effort: str = "low",
+) -> str | None:
+    """Resolve System-2 reasoning effort for `SLEEP`, `HOMING`, and post-sleep `AutonomicWorldGovernor`.
+
+    - `qwen`: `"medium"`
+    - `deepseek`: `"low"` or `"high"` (`deepseek-v4.1-flash-1214` supports `["max", "high", "low", "none"]` and rejects `"medium"`!)
+    """
+    fam = spec.effective_family
+    if fam == "qwen":
+        return "medium"
+    if fam == "deepseek":
+        low_model = spec.model.strip().lower()
+        # Legacy DeepSeek V3 non-reasoning chat weights do not use reasoning effort
+        if "v3" in low_model and "r1" not in low_model and "reasoner" not in low_model:
+            return None
+        cand = str(deepseek_effort or "low").strip().lower()
+        if cand == "medium" or cand not in DEEPSEEK_SUPPORTED_REASONING_EFFORTS:
+            return "low"
+        return cand
+    return None
+
+
+def build_wire_reasoning_object(spec: ModelSpec, effort: str | None) -> dict[str, Any] | None:
+    """Translate `reasoning_effort` into an OpenRouter-safe `reasoning` payload object.
+
+    Guarantees DeepSeek endpoints NEVER receive `"medium"` (which triggers HTTP 400 on `deepseek-v4.1-flash-1214`).
+    """
+    if not effort:
+        return None
+    eff = str(effort).strip().lower()
+    if not eff or eff == "auto":
+        return None
+    if eff in ("disabled", "none"):
+        return {"enabled": False}
+    if eff in ("low", "medium", "high", "max"):
+        if spec.effective_family == "deepseek" and eff == "medium":
+            eff = "low"
+        return {"effort": eff}
+    return None
 
 
 def _mentions_parallel_tool_param(error_text: str) -> bool:
@@ -409,11 +461,9 @@ class OpenAICompatibleAdapter(LLMAdapter):
             if not request.allow_parallel_tool_calls and not self._unsupported_parallel_tool_calls:
                 payload["parallel_tool_calls"] = False
         if request.reasoning_effort and not self._reasoning_unsupported:
-            eff = request.reasoning_effort
-            if eff in ("disabled", "none"):
-                payload["reasoning"] = {"enabled": False}
-            elif eff in ("low", "medium", "high"):
-                payload["reasoning"] = {"effort": eff}
+            wire_reasoning = build_wire_reasoning_object(self.spec, request.reasoning_effort)
+            if wire_reasoning is not None:
+                payload["reasoning"] = wire_reasoning
         return payload
 
     def _degrade_from_http_400(self, error_text: str, sent_payload: dict[str, Any]) -> bool:
@@ -530,11 +580,9 @@ class OpenAICompatibleAdapter(LLMAdapter):
         if request.presence_penalty != 0.0 and not self._unsupported_raw_presence_penalty:
             payload["presence_penalty"] = float(request.presence_penalty)
         if request.reasoning_effort and not self._reasoning_unsupported:
-            eff = request.reasoning_effort
-            if eff in ("disabled", "none"):
-                payload["reasoning"] = {"enabled": False}
-            elif eff in ("low", "medium", "high"):
-                payload["reasoning"] = {"effort": eff}
+            wire_reasoning = build_wire_reasoning_object(self.spec, request.reasoning_effort)
+            if wire_reasoning is not None:
+                payload["reasoning"] = wire_reasoning
         if request.image_data_uris:
             valid_uris = [u for u in request.image_data_uris if str(u).startswith("data:image/")][:1]
             if valid_uris:

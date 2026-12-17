@@ -1065,7 +1065,11 @@ async def test_asymmetric_reasoning_payload_and_http_400_zero_cost_degradation(
         if phase_name == "EXECUTOR":
             assert wire_body.get("reasoning") == {"enabled": False}
         else:
-            assert "reasoning" not in wire_body, f"System-2 phase {phase_name} must NOT disable reasoning!"
+            assert wire_body.get("reasoning") != {"enabled": False}, (
+                f"System-2 phase {phase_name} must NOT disable reasoning!"
+            )
+            if "reasoning" in wire_body:
+                assert wire_body["reasoning"].get("effort") in ("low", "high")
 
 
 # ============================================================================

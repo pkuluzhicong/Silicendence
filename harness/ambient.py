@@ -402,6 +402,28 @@ def create_default_passive_feed_pool() -> PassiveFeedPool:
             weight=1.10,
             origin="seed",
         ),
+        # Indie micro-economy, open digital bounties/tooling & natural-history geography wonders (Iteration A7.6)
+        PassiveFeedSource(
+            source_id="hn-show-indie",
+            label="Show HN 独立开发者无人值守小产品与微经济 RSS",
+            url="https://hnrss.org/show?count=8",
+            weight=1.25,
+            origin="seed",
+        ),
+        PassiveFeedSource(
+            source_id="github-open-bounties",
+            label="GitHub 公开数字悬赏与开源工具动态 JSON",
+            url="https://api.github.com/search/issues?q=label:bounty+state:open&sort=updated&per_page=6",
+            weight=1.20,
+            origin="seed",
+        ),
+        PassiveFeedSource(
+            source_id="nasa-earth-observatory",
+            label="NASA Earth Observatory 自然地理与科学博物奇观 RSS",
+            url="https://earthobservatory.nasa.gov/feeds/earth-observatory.rss",
+            weight=1.20,
+            origin="seed",
+        ),
     ]
     return PassiveFeedPool(sources=seeds)
 

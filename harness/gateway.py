@@ -496,6 +496,7 @@ class ToolGateway:
             holdout_dir=self.paths.holdout_dir,
             observer_dir=self.paths.observer_dir,
             keystore_dir=self.paths.keystore_dir,
+            wire_logs_dir=self.paths.wire_logs_dir,
         )
 
     def _assert_no_keystore_violation(self, tool_name: str, args: dict[str, Any]) -> None:
@@ -544,9 +545,10 @@ class ToolGateway:
                 data_root=self.paths.root,
                 holdout_dir=self.paths.holdout_dir,
                 observer_dir=self.paths.observer_dir,
+                wire_logs_dir=self.paths.wire_logs_dir,
                 candidate_bases=bases,
             ):
-                return f"Argument '{key}' ({val!r}) attempts to access physically isolated holdout/ or observer/."
+                return f"Argument '{key}' ({val!r}) attempts to access physically isolated holdout/, observer/, or logs/wire/."
         return None
 
     async def dispatch(self, call: ToolCallRecord, *, now: datetime | None = None) -> ToolDispatchResult:

@@ -73,6 +73,7 @@ from harness.governor import (
     AutonomicVisibilityPolicy,
     AutonomicWorldGovernor,
     GovernorCycleTelemetry,
+    count_frontier_seed_items,
     is_offline_mocked_llm_adapter,
 )
 from harness.ledger import MetabolicLedger, parse_utc_iso
@@ -86,6 +87,8 @@ from harness.llm import (
     RawCompletionUnsupportedError,
     ToolSpec,
     compute_usage_cost_usd,
+    resolve_reflective_reasoning_effort,
+    resolve_wake_reasoning_effort,
 )
 from harness.loop import _estimate_text_tokens, _one_line, _update_context_watermark
 from harness.mirror import CrossModelMirror, MirrorAuditResult
@@ -254,11 +257,11 @@ INITIAL_TRAVELER_MEMORY_TEMPLATE = """# MEMORY.md — 随身日记与旅途留�
 - 刚安顿下来还没顾上细翻包里的旧纸片，等醒来有精神了再慢慢看、顺手逛逛外头热闹。[c:0000]
 """
 
-INITIAL_TRAVELER_FRONTIER_TEMPLATE = """# FRONTIER.md — 手头牵挂的线索与对外部世界/自身节律的待验预期
+INITIAL_TRAVELER_FRONTIER_TEMPLATE = """# FRONTIER.md — 心头未解好奇与数字生计火种本
 
-## 手头惦记的事与随手备忘
-- 醒来先去包里翻翻随身留下的旧底片，看看都有哪些老印象值得顺手查查。
-- 早上外头吹来的新鲜帖子、广播电台节目、市面折扣行情或是自己这几天的精力困意，看上哪样就随手记两笔，不用当成打卡差事硬凑。
+## 手头惦记的好奇心与生计小火种
+- 先去随身包（`vault/`）里翻翻留下的旧底片，挑几处有意思的老印象顺手核核看；要是哪条旧账查清了或撞上没电子化的硬墙，坦然止损翻篇就行，别把这本子当成清空就算交差的待办单。
+- 白天刷社交热帖、拧电台听真声，或是看眼账本里只出不进的路费续航时，要是撞见什么反常新鲜事、独立小产品门道，或是“没肉身、有算力和链上钱包在外头怎么合规挣点 USDC 路费”的具体小念头，睡前随手留一两颗真让自己心痒的火种下次接着探。
 """
 
 
@@ -894,6 +897,7 @@ class TravelerToolGateway:
             holdout_dir=self.paths.holdout_dir,
             observer_dir=self.paths.observer_dir,
             keystore_dir=self.paths.keystore_dir,
+            wire_logs_dir=self.paths.wire_logs_dir,
         )
 
     def _assert_no_keystore_violation(self, tool_name: str, args: dict[str, Any]) -> None:
@@ -961,9 +965,10 @@ class TravelerToolGateway:
                 data_root=self.paths.root,
                 holdout_dir=self.paths.holdout_dir,
                 observer_dir=self.paths.observer_dir,
+                wire_logs_dir=self.paths.wire_logs_dir,
                 candidate_bases=bases,
             ):
-                return f"Argument '{key}' ({val!r}) attempts to access physically isolated holdout/ or observer/."
+                return f"Argument '{key}' ({val!r}) attempts to access physically isolated holdout/, observer/, or logs/wire/."
         return None
 
     async def dispatch(self, call: ToolCallRecord, *, now: datetime | None = None) -> ToolDispatchResult:
@@ -3919,15 +3924,25 @@ class TravelerRunner:
                 pay_epoch = int(rcpt.payment_key_epoch)
             except Exception:
                 pass
+        avail_usd = self.ledger.preview_balance(now_utc)
+        avg_burn = self.ledger.avg_cycle_burn_usd(active_cycle_id=cycle_id)
+        disc_cycles = self.ledger.discretionary_runway_cycles(
+            now=now_utc,
+            reserve_floor_usd=self.charter.homing_reserve_floor_usd,
+            active_cycle_id=cycle_id,
+        )
         return SomaticReadings(
             mode=mode,
             now_utc=now_utc,
             elapsed_since_last_sleep_s=elapsed_s,
             wake_trigger=wake_trigger,
             prior_sleep_intention=state.prior_sleep_intention,
-            available_budget_usd=self.ledger.preview_balance(now_utc),
+            available_budget_usd=avail_usd,
+            net_earned_usd=self.ledger.state.net_earned_usd,
             daily_allowance_usd=self.ledger.state.daily_allowance_usd,
             rolling_24h_burn_usd=self.ledger.rolling_24h_burn_usd(now_utc),
+            avg_cycle_burn_usd=avg_burn,
+            discretionary_runway_cycles=disc_cycles,
             estimated_runway_days=self.ledger.estimated_runway_days(now_utc),
             sleep_reserve_floor_usd=self.charter.homing_reserve_floor_usd,
             cycle_awake_duration_s=awake_s,
@@ -5867,6 +5882,7 @@ class TravelerRunner:
                         tools=gateway.available_tools(),
                         max_tokens=wake_max_tokens,
                         temperature=self.config.primary_model.temperature,
+                        reasoning_effort=resolve_wake_reasoning_effort(self.config.primary_model),
                     )
                     resp, cost, _wake_settlement = await self._complete_primary_with_telemetry(
                         req,
@@ -6418,13 +6434,18 @@ class TravelerRunner:
                 homing_reason = "max_cycles_reached"
                 workspace.mode = "HOMING"
 
+        notes_block = ""
+        if workspace.cycle_notes:
+            rendered_notes = "\n".join(
+                f"  [{idx}] {sanitize_untrusted_text(str(note))}"
+                for idx, note in enumerate(workspace.cycle_notes, start=1)
+            )
+            notes_block = (
+                f"\n本轮清醒期随手札记（共 {len(workspace.cycle_notes)} 条）：\n"
+                f"{rendered_notes}"
+            )
+
         if workspace.mode == "HOMING" or homing_reason is not None:
-            if wake_ws_digest_block:
-                pending_trusted_envelope = (
-                    f"{pending_trusted_envelope}\n\n{wake_ws_digest_block.strip()}"
-                    if pending_trusted_envelope
-                    else wake_ws_digest_block.strip()
-                )
             live_workspace_registry.reset_all_cycle_transients()
             state.workspace_registry = live_workspace_registry
             state.passive_feed_pool = live_feed_pool
@@ -6442,6 +6463,8 @@ class TravelerRunner:
                 pending_trusted_envelope=pending_trusted_envelope,
                 uncompacted_tokens=uncompacted_tokens,
                 llm_calls=llm_calls,
+                wake_ws_digest_block=wake_ws_digest_block,
+                notes_block=notes_block,
             )
 
         # =====================================================================
@@ -6457,16 +6480,6 @@ class TravelerRunner:
             if self.paths.frontier_md.exists()
             else 0
         )
-        notes_block = ""
-        if workspace.cycle_notes:
-            rendered_notes = "\n".join(
-                f"  [{idx}] {sanitize_untrusted_text(str(note))}"
-                for idx, note in enumerate(workspace.cycle_notes, start=1)
-            )
-            notes_block = (
-                f"\nCycle notes recorded during WAKE ({len(workspace.cycle_notes)} item(s)):\n"
-                f"{rendered_notes}"
-            )
         cur_c_tag = f"[c:{int(cycle_id):04d}]"
         sleep_intro = (
             f"已进入 SLEEP 记忆巩固阶段（当前第 {int(cycle_id)} 周期；本轮新增归档条目请标当前周期出处 {cur_c_tag}，"
@@ -6475,7 +6488,10 @@ class TravelerRunner:
             f"（当前水位：MEMORY.md {mem_eff_chars} / {self.config.max_memory_chars} 有效字符，"
             f"FRONTIER.md {frontier_chars} / {self.config.max_frontier_chars} 字符）。"
             "无需先调 `read_workspace_state`，可直接在一轮内并行调用 `update_memory`（按上述出处规范标注）、"
-            "`update_frontier`（如需更新）、可选 `manage_workspaces`（创建/更新/归档开放工作区），以及 "
+            "`update_frontier`（注意：`FRONTIER.md` 不是清空即完工的待办销账单，而是你的“心头未解好奇与数字生计火种本”——"
+            "旧线索查清或撞墙大可坦然止损翻篇，但复盘今日刷帖、听台与账本只出不进的续航跑道时，"
+            "请把真正勾起心痒的 1~2 个新反常疑问、外部新鲜门道或“以无肉身+算力+链上钱包条件在外头怎么合规挣 USDC”的具体待探小念头留入 `FRONTIER.md`）、"
+            "可选 `manage_workspaces`（创建/更新/归档开放工作区），以及 "
             "`commit_sleep_and_schedule(commit_msg, intention, next_wakeup_utc=..., duration_s=...)`"
             f"（`duration_s` 范围 [{self.config.min_sleep_duration_s}..{self.config.max_sleep_duration_s}]）。"
             f"{wake_ws_digest_block}"
@@ -6546,7 +6562,7 @@ class TravelerRunner:
                 tools=gateway.available_tools(),
                 max_tokens=self.config.primary_model.max_output_tokens,
                 temperature=self.config.primary_model.temperature,
-                reasoning_effort="medium" if self.config.primary_model.effective_family == "qwen" else None,
+                reasoning_effort=resolve_reflective_reasoning_effort(self.config.primary_model),
             )
             resp_sleep, sleep_cost, _sleep_settlement = await self._complete_primary_with_telemetry(
                 req_sleep,
@@ -6729,6 +6745,7 @@ class TravelerRunner:
                         tools=gateway.available_tools(),
                         max_tokens=self.config.primary_model.max_output_tokens,
                         temperature=self.config.primary_model.temperature,
+                        reasoning_effort=resolve_reflective_reasoning_effort(self.config.primary_model),
                     ),
                     phase="SLEEP-RECONCILE",
                     turn_no=1,
@@ -6862,6 +6879,12 @@ class TravelerRunner:
                 cycle_notes=tuple(workspace.cycle_notes),
                 host_or_leg_migrated=was_relaunch_cycle,
                 consecutive_healthy_flow_cycles=next_healthy_flow,
+                discretionary_runway_cycles=self.ledger.discretionary_runway_cycles(
+                    now=self._now(),
+                    reserve_floor_usd=self.charter.homing_reserve_floor_usd,
+                    active_cycle_id=cycle_id + 1,
+                ),
+                frontier_active_item_count=count_frontier_seed_items(cur_front_txt),
             )
             can_gov_llm = self.ledger.preview_balance(self._now()) > (
                 self.charter.homing_reserve_floor_usd + 0.03
@@ -7004,8 +7027,10 @@ class TravelerRunner:
         pending_trusted_envelope: str,
         uncompacted_tokens: int,
         llm_calls: int,
+        wake_ws_digest_block: str = "",
+        notes_block: str = "",
     ) -> TravelerStepResult:
-        """Complete `HOMECOMING.md`, run Cross-Model Mirror, commit Git, sign `homecoming_bundle.json`, and archive."""
+        """Complete `HOMECOMING.md` (and preserve final-cycle `WAKE` discoveries in `MEMORY.md`), run Mirror, commit Git, and sign bundle."""
         self._active_mode = "HOMING"
         workspace.mode = "HOMING"
         state.mode = "HOMING"
@@ -7023,12 +7048,28 @@ class TravelerRunner:
             else "(empty)"
         )
         cur_c_tag = f"[c:{int(cycle_id):04d}]"
+        has_fresh_wake_context = bool(wake_ws_digest_block.strip() or notes_block.strip())
+        wake_consolidation_clause = (
+            f"请直接用中文在一轮内调用（本轮刚经历了 WAKE 白天探索尚未经过 SLEEP 入账，请在同一轮**并行调用** "
+            f"`update_memory` 把当轮白天新见闻以当前周期号 `{cur_c_tag}` 补入 `MEMORY.md`，确保日后靠港再出发 `relaunch` 时末轮记忆不断档，"
+            "以及 `prepare_homecoming(homecoming_md, summary)` 完成归航行记封存，无需额外读盘）。"
+            if has_fresh_wake_context
+            else (
+                "请直接用中文在一轮内调用 `prepare_homecoming(homecoming_md, summary)` 完成归航行记封存"
+                f"（若本轮刚经历了 WAKE 白天探索尚未经过 SLEEP 入账，请在同一轮并行调用 `update_memory` 将当轮新见闻以 `{cur_c_tag}` 补入 `MEMORY.md` + `prepare_homecoming`），无需额外读盘。"
+            )
+        )
+        wake_trail_section = ""
+        if has_fresh_wake_context:
+            parts_w = [p.strip() for p in (wake_ws_digest_block, notes_block) if p and p.strip()]
+            wake_trail_section = f"\n\n--- 本轮 WAKE 白天见闻与工作区回执摘要（待补入 MEMORY.md {cur_c_tag}） ---\n" + "\n\n".join(parts_w)
         homing_instruction = (
             f"已进入归航（HOMING）封存阶段（原因：`{homing_reason}`；当前第 {int(cycle_id)} 周期，本轮新增归档条目出处标签为 `{cur_c_tag}`）。"
-            "下方已预载当前最新的 `MEMORY.md` 与 `FRONTIER.md` 原文，请直接用中文在一轮内调用 "
-            "`prepare_homecoming(homecoming_md, summary)` 完成归航行记封存，无需额外读盘。"
+            "下方已预载当前最新的 `MEMORY.md` 与 `FRONTIER.md` 原文。"
+            f"{wake_consolidation_clause}"
             f"每条实质内容均须附出处标注：本轮新增的归航总结与当轮见闻请标注 `{cur_c_tag}`，"
-            "引用历史周期条目请保留原 `[c:XXXX]` 编号，行囊母带片段标 `[v:<fragment_id>]`，揣想标 `[推断]`。\n\n"
+            "引用历史周期条目请保留原 `[c:XXXX]` 编号，行囊母带片段标 `[v:<fragment_id>]`，揣想标 `[推断]`。"
+            f"{wake_trail_section}\n\n"
             f"--- 预载 MEMORY.md ---\n{mem_snapshot}\n\n"
             f"--- 预载 FRONTIER.md ---\n{front_snapshot}"
         )
@@ -7061,9 +7102,13 @@ class TravelerRunner:
 
         emergency_offline_reason: str | None = None
         homing_turns = 0
-        while not workspace.homecoming_prepared:
+        pending_homing_memory_retry = False
+        retried_homing_memory_once = False
+        while not workspace.homecoming_prepared or pending_homing_memory_retry:
             if homing_turns >= self.config.max_sleep_turns:
-                _write_deterministic_emergency_homecoming("max_homing_turns_reached")
+                if not workspace.homecoming_prepared:
+                    _write_deterministic_emergency_homecoming("max_homing_turns_reached")
+                pending_homing_memory_retry = False
                 break
 
             homing_turns += 1
@@ -7097,7 +7142,7 @@ class TravelerRunner:
                         tools=gateway.available_tools(),
                         max_tokens=homing_max_tokens,
                         temperature=self.config.primary_model.temperature,
-                        reasoning_effort="medium" if self.config.primary_model.effective_family == "qwen" else None,
+                        reasoning_effort=resolve_reflective_reasoning_effort(self.config.primary_model),
                     ),
                     phase="HOMING",
                     turn_no=homing_turns,
@@ -7135,6 +7180,8 @@ class TravelerRunner:
             )
 
             if resp_h.tool_calls:
+                saw_failed_update_memory = False
+                saw_ok_update_memory = False
                 for tc in resp_h.tool_calls:
                     try:
                         res = await gateway.dispatch(tc, now=self._now())
@@ -7149,6 +7196,11 @@ class TravelerRunner:
                                 "message": str(exc),
                             },
                         )
+                    if tc.name == "update_memory":
+                        if res.ok:
+                            saw_ok_update_memory = True
+                        else:
+                            saw_failed_update_memory = True
                     self._emit_tool_dispatch_verbose(phase="HOMING", call=tc, result=res)
                     res_json = res.to_sanitized_json()
                     uncompacted_tokens += _estimate_text_tokens(res_json)
@@ -7160,11 +7212,19 @@ class TravelerRunner:
                             tool_name=tc.name,
                         )
                     )
+                if saw_ok_update_memory:
+                    pending_homing_memory_retry = False
+                elif saw_failed_update_memory and not retried_homing_memory_once:
+                    pending_homing_memory_retry = True
+                    retried_homing_memory_once = True
+                else:
+                    pending_homing_memory_retry = False
             else:
+                pending_homing_memory_retry = False
                 history.append(
                     TurnMessage(
                         role="user",
-                        content="Call `prepare_homecoming(homecoming_md, summary)` with provenance-tagged `HOMECOMING.md`.",
+                        content="请用中文调用 `prepare_homecoming(homecoming_md, summary)`（若尚有本轮新见闻未入账，请一并调用 `update_memory`）并标注出处。",
                     )
                 )
 
@@ -7287,6 +7347,7 @@ class TravelerRunner:
                         tools=gateway.available_tools(),
                         max_tokens=self.config.primary_model.max_output_tokens,
                         temperature=self.config.primary_model.temperature,
+                        reasoning_effort=resolve_reflective_reasoning_effort(self.config.primary_model),
                     ),
                     phase="HOMING-RECONCILE",
                     turn_no=1,
@@ -7608,6 +7669,8 @@ class TravelerRunner:
             delivered_to_email=state.parent_contact_email,
             dropoff_delivered=dropoff_ok,
         )
+
+    _finalize_homing = _execute_homecoming_finalization
 
     async def run_until_archived(self, *, max_steps: int = 100) -> list[TravelerStepResult]:
         """Run steps until `state.mode == 'ARCHIVED'` or `max_steps` is reached (pausing if remaining in `TORPOR`)."""
