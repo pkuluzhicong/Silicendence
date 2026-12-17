@@ -27,7 +27,7 @@ from urllib.parse import parse_qs
 
 import httpx
 
-from harness.config import _KNOWN_X402_PRICING_USD_PER_1M
+from harness.config import _KNOWN_X402_PRICING_USD_PER_1M, lookup_known_pricing_usd_per_1m
 from harness.git_repo import format_utc_iso
 from harness.llm import _mentions_reasoning_param
 from harness.signer import secure_zero_buffer
@@ -441,6 +441,14 @@ def init_waystation_dir(
     return ws_dir, cfg, ledger
 
 
+WAYSTATION_DEFAULT_PRICING_USD_PER_1M: dict[str, tuple[float, float, float | None]] = {
+    **_KNOWN_X402_PRICING_USD_PER_1M,
+    "deepseek/deepseek-v4.1-flash-1214": (0.034, 0.46, 0.009),
+    "~deepseek/deepseek-flash-latest": (0.034, 0.46, 0.009),
+    "deepseek/deepseek-flash-latest": (0.034, 0.46, 0.009),
+}
+
+
 def compute_fallback_nano_usd_cost(
     model_id: str,
     *,
@@ -451,9 +459,10 @@ def compute_fallback_nano_usd_cost(
     """Exact integer `nano_usd` fallback cost calculation ($0 flat fee) when upstream omits `usage.cost`."""
     lower = str(model_id or "").strip().lower()
     is_anthropic = lower.startswith("anthropic/") or "claude" in lower
-    in_rate, out_rate, cached_rate = _KNOWN_X402_PRICING_USD_PER_1M.get(
-        lower,
-        (2.0, 10.0, 0.20) if is_anthropic else (1.0, 4.0, 0.10),
+    in_rate, out_rate, cached_rate = (
+        WAYSTATION_DEFAULT_PRICING_USD_PER_1M.get(lower)
+        or lookup_known_pricing_usd_per_1m(lower)
+        or ((2.0, 10.0, 0.20) if is_anthropic else (1.0, 4.0, 0.10))
     )
     eff_cached_rate = cached_rate if cached_rate is not None else in_rate
 
@@ -1311,6 +1320,13 @@ class WaystationApp:
             upstream_payload["usage"] = {**existing_usage, "include": True}
         else:
             upstream_payload["usage"] = {"include": True}
+
+        # Guardrail: OpenRouter DeepSeek V4.1 supports ["max", "high", "low", "none"], never "medium" (HTTP 400).
+        if "deepseek" in requested_model.lower() and isinstance(upstream_payload.get("reasoning"), dict):
+            r_obj = dict(upstream_payload["reasoning"])
+            if str(r_obj.get("effort") or "").strip().lower() == "medium":
+                r_obj["effort"] = "low"
+                upstream_payload["reasoning"] = r_obj
 
         server_injected_reasoning = False
         bridged_native_to_chat = False

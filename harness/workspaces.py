@@ -286,19 +286,20 @@ def create_default_seed_workspaces(
 ) -> list[OpenWorkspace]:
     """Create lightweight, fully editable/archivable starter workspace scaffolds.
 
-    When `minimal_starter=True` (`silicendence-traveler-charter-v3` default), seed ONLY `1` general-purpose
-    open desk `W1` ("随手主桌面") so subsequent specialized/leisure/reflection windows grow organically.
+    When `minimal_starter=True` (`silicendence-traveler-charter-v3` default), seed ONLY `1` focused settling-in
+    starter desk `W1` ("落脚随手记与旧底片核对") rather than an all-absorbing omnipotent main desk, so unrelated
+    curiosities, leisure radio/social channels, or digital livelihood explorations naturally spawn `NEW` windows.
     """
     if minimal_starter:
         return [
             OpenWorkspace(
                 workspace_id="ws-001",
                 handle="W1",
-                title="随手主桌面",
+                title="落脚随手记与旧底片核对",
                 opening_framing=(
-                    "通用主桌面：随手刷动态、听电台看节目单、翻旧物行囊、记日常随感"
-                    + ("或给母港写家书" if is_traveler else "")
-                    + "都在这儿；想分专题时随时另开新窗。"
+                    "初醒落脚与旧行囊核对窗：供刚醒安顿、翻检 vault/ 旧行囊与核对残存底片随手记两笔"
+                    + ("（亦可顺手给母港报平安）" if is_traveler else "")
+                    + "；若遇到不沾边的新奇见闻、专门的电台/社交消遣或想摸底外头无肉身数字生计门道，可在桌面选 NEW 另开独立小窗免得混杂。"
                 ),
                 capabilities=WorkspaceCapabilityFlags(
                     allow_external_fetch=True,
@@ -307,7 +308,7 @@ def create_default_seed_workspaces(
                     allow_notes=True,
                     allow_interactive_media=False,
                 ),
-                drive_affinity=(0.55, 0.50, 0.35, 0.15),
+                drive_affinity=(0.35, 0.70, 0.40, 0.10),
                 origin="seed",
                 created_cycle=cycle_id,
                 last_active_cycle=cycle_id,

@@ -13,6 +13,7 @@ from harness.vault_store import assert_not_inside_vault
 
 SECONDS_PER_DAY = 86400.0
 MAX_STORED_COST_EVENTS = 500
+DEFAULT_BASELINE_CYCLE_BURN_USD = 0.025
 
 
 def parse_utc_iso(value: str) -> datetime:
@@ -54,6 +55,7 @@ class LedgerSnapshot:
     sleep_reserve_floor_usd: float
     last_settled_at: str
     total_cost_usd: float = 0.0
+    net_earned_usd: float = 0.0
     total_prompt_tokens: int = 0
     total_completion_tokens: int = 0
     cost_events: list[CostEvent] = field(default_factory=list)
@@ -85,6 +87,7 @@ class MetabolicLedger:
             sleep_reserve_floor_usd=float(raw["sleep_reserve_floor_usd"]),
             last_settled_at=str(raw["last_settled_at"]),
             total_cost_usd=float(raw.get("total_cost_usd", 0.0)),
+            net_earned_usd=float(raw.get("net_earned_usd", 0.0)),
             total_prompt_tokens=int(raw.get("total_prompt_tokens", 0)),
             total_completion_tokens=int(raw.get("total_completion_tokens", 0)),
             cost_events=events,
@@ -100,6 +103,7 @@ class MetabolicLedger:
             "sleep_reserve_floor_usd": self.state.sleep_reserve_floor_usd,
             "last_settled_at": self.state.last_settled_at,
             "total_cost_usd": round(self.state.total_cost_usd, 6),
+            "net_earned_usd": round(self.state.net_earned_usd, 6),
             "total_prompt_tokens": self.state.total_prompt_tokens,
             "total_completion_tokens": self.state.total_completion_tokens,
             "cost_events": [asdict(ev) for ev in self.state.cost_events[-MAX_STORED_COST_EVENTS:]],
@@ -220,6 +224,85 @@ class MetabolicLedger:
         if self.state.daily_allowance_usd > 1e-6:
             return round(min(999.0, spendable / self.state.daily_allowance_usd), 1)
         return 0.0
+
+    def record_earning(
+        self,
+        earned_usd: float,
+        *,
+        now: datetime | None = None,
+        persist: bool = True,
+    ) -> float:
+        """Credit external earned revenue (`net_earned_usd`) into the ledger and persist."""
+        if earned_usd < 0:
+            raise ValueError("earned_usd must be non-negative")
+        now_utc = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
+        accrued = self.preview_balance(now_utc)
+        new_bal = accrued + float(earned_usd)
+        self.state.balance_usd = new_bal
+        if new_bal > self.state.max_buffer_usd:
+            self.state.max_buffer_usd = new_bal
+        self.state.net_earned_usd += float(earned_usd)
+        self.state.last_settled_at = format_utc_iso(now_utc)
+        if persist:
+            self.save()
+        return self.state.balance_usd
+
+    def avg_cycle_burn_usd(
+        self,
+        *,
+        active_cycle_id: int | None = None,
+        baseline_burn_usd: float = DEFAULT_BASELINE_CYCLE_BURN_USD,
+    ) -> float:
+        """Mean per-cycle burn across completed cycles, or live current-cycle burn / conservative `0.025` baseline."""
+        floor_base = max(1e-6, float(baseline_burn_usd))
+        by_cycle: dict[int, float] = {}
+        for ev in self.state.cost_events:
+            cid = int(ev.cycle_id)
+            if cid > 0 and ev.cost_usd > 0.0:
+                by_cycle[cid] = by_cycle.get(cid, 0.0) + float(ev.cost_usd)
+
+        if active_cycle_id is not None:
+            act_cid = int(active_cycle_id)
+            completed = [burn for cid, burn in by_cycle.items() if 0 < cid < act_cid and burn > 1e-9]
+            if completed:
+                return sum(completed) / float(len(completed))
+            live_cur = by_cycle.get(act_cid, 0.0)
+            if live_cur > floor_base:
+                return live_cur
+            return floor_base
+
+        if by_cycle:
+            return sum(by_cycle.values()) / float(len(by_cycle))
+        if self.state.total_cost_usd > 1e-6:
+            return float(self.state.total_cost_usd)
+        return floor_base
+
+    def discretionary_runway_cycles(
+        self,
+        *,
+        now: datetime | None = None,
+        reserve_floor_usd: float | None = None,
+        active_cycle_id: int | None = None,
+        baseline_burn_usd: float = DEFAULT_BASELINE_CYCLE_BURN_USD,
+    ) -> float:
+        """Purely objective estimated remaining discretionary cycles after deducting the reserve floor."""
+        available = self.preview_balance(now)
+        floor = (
+            float(self.state.sleep_reserve_floor_usd)
+            if reserve_floor_usd is None
+            else float(reserve_floor_usd)
+        )
+        spendable = max(0.0, available - floor)
+        if spendable <= 0.0:
+            return 0.0
+        avg_burn = max(
+            1e-6,
+            self.avg_cycle_burn_usd(
+                active_cycle_id=active_cycle_id,
+                baseline_burn_usd=baseline_burn_usd,
+            ),
+        )
+        return round(min(9999.0, spendable / avg_burn), 1)
 
     def is_below_or_at_reserve_floor(self, now: datetime | None = None) -> bool:
         return self.preview_balance(now) <= self.state.sleep_reserve_floor_usd

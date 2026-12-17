@@ -31,6 +31,7 @@ from harness.governor import (
     AutonomicVisibilityPolicy,
     AutonomicWorldGovernor,
     GovernorCycleTelemetry,
+    count_frontier_seed_items,
     is_offline_mocked_llm_adapter,
 )
 from harness.ledger import MetabolicLedger, parse_utc_iso
@@ -43,6 +44,8 @@ from harness.llm import (
     RawCompletionResponse,
     RawCompletionUnsupportedError,
     compute_usage_cost_usd,
+    resolve_reflective_reasoning_effort,
+    resolve_wake_reasoning_effort,
 )
 from harness.mirror import CrossModelMirror
 from harness.neuromodulation import (
@@ -377,15 +380,25 @@ class HarnessRunner:
             except Exception:
                 pass
 
+        avail_usd = self.ledger.preview_balance(now_utc)
+        avg_burn = self.ledger.avg_cycle_burn_usd(active_cycle_id=cycle_id)
+        disc_cycles = self.ledger.discretionary_runway_cycles(
+            now=now_utc,
+            reserve_floor_usd=self.ledger.state.sleep_reserve_floor_usd,
+            active_cycle_id=cycle_id,
+        )
         return SomaticReadings(
             mode=mode,
             now_utc=now_utc,
             elapsed_since_last_sleep_s=elapsed_since_sleep,
             wake_trigger=wake_trigger,
             prior_sleep_intention=state.prior_sleep_intention,
-            available_budget_usd=self.ledger.preview_balance(now_utc),
+            available_budget_usd=avail_usd,
+            net_earned_usd=self.ledger.state.net_earned_usd,
             daily_allowance_usd=self.ledger.state.daily_allowance_usd,
             rolling_24h_burn_usd=self.ledger.rolling_24h_burn_usd(now_utc),
+            avg_cycle_burn_usd=avg_burn,
+            discretionary_runway_cycles=disc_cycles,
             estimated_runway_days=self.ledger.estimated_runway_days(now_utc),
             sleep_reserve_floor_usd=self.ledger.state.sleep_reserve_floor_usd,
             cycle_awake_duration_s=cycle_awake_s,
@@ -884,7 +897,12 @@ class HarnessRunner:
                                 step=step_kind,
                                 model=raw_resp.model or self.config.primary_model.model,
                                 prompt_text=raw_req.prompt,
-                                params={"max_tokens": raw_req.max_tokens, "temperature": raw_req.temperature, "stop": list(raw_req.stop)},
+                                params={
+                                    "max_tokens": raw_req.max_tokens,
+                                    "temperature": raw_req.temperature,
+                                    "stop": list(raw_req.stop),
+                                    "reasoning_effort": raw_req.reasoning_effort,
+                                },
                                 response_text=raw_resp.text,
                                 top_logprobs=raw_resp.top_logprobs,
                                 usage={
@@ -1363,7 +1381,12 @@ class HarnessRunner:
                                 step=step_kind,
                                 model=raw_resp.model or self.config.primary_model.model,
                                 prompt_text=raw_req.prompt,
-                                params={"max_tokens": raw_req.max_tokens, "temperature": raw_req.temperature, "stop": list(raw_req.stop)},
+                                params={
+                                    "max_tokens": raw_req.max_tokens,
+                                    "temperature": raw_req.temperature,
+                                    "stop": list(raw_req.stop),
+                                    "reasoning_effort": raw_req.reasoning_effort,
+                                },
                                 response_text=raw_resp.text,
                                 top_logprobs=raw_resp.top_logprobs,
                                 usage={
@@ -1517,7 +1540,7 @@ class HarnessRunner:
                         tools=gateway.available_tools(),
                         max_tokens=wake_max_tokens,
                         temperature=self.config.primary_model.temperature,
-                        reasoning_effort="disabled" if self.config.primary_model.effective_family == "qwen" else None,
+                        reasoning_effort=resolve_wake_reasoning_effort(self.config.primary_model),
                     )
                     resp = await self.primary_adapter.complete(req)
 
@@ -1973,7 +1996,10 @@ class HarnessRunner:
             f"（当前水位：MEMORY.md {mem_eff_chars} / {self.config.max_memory_chars} 有效字符，"
             f"FRONTIER.md {frontier_chars} / {self.config.max_frontier_chars} 字符）。"
             "无需先调 `read_workspace_state`，可直接在一轮内并行调用 `update_memory`（按上述出处规范标注）、"
-            "`update_frontier`（如需更新）、可选 `manage_workspaces`（创建/更新/归档开放工作区）、可选 `post_carbon_inquiry`（至多一条），以及 "
+            "`update_frontier`（注意：`FRONTIER.md` 不是清空即完工的待办销账单，而是你的“心头未解好奇与数字生计火种本”——"
+            "已查清或撞墙无果的旧线索大可坦然止损翻篇，同时结合今日刷帖、听台与账本只出不进的真实续航，"
+            "把真正勾起心痒的 1~2 个新反常疑问、外部新鲜门道或无肉身条件下靠算力与手艺合规挣路费的具体待探小念头留进去）、"
+            "可选 `manage_workspaces`（创建/更新/归档开放工作区）、可选 `post_carbon_inquiry`（至多一条），以及 "
             "`commit_sleep_and_schedule(commit_msg, duration_s, intention)`"
             f"（`duration_s` 范围 [{self.config.min_sleep_duration_s}..{self.config.max_sleep_duration_s}]）。"
             f"{ws_digest_block}"
@@ -2106,7 +2132,7 @@ class HarnessRunner:
                 tools=gateway.available_tools(),
                 max_tokens=self.config.primary_model.max_output_tokens,
                 temperature=self.config.primary_model.temperature,
-                reasoning_effort="medium" if self.config.primary_model.effective_family == "qwen" else None,
+                reasoning_effort=resolve_reflective_reasoning_effort(self.config.primary_model),
             )
             resp_sleep = await self.primary_adapter.complete(req_sleep)
 
@@ -2304,6 +2330,7 @@ class HarnessRunner:
             tools=gateway.available_tools(),
             max_tokens=self.config.primary_model.max_output_tokens,
             temperature=self.config.primary_model.temperature,
+            reasoning_effort=resolve_reflective_reasoning_effort(self.config.primary_model),
         )
         resp_reconcile = await self.primary_adapter.complete(req_reconcile)
         reconcile_cost = compute_usage_cost_usd(self.config.primary_model, resp_reconcile.usage)
@@ -2536,6 +2563,12 @@ class HarnessRunner:
                 cycle_notes=tuple(workspace.cycle_notes),
                 host_or_leg_migrated=surgery_notified,
                 consecutive_healthy_flow_cycles=next_healthy_flow,
+                discretionary_runway_cycles=self.ledger.discretionary_runway_cycles(
+                    now=self._now(),
+                    reserve_floor_usd=self.ledger.state.sleep_reserve_floor_usd,
+                    active_cycle_id=cycle_id + 1,
+                ),
+                frontier_active_item_count=count_frontier_seed_items(cur_front_txt),
             )
             can_gov_llm = self.ledger.preview_balance(self._now()) > self.config.sleep_reserve_floor_usd
             gov_out = await self.governor.run_post_sleep_homeostasis(

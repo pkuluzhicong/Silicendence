@@ -211,7 +211,7 @@ async def test_reserved_executor_briefing_anti_spoofing_trusted_envelope_and_con
     assert default_cfg.harness_version == "0.2.0"
     assert default_cfg.bicameral_wake_mode is True
     assert default_cfg.executor_backend == "builtin"
-    assert default_cfg.principal_wake_max_tokens == 600
+    assert default_cfg.principal_wake_max_tokens == 640
     assert default_cfg.max_consecutive_idle_wake_ticks == 2
     assert default_cfg.max_cycle_note_chars == 360
     assert default_cfg.executor_max_turns_per_dispatch == 6

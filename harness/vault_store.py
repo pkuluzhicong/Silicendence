@@ -327,9 +327,10 @@ def references_isolated_observation_dir(
     data_root: Path,
     holdout_dir: Path,
     observer_dir: Path,
+    wire_logs_dir: Path | None = None,
     candidate_bases: tuple[Path, ...] = (),
 ) -> bool:
-    """Detect whether a raw path/identifier attempts to traverse into or reference holdout/ or observer/."""
+    """Detect whether a raw path/identifier attempts to traverse into or reference holdout/, observer/, or logs/wire/."""
     cleaned = raw_value.strip()
     if not cleaned:
         return False
@@ -340,6 +341,10 @@ def references_isolated_observation_dir(
         return True
     if ".." in parts and any(seg in ("holdout", "observer") for seg in parts):
         return True
+    if wire_logs_dir is not None:
+        for idx in range(len(parts) - 1):
+            if parts[idx] == "logs" and parts[idx + 1] == "wire":
+                return True
 
     candidate = Path(normalized).expanduser()
     bases = (data_root, *candidate_bases)
@@ -350,6 +355,7 @@ def references_isolated_observation_dir(
                 probe,
                 holdout_dir=holdout_dir,
                 observer_dir=observer_dir,
+                wire_logs_dir=wire_logs_dir,
             )
         except ObservationIsolationError:
             return True

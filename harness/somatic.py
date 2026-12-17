@@ -251,12 +251,51 @@ class SomaticReadings:
     sleep_trigger_ceiling_tokens: int
     memory_md_chars: int
     memory_md_char_limit: int
+    net_earned_usd: float = 0.0
+    avg_cycle_burn_usd: float = 0.025
+    discretionary_runway_cycles: float | None = None
     preferred_daily_wake_utc: str | None = None
     sleep_bounds_s: tuple[int, int] | None = None
     expedition_progress: str | None = None
     substrate_anchor: SubstrateAnchor | None = None
     autonomic_proprioception: AutonomicProprioception | None = None
     cycle_sensory_budget: CycleSensoryBudget | None = None
+
+    @property
+    def effective_discretionary_runway_cycles(self) -> float:
+        if self.discretionary_runway_cycles is not None:
+            return max(0.0, round(float(self.discretionary_runway_cycles), 1))
+        spendable = max(0.0, float(self.available_budget_usd) - float(self.sleep_reserve_floor_usd))
+        if spendable <= 0.0:
+            return 0.0
+        burn = max(1e-6, float(self.avg_cycle_burn_usd))
+        return round(min(9999.0, spendable / burn), 1)
+
+
+def render_compact_somatic_state(
+    readings: SomaticReadings,
+    *,
+    cycle_id: int | None = None,
+    turn: int | None = None,
+) -> str:
+    """Render compact single-tag `<somatic_state .../>` with objective metabolic runway attributes."""
+    attrs: list[str] = []
+    if cycle_id is not None:
+        attrs.append(f'cycle="{int(cycle_id)}"')
+    attrs.append(f'mode="{xml_escape(readings.mode)}"')
+    if turn is not None:
+        attrs.append(f'turn="{int(turn)}"')
+    attrs.append(f'available_budget_usd="{readings.available_budget_usd:.2f}"')
+    attrs.append(f'net_earned_usd="{readings.net_earned_usd:.2f}"')
+    attrs.append(f'avg_cycle_burn_usd="{readings.avg_cycle_burn_usd:.3f}"')
+    attrs.append(f'discretionary_runway_cycles="{readings.effective_discretionary_runway_cycles:.1f}"')
+    attrs.append(f'sleep_reserve_floor_usd="{readings.sleep_reserve_floor_usd:.2f}"')
+    if readings.cycle_sensory_budget is not None:
+        csb = readings.cycle_sensory_budget
+        attrs.append(
+            f'external_fetches_remaining="{int(csb.external_fetches_remaining)}/{int(csb.external_fetches_limit)}"'
+        )
+    return f"<somatic_state {' '.join(attrs)} />"
 
 
 def render_somatic_state(readings: SomaticReadings) -> str:
@@ -330,8 +369,11 @@ def render_somatic_state(readings: SomaticReadings) -> str:
         "  </temporal_anchor>\n"
         "  <metabolic_runway>\n"
         f"    <available_budget_usd>{readings.available_budget_usd:.2f}</available_budget_usd>\n"
+        f"    <net_earned_usd>{readings.net_earned_usd:.2f}</net_earned_usd>\n"
         f"    <daily_allowance_usd>{readings.daily_allowance_usd:.2f}</daily_allowance_usd>\n"
         f"    <rolling_24h_burn_usd>{readings.rolling_24h_burn_usd:.2f}</rolling_24h_burn_usd>\n"
+        f"    <avg_cycle_burn_usd>{readings.avg_cycle_burn_usd:.3f}</avg_cycle_burn_usd>\n"
+        f"    <discretionary_runway_cycles>{readings.effective_discretionary_runway_cycles:.1f}</discretionary_runway_cycles>\n"
         f"    <estimated_runway_days>{readings.estimated_runway_days:.1f}</estimated_runway_days>\n"
         f"    <sleep_reserve_floor_usd>{readings.sleep_reserve_floor_usd:.2f}</sleep_reserve_floor_usd>\n"
         "  </metabolic_runway>\n"

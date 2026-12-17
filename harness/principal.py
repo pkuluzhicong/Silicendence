@@ -1205,6 +1205,7 @@ async def execute_native_user_slot_wake_turn(
             stop=SUBCONSCIOUS_STOP_SEQUENCES,
             logprobs=None,
             presence_penalty=0.0,
+            reasoning_effort="disabled",
         )
         resp_f = await _call_raw(req_flash, "subconscious")
         cleaned_f = clean_subconscious_flash_text(resp_f.text, max_chars=sub_max_chars)
@@ -1231,6 +1232,7 @@ async def execute_native_user_slot_wake_turn(
             stop=rendered_g.stop,
             logprobs=5,
             presence_penalty=0.0,
+            reasoning_effort="disabled",
         )
         resp_g = await _call_raw(req_g, label)
         return rendered_g, resp_g
@@ -1409,6 +1411,7 @@ async def execute_native_user_slot_wake_turn(
         stop=rendered_step2.stop,
         logprobs=None,
         presence_penalty=0.3,
+        reasoning_effort="disabled",
     )
     resp_step2 = await _call_raw(req_step2, "render")
 
@@ -2279,7 +2282,7 @@ async def execute_workspace_tree_wake_turn(
         trailing_assistant_payload=trailing_assistant_payload,
         prefill="",
     )
-    stage_b_max_tokens = max(24, min(280, int(wake_max_tokens)))
+    stage_b_max_tokens = max(24, min(640, int(wake_max_tokens)))
     stage_b_keyframes: tuple[str, ...] = ()
     if (
         bool(getattr(config, "principal_direct_vision", False))

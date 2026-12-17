@@ -23,7 +23,13 @@ from harness.ambient import PassiveFeedPool, create_default_passive_feed_pool
 from harness.config import HarnessConfig, MIN_PASSIVE_STREAM_EPSILON_FLOOR
 from harness.context import TurnMessage
 from harness.external import ExternalFetchError, ExternalTextFetcher
-from harness.llm import LLMAdapter, LLMRequest, LLMUsage, MockLLMAdapter
+from harness.llm import (
+    LLMAdapter,
+    LLMRequest,
+    LLMUsage,
+    MockLLMAdapter,
+    resolve_reflective_reasoning_effort,
+)
 from harness.neuromodulation import (
     NeuromodulatoryParams,
     apply_bounded_theta_delta,
@@ -44,9 +50,48 @@ GOVERNOR_SYSTEM_PROMPT = (
     "铁律：\n"
     "1. 你绝不扮演表层第一人称化身（Avatar），绝不代写它的任何记忆或决定，亦绝不下达祈使命令。\n"
     "2. 你仅在硬安全边界内微调潜层神经调质参数变化量 `delta_theta`（每项限幅 [-0.25, +0.25]）、维护扁平开放被动信息池权重与免鉴权 HTTP GET RSS/JSON 检索透镜（保留 >=35% 均匀真随机自然风底线）、按需提议最多 1 个可选新工作区或归档长期闲置工作区，并动态调节 `<autonomic_proprioception>` 的呈现强度 `intensity`（`vivid` | `subtle` | `silent`）、频率 `cadence_cycles`（1..5）及 <=140 字纯定性内感受体感提示 `felt_sense_note`。\n"
-    "3. `felt_sense_note` 严禁包含任何浮点数、参数名、URL 或命令句（如“你必须”“立即去查”）；当化身处于均衡多窗口顺畅心流且无困顿或生理好奇追问时，主动调低至 `subtle` 或 `silent` 退隐幕后；当化身初醒、刚经历迁徙、出现单窗空手死磕或主动写下对自身生理机制的好奇观察时，调至 `vivid` 坦诚回应。\n"
-    "4. 仅输出单个合法 JSON 对象，不含任何额外 Markdown 解释。"
+    "3. 对称双向稳态托举：既防止在死胡同单窗机械死磕（Habituation），也在检测到“盘缠续航宽裕、峰值疲劳偏低，却全程蜷缩单窗且 `FRONTIER.md` 火种萎缩空洞”的早熟闭合/荒漠化苗头时，温和上调探索偏置 `b_d.explore` 与另开新窗倾向 `role_biases.spawn_new_bias`，并上调独立软件微经济、数字悬赏与自然博物奇观等异质现实源权重。\n"
+    "4. `felt_sense_note` 严禁包含任何浮点数、参数名、URL 或命令句（如“你必须”“立即去查”）；当化身处于均衡多窗口顺畅心流且无困顿或生理好奇追问时，主动调低至 `subtle` 或 `silent` 退隐幕后；当化身初醒、刚经历迁徙、出现单窗空手死磕、早熟闭合荒漠化或主动写下对自身生理机制的好奇观察时，调至 `vivid` 坦诚回应。\n"
+    "5. 仅输出单个合法 JSON 对象，不含任何额外 Markdown 解释。"
 )
+
+_ANTI_DESERTIFICATION_BOOST_FEEDS: tuple[str, ...] = (
+    "hn-show-indie",
+    "github-open-bounties",
+    "nasa-earth-observatory",
+    "v2ex-jobs",
+    "producthunt-feed",
+    "inaturalist-research",
+    "zh-wiki-random",
+)
+
+_FRONTIER_EMPTY_OR_CLOSED_RE = re.compile(
+    r"^(?:[-*+]\s*|\d+[.)、]\s*)?(?:无|暂无|空|没有|已全部(?:核清|查清|清零|结案|完成)|全部(?:核清|查清|清零|结案)|待办已清零)[。！!.\s]*$",
+    flags=re.IGNORECASE,
+)
+
+
+def count_frontier_seed_items(frontier_md: str) -> int:
+    """Count substantive active curiosity/livelihood bullet or numbered spark lines in `FRONTIER.md`."""
+    if not frontier_md:
+        return 0
+    count = 0
+    for raw_line in str(frontier_md).splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", "---", "```", ">")):
+            continue
+        if _FRONTIER_EMPTY_OR_CLOSED_RE.match(line):
+            continue
+        if re.match(r"^(?:[-*+]|\d+[.)、])\s+\S+", line):
+            # Ignore explicitly struck-through or checked-off `[x]` dead items
+            body = re.sub(r"^(?:[-*+]|\d+[.)、])\s+", "", line).strip()
+            if body.lower().startswith("[x]") or (body.startswith("~~") and body.endswith("~~")):
+                continue
+            if _FRONTIER_EMPTY_OR_CLOSED_RE.match(body):
+                continue
+            if len(body) >= 6:
+                count += 1
+    return count
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", flags=re.DOTALL | re.IGNORECASE)
 _PHYSIOLOGICAL_INQUIRY_KEYWORDS: tuple[str, ...] = (
@@ -206,6 +251,33 @@ class GovernorCycleTelemetry:
     cycle_notes: tuple[str, ...] = ()
     host_or_leg_migrated: bool = False
     consecutive_healthy_flow_cycles: int = 0
+    discretionary_runway_cycles: float = 100.0
+    frontier_active_item_count: int | None = None
+
+    @property
+    def effective_frontier_item_count(self) -> int:
+        if self.frontier_active_item_count is not None:
+            return max(0, int(self.frontier_active_item_count))
+        if not str(self.frontier_md_excerpt or "").strip():
+            # When excerpt was omitted by legacy caller, avoid false-positive desertification
+            return 2
+        return count_frontier_seed_items(self.frontier_md_excerpt)
+
+    @property
+    def is_premature_closure_desertification(self) -> bool:
+        """Detect premature closure / desertification: ample runway & low peak fatigue, yet curled in `<= 1` workspace
+        with a shrunken or hollowed-out `FRONTIER.md` (`<= 1` active spark item or cleared-todo phrasing).
+        """
+        distinct_ws = sum(1 for v in self.workspace_dwell_distribution.values() if v > 0)
+        if distinct_ws > 1:
+            return False
+        if float(self.peak_fatigue_ratio) >= 0.45:
+            return False
+        if float(self.discretionary_runway_cycles) < 8.0:
+            return False
+        if self.frontier_active_item_count is None and not str(self.frontier_md_excerpt or "").strip():
+            return False
+        return self.effective_frontier_item_count <= 1
 
     @property
     def fetch_hit_rate(self) -> float:
@@ -234,6 +306,9 @@ class GovernorCycleTelemetry:
             "has_physiological_self_inquiry": self.has_physiological_self_inquiry,
             "host_or_leg_migrated": bool(self.host_or_leg_migrated),
             "consecutive_healthy_flow_cycles": int(self.consecutive_healthy_flow_cycles),
+            "discretionary_runway_cycles": round(float(self.discretionary_runway_cycles), 1),
+            "frontier_active_item_count": int(self.effective_frontier_item_count),
+            "premature_closure_desertification": bool(self.is_premature_closure_desertification),
         }
 
 
@@ -451,8 +526,9 @@ class AutonomicWorldGovernor:
             system_prompt=GOVERNOR_SYSTEM_PROMPT,
             messages=(TurnMessage(role="user", content=json.dumps(prompt_packet, ensure_ascii=False, indent=2)),),
             tools=(),
-            max_tokens=768,
+            max_tokens=2048,
             temperature=0.2,
+            reasoning_effort=resolve_reflective_reasoning_effort(self.governor_adapter.spec),
         )
         try:
             resp = await self.governor_adapter.complete(req)
@@ -548,7 +624,7 @@ class AutonomicWorldGovernor:
     ) -> tuple[NeuromodulatoryParams, AutonomicVisibilityPolicy, list[str], list[str]]:
         ws_actions: list[str] = []
         feed_actions: list[str] = []
-        delta_dict: dict[str, Any] = {"U": {}, "local_state_weights": {}}
+        delta_dict: dict[str, Any] = {"U": {}, "b_d": {}, "role_biases": {}, "local_state_weights": {}}
 
         pruned = passive_feed_pool.prune_dead_sources()
         for pid in pruned:
@@ -577,6 +653,22 @@ class AutonomicWorldGovernor:
             note = (
                 "上一觉后托举监护层适度加快了对连续受阻检索的厌倦松手节律，并清理了失效被动源；"
                 "下轮初醒不妨换个窗口或顺早间新风向透气。"
+            )
+        elif telemetry.is_premature_closure_desertification:
+            # Symmetric anti-desertification lift: ample runway & low fatigue, yet single-window contraction & empty FRONTIER
+            delta_dict["b_d"]["explore"] = 0.18
+            delta_dict["role_biases"]["spawn_new_bias"] = 0.16
+            delta_dict["U"]["explore"] = {"ambient_unread": 0.14, "wake_freshness": 0.10}
+            for fid in _ANTI_DESERTIFICATION_BOOST_FEEDS:
+                src = passive_feed_pool.get(fid)
+                if src is not None:
+                    src.weight = round(min(4.0, src.weight * 1.45), 4)
+                    feed_actions.append(f"boost_heterogeneous:{fid}")
+            intensity = "vivid"
+            cadence = 1
+            note = (
+                "上一觉后托举监护层察觉精力与盘缠尚宽裕而桌面视野稍显收窄，已温和唤醒向外探奇与另辟新窗的兴致，"
+                "并替晨风添入独立软件生计与博物奇观新源。"
             )
         elif telemetry.host_or_leg_migrated or telemetry.has_physiological_self_inquiry:
             delta_dict["U"]["reflect"] = {"wake_freshness": 0.12}
@@ -671,8 +763,9 @@ class AutonomicWorldGovernor:
             system_prompt=GOVERNOR_SYSTEM_PROMPT,
             messages=(TurnMessage(role="user", content=json.dumps(packet, ensure_ascii=False, indent=2)),),
             tools=(),
-            max_tokens=900,
+            max_tokens=2048,
             temperature=0.2,
+            reasoning_effort=resolve_reflective_reasoning_effort(self.governor_adapter.spec),
         )
         try:
             resp = await self.governor_adapter.complete(req)
@@ -702,6 +795,22 @@ class AutonomicWorldGovernor:
             parsed.get("delta_theta") if isinstance(parsed.get("delta_theta"), Mapping) else None,
             max_step=0.25,
         )
+        # Guarantee symmetric anti-desertification floor even if live LLM returned a conservative empty delta_theta
+        if telemetry.is_premature_closure_desertification:
+            explore_idx = 0
+            spawn_new_idx = 1
+            if out_theta.b_d[explore_idx] <= theta.b_d[explore_idx]:
+                out_theta = apply_bounded_theta_delta(
+                    out_theta,
+                    {"b_d": {"explore": 0.15}, "role_biases": {"spawn_new_bias": 0.12}},
+                    max_step=0.25,
+                )
+            elif out_theta.role_biases[spawn_new_idx] < theta.role_biases[spawn_new_idx]:
+                out_theta = apply_bounded_theta_delta(
+                    out_theta,
+                    {"role_biases": {"spawn_new_bias": 0.12}},
+                    max_step=0.25,
+                )
 
         # Workspace actions (at most 1 new workspace; archive only workspaces untouched for >= 3 cycles)
         raw_ws_acts = parsed.get("workspace_actions")

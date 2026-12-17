@@ -54,6 +54,10 @@ _DATA_IMAGE_URI_RE = re.compile(
     r"data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]{16,})",
     flags=re.IGNORECASE,
 )
+_DATA_AUDIO_URI_RE = re.compile(
+    r"data:(audio/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]{16,})",
+    flags=re.IGNORECASE,
+)
 _SECRET_TOKEN_RE = re.compile(
     r"(?:"
     r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}"
@@ -99,14 +103,16 @@ def summarize_image_ref(
     *,
     mime_type: str = "image/png",
 ) -> str:
-    """Convert raw image bytes, base64 payload, or data URI into a compact deterministic tag."""
+    """Convert raw image/audio bytes, base64 payload, or data URI into a compact `<IMAGE ...>` or `<AUDIO ...>` tag."""
     resolved_mime = str(mime_type or "image/png").strip() or "image/png"
     raw_bytes: bytes
     if isinstance(image_data, (bytes, bytearray)):
         raw_bytes = bytes(image_data)
     else:
         text = str(image_data or "").strip()
-        m = _DATA_IMAGE_URI_RE.match(text)
+        m_img = _DATA_IMAGE_URI_RE.match(text)
+        m_aud = _DATA_AUDIO_URI_RE.match(text) if m_img is None else None
+        m = m_img or m_aud
         if m:
             resolved_mime = m.group(1).strip().lower()
             b64_part = re.sub(r"\s+", "", m.group(2))
@@ -117,18 +123,35 @@ def summarize_image_ref(
         except Exception:
             raw_bytes = text.encode("utf-8", errors="replace")
     digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
-    return f"<IMAGE sha256={digest} bytes={len(raw_bytes)} mime={resolved_mime}>"
+    tag_name = "AUDIO" if resolved_mime.lower().startswith("audio/") else "IMAGE"
+    return f"<{tag_name} sha256={digest} bytes={len(raw_bytes)} mime={resolved_mime}>"
+
+
+def summarize_audio_ref(
+    audio_data: bytes | str,
+    *,
+    mime_type: str = "audio/wav",
+) -> str:
+    """Convert raw audio bytes, base64 payload, or `data:audio/...` URI into `<AUDIO sha256=... bytes=... mime=...>`."""
+    eff_mime = str(mime_type or "audio/wav").strip() or "audio/wav"
+    if not eff_mime.lower().startswith("audio/"):
+        eff_mime = "audio/wav"
+    return summarize_image_ref(audio_data, mime_type=eff_mime)
 
 
 def _scrub_string_for_wire(text: str) -> str:
-    """Replace inline base64 data URIs with `<IMAGE ...>` and scrub accidental bearer/API keys."""
+    """Replace inline base64 image/audio data URIs with `<IMAGE ...>` / `<AUDIO ...>` and scrub bearer/API keys."""
     if not text:
         return text
 
     def _repl_img(match: re.Match[str]) -> str:
         return summarize_image_ref(match.group(0), mime_type=match.group(1))
 
+    def _repl_aud(match: re.Match[str]) -> str:
+        return summarize_audio_ref(match.group(0), mime_type=match.group(1))
+
     out = _DATA_IMAGE_URI_RE.sub(_repl_img, text)
+    out = _DATA_AUDIO_URI_RE.sub(_repl_aud, out)
     out = _SECRET_TOKEN_RE.sub("<REDACTED_TOKEN>", out)
     return out
 
@@ -143,15 +166,16 @@ def scrub_wire_value(obj: Any, *, _depth: int = 0) -> Any:
         return summarize_image_ref(bytes(obj), mime_type="application/octet-stream")
     if isinstance(obj, Mapping):
         cleaned: dict[str, Any] = {}
-        # Special-case Pi RPC inline image dicts: {"type": "image", "data": "<b64>", "mimeType": "..."}
+        # Special-case Pi RPC inline image/audio dicts: {"type": "image"|"audio", "data": "<b64>", "mimeType": "..."}
         if (
-            str(obj.get("type") or "").strip().lower() == "image"
+            str(obj.get("type") or "").strip().lower() in ("image", "audio")
             and isinstance(obj.get("data"), str)
             and len(obj.get("data", "")) >= 16
         ):
+            default_mime = "audio/wav" if str(obj.get("type") or "").strip().lower() == "audio" else "image/png"
             return summarize_image_ref(
                 str(obj["data"]),
-                mime_type=str(obj.get("mimeType") or obj.get("mime_type") or "image/png"),
+                mime_type=str(obj.get("mimeType") or obj.get("mime_type") or default_mime),
             )
         # Special-case OpenAI image_url blocks: {"type": "image_url", "image_url": {"url": "data:image/..."}}
         if (
@@ -1005,9 +1029,12 @@ def _reconstruct_legacy_transcript_sections(
         desk_prefill = "[桌面选窗: "
         if flash_ev is not None:
             desk_prefill = f"[闪念] {flash_ev.get('flash', '')}\n[桌面选窗: "
+        homing_floor = charter.homing_reserve_floor_usd if charter else 0.50
+        disc_cyc = round(max(0.0, bal_start - homing_floor) / 0.025, 1)
         somatic_sample = (
             f"<somatic_state cycle=\"{cid}\" mode=\"WAKE\" turn=\"{focus_turn}\" balance_usd=\"{bal_start:.2f}\" "
-            f"homing_reserve_floor_usd=\"{(charter.homing_reserve_floor_usd if charter else 0.5):.2f}\" />"
+            f"net_earned_usd=\"0.00\" avg_cycle_burn_usd=\"0.025\" discretionary_runway_cycles=\"{disc_cyc:.1f}\" "
+            f"homing_reserve_floor_usd=\"{homing_floor:.2f}\" />"
         )
         desk_prompt = render_workspace_desk_hub_prompt(
             model_spec=cfg.primary_model,

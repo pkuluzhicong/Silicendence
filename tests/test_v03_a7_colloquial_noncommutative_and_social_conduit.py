@@ -128,7 +128,7 @@ def test_a7_colloquial_user_slot_v3_mirror_non_ascetic_and_tag_sanitization(
     # 1a. Traverse ALL P01..P08 and ALL 4 stances in v3: zero jargon in User-slot texts (`u_0`, `u_1`, `u_wake`, `u_enter`)
     w1_seed = create_default_seed_workspaces(is_traveler=True, minimal_starter=True)[0]
     u_enter_msg, a_enter_msg = w1_seed.opening_turn_pair()
-    assert u_enter_msg.content == "来，看看「随手主桌面」这边。"
+    assert u_enter_msg.content == "来，看看「落脚随手记与旧底片核对」这边。"
     assert "好，这边就绪" in a_enter_msg.content
 
     for proto_id in sorted(PROTOTYPE_COLLOQUIAL_AWAKENING_REACTIONS_V3):
@@ -232,7 +232,7 @@ async def test_a7_noncommutative_workspaces_stateful_drives_quotas_and_mail_cool
     # 2a. Verify v3 minimal 1-workspace starter (`W1`) vs legacy v2 4-workspace starter (`W1..W4`)
     v3_ws = create_default_seed_workspaces(is_traveler=True, minimal_starter=True)
     assert [w.handle for w in v3_ws] == ["W1"]
-    assert v3_ws[0].title == "随手主桌面"
+    assert v3_ws[0].title == "落脚随手记与旧底片核对"
     assert v3_ws[0].capabilities.allow_external_fetch is True
     assert v3_ws[0].capabilities.allow_vault_read is True
     assert v3_ws[0].capabilities.allow_mail_send is True
@@ -250,10 +250,11 @@ async def test_a7_noncommutative_workspaces_stateful_drives_quotas_and_mail_cool
     s_low_fatigue = compute_somatic_sensor_vector(wake_turn_idx=1, uncompacted_tokens=1500, sleep_trigger_ceiling_tokens=32000)
     cands = WorkspaceRegistry(is_traveler=True, minimal_starter=True).build_neuromod_candidates(cycle_id=1, is_traveler=True)
 
-    # High-yield closure significantly boosts `d_rest` and releases `d_explore` / `d_focus`
-    gate_closure = NeuromodulatoryGateNetwork(theta, drive_alpha=0.45)
-    d0 = gate_closure.forward(s_low_fatigue, cands).drives
-    gate_closure.record_step_outcome(
+    # High-fatigue / low-quota closure significantly boosts `d_rest` and releases `d_explore` / `d_focus`,
+    # whereas fresh early-morning closure (`fatigue < 0.45` & `quota_ratio >= 0.35`) lifts `d_explore` without sedating!
+    gate_fresh_closure = NeuromodulatoryGateNetwork(theta, drive_alpha=0.45)
+    d0 = gate_fresh_closure.forward(s_low_fatigue, cands).drives
+    gate_fresh_closure.record_step_outcome(
         StepDriveOutcome(
             activity="leisure",
             yield_score=0.92,
@@ -263,9 +264,25 @@ async def test_a7_noncommutative_workspaces_stateful_drives_quotas_and_mail_cool
         ),
         prev_sensors=s_low_fatigue,
     )
+    out_fresh_closure = gate_fresh_closure.forward(s_low_fatigue, cands)
+    assert out_fresh_closure.drives["explore"] > d0["explore"]
+    assert out_fresh_closure.drives["rest"] < d0["rest"] + 0.08
+
+    gate_closure = NeuromodulatoryGateNetwork(theta, drive_alpha=0.45)
+    d0_tired = gate_closure.forward(s_low_fatigue, cands).drives
+    gate_closure.record_step_outcome(
+        StepDriveOutcome(
+            activity="leisure",
+            yield_score=0.92,
+            satisfied_closure=True,
+            cognitive_fatigue=0.72,
+            sensory_quota_ratio=0.15,
+        ),
+        prev_sensors=s_low_fatigue,
+    )
     out_after_closure = gate_closure.forward(s_low_fatigue, cands)
-    assert out_after_closure.drives["rest"] > d0["rest"] + 0.15
-    assert out_after_closure.drives["explore"] < d0["explore"]
+    assert out_after_closure.drives["rest"] > d0_tired["rest"] + 0.15
+    assert out_after_closure.drives["explore"] < d0_tired["explore"]
 
     # Monotonous consecutive high-load verification at low fatigue & ample quota lifts `d_explore`
     gate_mono = NeuromodulatoryGateNetwork(theta, drive_alpha=0.45)
@@ -361,7 +378,7 @@ async def test_a7_noncommutative_workspaces_stateful_drives_quotas_and_mail_cool
                     usage=LLMUsage(prompt_tokens=300, completion_tokens=2),
                     model=ds_spec.model,
                 )
-            if "来，看看「随手主桌面」这边。" in p:
+            if "来，看看「落脚随手记与旧底片核对」这边。" in p:
                 branch_prompts["W1"].append(p)
                 return RawCompletionResponse(
                     text="帮我刷一下 V2EX 热门帖子看看大家在聊啥。",
@@ -447,7 +464,7 @@ async def test_a7_noncommutative_workspaces_stateful_drives_quotas_and_mail_cool
     w2_tail_12 = w2_p_12[cut_12_w2:]
     assert "\n<day_trace>\n" not in w2_p_12[:cut_12_w2]
     assert "<day_trace>\n" in w2_tail_12
-    assert "今日第1步 @ W1·随手主桌面" in w2_tail_12
+    assert "今日第1步 @ W1·落脚随手记与旧底片核对" in w2_tail_12
     assert "external_fetches_remaining: 4/5" in w2_tail_12
     assert w2_tail_12.index("<day_trace>\n") < w2_tail_12.index("<somatic_state>")
     assert "UNIQUE_W1_V2EX_RAW_BRIEFING_991" not in w2_p_12
