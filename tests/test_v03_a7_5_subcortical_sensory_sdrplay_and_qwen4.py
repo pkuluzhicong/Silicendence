@@ -749,3 +749,235 @@ def test_qwen4_chatml_bridge_prefix_lock_reasoning_and_sliding_window_vision() -
     assert isinstance(chat_payload["messages"][1]["content"], str)  # turn 1 image stripped!
     assert isinstance(chat_payload["messages"][3]["content"], list)  # latest turn 2 keeps thumbnail!
     assert chat_payload["messages"][3]["content"][1]["image_url"]["url"] == uri2
+
+
+# ---------------------------------------------------------------------------
+# Module 4: Wire-Level Transcript Logging, Redacted Export CLI, & Chinese HOMING Fix
+# ---------------------------------------------------------------------------
+
+
+def test_wire_log_records_all_five_kinds_summarizes_images_and_blocks_secrets(tmp_path: Path) -> None:
+    from harness.executor import assert_safe_executor_tool_call
+    from harness.vault_store import ObservationIsolationError
+    from harness.wire_log import WireTranscriptLogger, summarize_image_ref
+
+    paths = DataPaths.from_root(tmp_path / "wire_inst")
+    paths.instance_dir.mkdir(parents=True, exist_ok=True)
+    (paths.instance_dir / ".gitignore").write_text(".harness.pid\n", encoding="utf-8")
+
+    wl = WireTranscriptLogger(
+        paths.wire_logs_dir,
+        instance_dir=paths.instance_dir,
+        default_cycle_id=1,
+        waystation_chat_bridge=True,
+    )
+    png_bytes = _tiny_png_bytes(40, 120, 200)
+    b64_png = base64.b64encode(png_bytes).decode("ascii")
+    img_uri = f"data:image/png;base64,{b64_png}"
+
+    # 1. principal_wake_raw (with ChatML + translated_messages + secret scrubbing)
+    chatml = "<|im_start|>system\nSYS<|im_end|>\n<|im_start|>user\n早安<|im_end|>\n<|im_start|>assistant\n你好<|im_end|>\n<|im_start|>user\n[桌面选窗: "
+    wl.log_principal_wake_raw(
+        turn=1,
+        step="desk_select",
+        model="qwen/qwen4-35b-a3b",
+        prompt_text=chatml,
+        params={"Authorization": "Bearer super-secret-bridge-token-123456", "max_tokens": 6},
+        response_text="W1",
+        image_data_uris=[img_uri],
+    )
+    # 2. principal_chat
+    wl.log_principal_chat(
+        phase="SLEEP",
+        turn=1,
+        model="qwen/qwen4-35b-a3b",
+        system_prompt="SYS Bearer sk-or-v1-secret1234567890abcdef",
+        messages=[TurnMessage(role="user", content="整理日记", image_data_uris=(img_uri,))],
+        tool_names=["update_memory", "commit_sleep_and_schedule"],
+        response_text="好的",
+    )
+    # 3. executor_chat
+    wl.log_executor_chat(
+        workspace="W1",
+        dispatch=1,
+        step=1,
+        model="qwen/qwen4-35b-a3b",
+        system_prompt="EXEC",
+        messages=[TurnMessage(role="user", content="听听 95.8 MHz FM")],
+        tool_names=["tune_media"],
+        tool_calls=[{"id": "tc1", "name": "tune_media", "arguments": {"medium": "local_rf"}}],
+        tool_results=[{"tool_call_id": "tc1", "tool_name": "tune_media", "raw_chars": 120, "sanitized_receipt": "ok"}],
+    )
+    # 4. subcortical_pi_sensory
+    wl.log_subcortical_pi_sensory(
+        medium="local_rf",
+        provider="google-ai-ultra",
+        model="gemini-3.5-flash-lite",
+        frame_index=2,
+        total_frames=3,
+        prompt_text="【第 2 拍盲听揭晓】",
+        images=[{"type": "image", "data": b64_png, "mimeType": "image/png"}],
+        raw_response='平庸重复\n{"regime":"bored_flat","surprise":0.1,"resolution":0.9,"continue":false}',
+        projection_xml='<sensory_projection source="pi_subcortical_subsidy" medium="local_rf" frames="2/3">平庸重复</sensory_projection>',
+        regime="bored_flat",
+        early_stopped=True,
+    )
+    # 5. cross_model_mirror
+    wl.log_cross_model_mirror(
+        phase="SLEEP",
+        model="google/gemini-3.8-flash",
+        system_prompt="MIRROR",
+        messages=[TurnMessage(role="user", content="review")],
+        raw_response="---\nflags: []\n---\nClean.",
+        flags=[],
+    )
+
+    wire_file = wl.cycle_file(1)
+    assert wire_file.is_file()
+    assert (wire_file.stat().st_mode & 0o777) == 0o600
+    assert "logs/wire/" in (paths.instance_dir / ".gitignore").read_text(encoding="utf-8")
+
+    raw_text = wire_file.read_text(encoding="utf-8")
+    # Zero raw base64 blobs & zero secret tokens!
+    assert b64_png not in raw_text
+    assert "super-secret-bridge-token" not in raw_text
+    assert "sk-or-v1-secret1234567890abcdef" not in raw_text
+    assert summarize_image_ref(png_bytes, mime_type="image/png") in raw_text
+
+    records = [json.loads(ln) for ln in raw_text.splitlines() if ln.strip()]
+    assert [r["kind"] for r in records] == [
+        "principal_wake_raw",
+        "principal_chat",
+        "executor_chat",
+        "subcortical_pi_sensory",
+        "cross_model_mirror",
+    ]
+    assert isinstance(records[0]["translated_messages"], list) and len(records[0]["translated_messages"]) >= 2
+    assert records[0]["params"]["Authorization"] == "<REDACTED_TOKEN>"
+
+    # Physical isolation: LLM/Executor tools cannot target logs/wire/
+    with pytest.raises(ObservationIsolationError):
+        assert_safe_executor_tool_call(
+            paths,
+            ToolCallRecord(id="tc_bad", name="fetch_external_text", arguments={"url": f"file://{wire_file}"}),
+        )
+    with pytest.raises(ObservationIsolationError):
+        assert_safe_executor_tool_call(
+            paths,
+            ToolCallRecord(id="tc_bad2", name="read_note", arguments={"path": "instance/logs/wire/cycle-0001-wire.jsonl"}),
+        )
+
+
+def test_export_context_transcript_cli_wire_legacy_and_leak_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from harness.git_repo import initialize_data_dir
+    from harness.wire_log import (
+        TranscriptLeakError,
+        WireTranscriptLogger,
+        assert_zero_sensitive_leaks,
+        export_context_transcript,
+    )
+    from silicendence.cli import main as cli_main
+
+    # A. Direct logs/wire/ export + redaction + public FM/contract preservation
+    data_wire = tmp_path / "wire_traveler"
+    initialize_data_dir(DataPaths.from_root(data_wire), HarnessConfig(allow_same_model_family=True))
+    paths_w = DataPaths.from_root(data_wire)
+    wl = WireTranscriptLogger(paths_w.wire_logs_dir, instance_dir=paths_w.instance_dir, default_cycle_id=1)
+    png_bytes = _tiny_png_bytes(10, 90, 210)
+    wl.log_subcortical_pi_sensory(
+        medium="local_rf",
+        provider="google-ai-ultra",
+        model="gemini-3.5-flash-lite",
+        frame_index=2,
+        total_frames=3,
+        prompt_text=(
+            "FM 95.8 MHz Ruegen Radio; "
+            "contact alice@private-lab.example; "
+            "host 192.168.0.199 and 34.116.249.21; "
+            "wallet 0x111122223333444455556666777788889999aaaa; "
+            "safe_singleton 0x29fcB43b46531BcA003ddC8FCB67FFE91900C762; "
+            "tx 0x" + "ab" * 32 + "; "
+            "path /Users/alice/secret/file.txt"
+        ),
+        images=[{"type": "image", "data": base64.b64encode(png_bytes).decode("ascii"), "mimeType": "image/png"}],
+        raw_response="平直重复",
+        projection_xml='<sensory_projection source="pi_subcortical_subsidy" medium="local_rf" frames="2/3">95.8 MHz 早停</sensory_projection>',
+        regime="bored_flat",
+        early_stopped=True,
+    )
+
+    out_md = tmp_path / "exported_wire.md"
+    rc = cli_main(
+        [
+            "traveler",
+            "export-context-transcript",
+            "--data-dir",
+            str(data_wire),
+            "--out",
+            str(out_md),
+            "--cycles",
+            "1",
+            "--redact",
+            "private-lab.example",
+        ]
+    )
+    assert rc == 0
+    exported_txt = out_md.read_text(encoding="utf-8")
+    assert "95.8 MHz" in exported_txt
+    assert "Ruegen Radio" in exported_txt
+    assert "0x29fcB43b46531BcA003ddC8FCB67FFE91900C762" in exported_txt  # official public Safe singleton preserved
+    assert "<IMAGE sha256=" in exported_txt
+    assert "<REDACTED_EMAIL>" in exported_txt
+    assert "<REDACTED_IP>" in exported_txt
+    assert "<REDACTED_WALLET>" in exported_txt
+    assert "<REDACTED_TX>" in exported_txt
+    assert "<REDACTED_LOCAL_PATH>" in exported_txt
+    assert "alice@private-lab.example" not in exported_txt
+    assert "192.168.0.199" not in exported_txt
+    assert "/Users/alice" not in exported_txt
+
+    # B. Legacy deterministic reconstruction (no logs/wire/ present)
+    data_legacy = tmp_path / "legacy_traveler"
+    initialize_data_dir(DataPaths.from_root(data_legacy), HarnessConfig(allow_same_model_family=True))
+    paths_l = DataPaths.from_root(data_legacy)
+    (paths_l.cycles_dir / "cycle-0001.jsonl").write_text(
+        json.dumps({"event": "traveler_cycle_start", "cycle_id": 1, "balance_usd": 1.5})
+        + "\n"
+        + json.dumps({"event": "wake_raw_llm_turn", "turn": 1, "step": "workspace_W1", "text": "醒了，听听 95.8 MHz。", "cost_usd": 0.001})
+        + "\n",
+        encoding="utf-8",
+    )
+    out_legacy = tmp_path / "exported_legacy.md"
+    rec_l = export_context_transcript(data_dir=data_legacy, out_path=out_legacy, cycles=[1])
+    assert rec_l["mode"] == "deterministic_legacy_reconstruct"
+    legacy_txt = out_legacy.read_text(encoding="utf-8")
+    assert "共享前缀 `P_shared`" in legacy_txt
+    assert "醒了，听听 95.8 MHz。" in legacy_txt
+
+    # C. Pre-write zero-leak assertion rejects residual sensitive patterns
+    with pytest.raises(TranscriptLeakError):
+        assert_zero_sensitive_leaks("leaked email bob@secret.org in transcript")
+    with pytest.raises(TranscriptLeakError):
+        assert_zero_sensitive_leaks("leaked ip 192.168.1.42 in transcript")
+    with pytest.raises(TranscriptLeakError):
+        assert_zero_sensitive_leaks("leaked path /Users/admin/.silicendence/key")
+    with pytest.raises(TranscriptLeakError):
+        assert_zero_sensitive_leaks("leaked wallet 0x111122223333444455556666777788889999aaaa")
+
+
+def test_chinese_homing_and_sleep_instructions_interpolate_current_cycle_tag() -> None:
+    runner_src = Path("traveler/runner.py").read_text(encoding="utf-8")
+    loop_src = Path("harness/loop.py").read_text(encoding="utf-8")
+
+    # No English HOMING trigger or uninterpolated `[c:<cycle_id>]` inside `homing_instruction`
+    assert "HOMING finalization triggered" not in runner_src
+    homing_block = runner_src[runner_src.index("homing_instruction = (") : runner_src.index("if not workspace.homecoming_prepared:")]
+    assert "[c:<cycle_id>]" not in homing_block
+    assert "Entered SLEEP mode." not in runner_src
+    assert "Entered SLEEP mode." not in loop_src
+
+    # Explicit Chinese phrasing + current cycle `[c:{int(cycle_id):04d}]` interpolation present
+    assert 'cur_c_tag = f"[c:{int(cycle_id):04d}]"' in runner_src
+    assert 'cur_c_tag = f"[c:{int(cycle_id):04d}]"' in loop_src
+    assert "已进入归航（HOMING）封存阶段" in runner_src
+    assert "请直接用中文在一轮内调用" in runner_src

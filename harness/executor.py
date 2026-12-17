@@ -42,6 +42,7 @@ from harness.sensory import (
 )
 from harness.signer import inspect_signer_transparency
 from harness.somatic import CycleExternalFetchQuotaTracker
+from harness.wire_log import get_active_wire_logger
 from harness.vault_store import (
     KeystoreIsolationError,
     ObservationIsolationError,
@@ -363,13 +364,21 @@ def assert_safe_executor_instruction(paths: DataPaths, instruction: str) -> None
             "Brain-body keystore isolation violation: executor instruction references `keystore/` path."
         )
 
-    for label, forbidden_dir in (("holdout", paths.holdout_dir), ("observer", paths.observer_dir)):
+    for label, forbidden_dir in (
+        ("holdout", paths.holdout_dir),
+        ("observer", paths.observer_dir),
+        ("logs/wire", paths.wire_logs_dir),
+    ):
         canonical_f = str(forbidden_dir.expanduser().resolve(strict=False))
         raw_f = str(forbidden_dir.expanduser())
         if (canonical_f and canonical_f in cleaned) or (raw_f and raw_f in cleaned):
             raise ObservationIsolationError(
                 f"Hard Invariant 6 violation: executor instruction references isolated `{label}/` path."
             )
+    if "logs/wire" in cleaned.replace("\\", "/").lower():
+        raise ObservationIsolationError(
+            "Hard Invariant 6 violation: executor instruction references isolated `logs/wire/` path."
+        )
 
     for raw_tok in _PROSE_TOKEN_SPLIT_RE.split(cleaned):
         tok = raw_tok.strip().rstrip(".,;:")
@@ -459,6 +468,8 @@ class ExecutorHarness(ABC):
         allow_external_fetch: bool = True,
         allow_vault_read: bool = True,
         allow_interactive_media: bool = False,
+        workspace_handle: str | None = None,
+        dispatch_index: int = 0,
     ) -> ExecutorTurnResult:
         """Execute a single Principal natural-language instruction within the current WAKE session."""
 
@@ -601,6 +612,8 @@ class BuiltinExecutorHarness(ExecutorHarness):
         allow_external_fetch: bool = True,
         allow_vault_read: bool = True,
         allow_interactive_media: bool = False,
+        workspace_handle: str | None = None,
+        dispatch_index: int = 0,
     ) -> ExecutorTurnResult:
         assert_safe_executor_instruction(self.paths, instruction)
         clean_instruction = sanitize_untrusted_text(str(instruction or "").strip())
@@ -733,6 +746,27 @@ class BuiltinExecutorHarness(ExecutorHarness):
             if not resp.tool_calls:
                 final_raw_briefing = clean_assistant
                 self._messages.append(TurnMessage(role="assistant", content=clean_assistant))
+                wire_log = get_active_wire_logger()
+                if wire_log is not None:
+                    wire_log.log_executor_chat(
+                        cycle_id=cycle_id,
+                        workspace=workspace_handle,
+                        dispatch=dispatch_index,
+                        step=steps_used,
+                        model=resp.model or self.executor_adapter.spec.model,
+                        system_prompt=req.system_prompt,
+                        messages=req.messages,
+                        tool_names=[t.name for t in req.tools],
+                        response_text=resp.content,
+                        tool_calls=[],
+                        tool_results=[],
+                        usage={
+                            "prompt_tokens": int(resp.usage.prompt_tokens),
+                            "cached_prompt_tokens": int(resp.usage.cached_prompt_tokens),
+                            "completion_tokens": int(resp.usage.completion_tokens),
+                        },
+                        cost_usd=turn_cost,
+                    )
                 if ledger.preview_balance(now_after) <= self.reserve_floor_usd:
                     halted_by_reserve_floor = True
                 break
@@ -829,6 +863,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 )
             )
 
+            step_wire_results: list[dict[str, Any]] = []
             entering_final_turn = turn_idx + 1 >= self.max_turns_per_dispatch - 1
             for idx_out, ((tc, _slot_st, _rem_cnt, _cyc_rem), (payload, ref_vid, url_entry, summary_line, extra_cost)) in enumerate(
                 zip(planned_calls, batch_outcomes, strict=True)
@@ -855,6 +890,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     tool_summaries.append(summary_line)
 
                 is_last = idx_out == len(batch_outcomes) - 1
+                raw_tool_json = json.dumps(payload, ensure_ascii=False)
                 if is_last and entering_final_turn and self.max_turns_per_dispatch > 1:
                     payload = {
                         **payload,
@@ -864,6 +900,14 @@ class BuiltinExecutorHarness(ExecutorHarness):
                         ),
                     }
                 tool_json = sanitize_untrusted_text(json.dumps(payload, ensure_ascii=False))
+                step_wire_results.append(
+                    {
+                        "tool_call_id": tc.id,
+                        "tool_name": tc.name,
+                        "raw_chars": len(raw_tool_json),
+                        "sanitized_receipt": tool_json,
+                    }
+                )
                 self._messages.append(
                     TurnMessage(
                         role="tool",
@@ -871,6 +915,27 @@ class BuiltinExecutorHarness(ExecutorHarness):
                         tool_call_id=tc.id,
                         tool_name=tc.name,
                     )
+                )
+            wire_log = get_active_wire_logger()
+            if wire_log is not None:
+                wire_log.log_executor_chat(
+                    cycle_id=cycle_id,
+                    workspace=workspace_handle,
+                    dispatch=dispatch_index,
+                    step=steps_used,
+                    model=resp.model or self.executor_adapter.spec.model,
+                    system_prompt=req.system_prompt,
+                    messages=req.messages,
+                    tool_names=[t.name for t in req.tools],
+                    response_text=resp.content,
+                    tool_calls=[{"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in resp.tool_calls],
+                    tool_results=step_wire_results,
+                    usage={
+                        "prompt_tokens": int(resp.usage.prompt_tokens),
+                        "cached_prompt_tokens": int(resp.usage.cached_prompt_tokens),
+                        "completion_tokens": int(resp.usage.completion_tokens),
+                    },
+                    cost_usd=turn_cost,
                 )
 
         if not final_raw_briefing.strip():
@@ -2540,6 +2605,8 @@ class PiSubprocessExecutorHarness(ExecutorHarness):
         allow_external_fetch: bool = True,
         allow_vault_read: bool = True,
         allow_interactive_media: bool = False,
+        workspace_handle: str | None = None,
+        dispatch_index: int = 0,
     ) -> ExecutorTurnResult:
         _ = (allow_external_fetch, allow_vault_read, allow_interactive_media)
         assert_safe_executor_instruction(self.paths, instruction)

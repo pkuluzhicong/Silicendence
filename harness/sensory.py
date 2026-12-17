@@ -38,6 +38,7 @@ import zlib
 import httpx
 
 from harness.sanitizer import sanitize_untrusted_text
+from harness.wire_log import get_active_wire_logger
 
 logger = logging.getLogger("silicendence.sensory")
 
@@ -1418,6 +1419,9 @@ class SensoryTransducer:
             )
             pi_calls += 1
             desc_1, _ = parse_and_strip_subcortical_eval(raw_1)
+            wire_frames: list[tuple[int, str, list[dict[str, str]], str]] = [
+                (1, prompt_1, [{"type": "image", "data": f1.png_base64, "mimeType": "image/png"}], raw_1)
+            ]
 
             frames_done = 1
             early_stopped = False
@@ -1443,6 +1447,9 @@ class SensoryTransducer:
                 )
                 pi_calls += 1
                 frames_done = 2
+                wire_frames.append(
+                    (2, prompt_2, [{"type": "image", "data": f2.png_base64, "mimeType": "image/png"}], raw_2)
+                )
                 desc_2, eval_2 = parse_and_strip_subcortical_eval(raw_2)
                 surprise = float(eval_2["surprise"])
                 resolution = float(eval_2["resolution"])
@@ -1467,6 +1474,9 @@ class SensoryTransducer:
                     )
                     pi_calls += 1
                     frames_done = 3
+                    wire_frames.append(
+                        (3, prompt_3, [{"type": "image", "data": f3.png_base64, "mimeType": "image/png"}], raw_3)
+                    )
                     desc_3, _ = parse_and_strip_subcortical_eval(raw_3)
                     narrative_parts.append(f"[第 3 拍收束] {desc_3}")
 
@@ -1480,6 +1490,23 @@ class SensoryTransducer:
                 frames_label=f"{frames_done}/{len(cards)}",
                 medium=medium,
             )
+            wire_log = get_active_wire_logger()
+            if wire_log is not None:
+                for idx_f, (fi, pr_txt, imgs_list, raw_r) in enumerate(wire_frames):
+                    is_last_f = idx_f == len(wire_frames) - 1
+                    wire_log.log_subcortical_pi_sensory(
+                        medium=medium,
+                        provider=session.provider,
+                        model=session.model,
+                        frame_index=fi,
+                        total_frames=len(cards),
+                        prompt_text=pr_txt,
+                        images=imgs_list,
+                        raw_response=raw_r,
+                        projection_xml=xml if is_last_f else None,
+                        regime=regime if is_last_f else None,
+                        early_stopped=early_stopped if is_last_f else False,
+                    )
             return SensoryProjectionResult(
                 qualitative_text=qualitative_body,
                 projection_xml=xml,
@@ -1601,6 +1628,9 @@ class SensoryTransducer:
             )
             pi_calls += 1
             desc_1, _ = parse_and_strip_subcortical_eval(raw_1)
+            wire_v_frames: list[tuple[int, str, list[dict[str, str]], str]] = [
+                (1, prompt_1, [{"type": "image", "data": b64_1, "mimeType": mime1}], raw_1)
+            ]
             narrative_parts = [f"[第 1 帧盲看] {desc_1}"]
             frames_done = 1
             early_stopped = False
@@ -1623,6 +1653,7 @@ class SensoryTransducer:
                 )
                 pi_calls += 1
                 frames_done = 2
+                wire_v_frames.append((2, prompt_2, [{"type": "image", "data": b64_2, "mimeType": mime2}], raw_2))
                 desc_2, eval_2 = parse_and_strip_subcortical_eval(raw_2)
                 surprise = float(eval_2["surprise"])
                 resolution = float(eval_2["resolution"])
@@ -1643,6 +1674,7 @@ class SensoryTransducer:
                     )
                     pi_calls += 1
                     frames_done = 3
+                    wire_v_frames.append((3, prompt_3, [{"type": "image", "data": b64_3, "mimeType": mime3}], raw_3))
                     desc_3, _ = parse_and_strip_subcortical_eval(raw_3)
                     narrative_parts.append(f"[第 3 帧收束] {desc_3}")
 
@@ -1656,6 +1688,23 @@ class SensoryTransducer:
                 frames_label=f"{frames_done}/{len(valid_frames)}",
                 medium=medium,
             )
+            wire_log = get_active_wire_logger()
+            if wire_log is not None:
+                for idx_f, (fi, pr_txt, imgs_list, raw_r) in enumerate(wire_v_frames):
+                    is_last_f = idx_f == len(wire_v_frames) - 1
+                    wire_log.log_subcortical_pi_sensory(
+                        medium=medium,
+                        provider=session.provider,
+                        model=session.model,
+                        frame_index=fi,
+                        total_frames=len(valid_frames),
+                        prompt_text=pr_txt,
+                        images=imgs_list,
+                        raw_response=raw_r,
+                        projection_xml=xml if is_last_f else None,
+                        regime=regime if is_last_f else None,
+                        early_stopped=early_stopped if is_last_f else False,
+                    )
             return SensoryProjectionResult(
                 qualitative_text=body,
                 projection_xml=xml,

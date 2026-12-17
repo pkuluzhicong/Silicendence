@@ -215,12 +215,13 @@ def assert_not_inside_forbidden_dirs(
     holdout_dir: Path | None = None,
     observer_dir: Path | None = None,
     keystore_dir: Path | None = None,
+    wire_logs_dir: Path | None = None,
 ) -> None:
-    """Hard isolation guard: reject any read or write touching keystore/, holdout/, or observer/ (including symlinks)."""
+    """Hard isolation guard: reject any read or write touching keystore/, holdout/, observer/, or logs/wire/."""
     assert_not_inside_keystore(target_path, keystore_dir)
     expanded = target_path.expanduser()
     resolved = expanded.resolve(strict=False)
-    for label, forbidden in (("holdout", holdout_dir), ("observer", observer_dir)):
+    for label, forbidden in (("holdout", holdout_dir), ("observer", observer_dir), ("logs/wire", wire_logs_dir)):
         if forbidden is None:
             continue
         canonical_forbidden = forbidden.expanduser().resolve(strict=False)

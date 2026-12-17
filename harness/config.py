@@ -225,6 +225,10 @@ class DataPaths:
     def recompile_dir(self) -> Path:
         return self.logs_dir / "recompile"
 
+    @property
+    def wire_logs_dir(self) -> Path:
+        return self.logs_dir / "wire"
+
 
 def infer_model_family(provider: str, model: str, explicit_family: str | None = None) -> str:
     """Normalize or infer canonical model lineage family for cross-model mirror validation."""

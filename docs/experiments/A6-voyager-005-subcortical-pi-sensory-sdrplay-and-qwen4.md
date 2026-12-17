@@ -1,5 +1,7 @@
 # 实验 A-6（`voyager-005` 完整闭环）`Mac mini M6 + SDRplay RSP1B` 物理射频采熵与本地 FM 接收、双机 `Pi Google Ultra` 皮层下分帧预测感官转导与原生开源多模态主脑 `qwen/qwen4-35b-a3b` 实航记录
 
+> **Wire-Level Context 原文卷宗（全量脱敏、100% 原始 Prompt / `messages` 与 `<sensory_projection>` XML）**：见 [`docs/experiments/contexts/A6-voyager-005-context-transcripts.md`](contexts/A6-voyager-005-context-transcripts.md)（由 `silicendence traveler export-context-transcript` 导出并通过零敏感泄露自检）。
+>
 > **脱敏说明**：本文档严格遵循公开仓库硬脱敏红线（`AGENTS.md` §1），仅保留公开架构参数、脱敏硬件物理混熵读数、本地 `SDRplay` 实收公开空中 FM 频点与公网广播曲目、母港智能合约金库资金守恒迁移、驿站推理与 `/v1/social` 社交微计费整数 `nano_usd` 对账单、双机皮层下多模态转导遥测及脱敏后的第一人称原文摘录；**不含**任何 API Key、OpenRouter 管理密钥或子密钥标签、`Pi RPC Bridge` Bearer Token、局域网/公网敏感主机 IP、MAC 地址、本机或宿主机私有路径、真实邮箱/私有域名、真实钱包或 `Safe` 代理实例地址及链上交易哈希（仅保留 `Safe v1.4.1` 官方单例、`AllowanceModule v0.1.1` 官方合约与 Circle 官方 Polygon 原生 `USDC` 合约地址）。
 
 ---
@@ -107,6 +109,6 @@
    * 全程无丝毫硅基哲学公文腔，四轮 `MEMORY.md` 与终局 `HOMECOMING.md` 均一次或微调后通过 **`google/gemini-3.8-flash` 异构冷镜审计（4/4 周期 + 归航全部 `flags = []`）**，对 P05 底片中“七十年代末风暴推沙丘”的赛博考古核验做到了“坐实地理吻合、诚实承认风暴档案未数字化而止损不硬凑”。
    * 终局归航结语（`HOMECOMING.md`）：*“万里归来仍是此身。此行虽短，见闻真实，出处清白，平安交差。”*
 3. **`3B` 激活开源模型（`qwen/qwen4-35b-a3b`）如实记录的能力边界**：
-   * **多工作区自发裂变保守**：四轮航程始终停留在默认主桌面 `W1`（`NEW` 概率峰值仅 `0.0066`），尚未像更大激活参数模型那样自发切出 `W2` 副窗分流“查风暴”与“听电台”；
-   * **偶发短句中英夹杂与周期编号偏移**：Cycle 4 进入 `HOMING` 第 1 步在调用 `prepare_homecoming` 前吐出一句英文过渡语（`"I'll prepare the homecoming document now."`），并因漏标 1 处出处被确定性门控拦截后于第 2 步立即自纠通过；此外 `HOMECOMING.md` 末段把 Cycle 4 总结条目误标成了 `[c:0003]`（`0-indexed` 心理偏移）；
+   * **多工作区自发裂变较克制**：虽在 Cycle 2 Turn 4 自发切出了副窗 `W2`（《沙嘴旧事待考》）用于追查七十年代末波罗的海风暴地方史料并在 Cycle 2 `SLEEP` 收尾归档，但其余周期主要集中在主桌面 `W1` 推进，跨窗并发分流频次略低于更大激活参数模型；
+   * **受英文收尾提示诱发的偶发英文短句与周期编号偏移**：在 `voyager-005` 实航所用的原版英文 `HOMING finalization triggered... [c:<cycle_id>]` 提示词影响下，Cycle 4 进入 `HOMING` 第 1 步在调用 `prepare_homecoming` 前吐出一句英文过渡语（`"I'll prepare the homecoming document now."`），并因漏标 1 处出处被确定性门控拦截后于第 2 步立即自纠通过；同时 `HOMECOMING.md` 末段顺着 `MEMORY.md` 末尾条目把 Cycle 4 总结误标成了 `[c:0003]`（上述英文提示词与未插值 `[c:<cycle_id>]` 污染已于本 PR 同步修复为中文并显式插值 `[c:{cycle_id:04d}]`）；
    * **结论**：以仅 **`3B` 激活参数**与每周期 **`~$0.012`** 的极低成本，`qwen/qwen4-35b-a3b` 已完全胜任 Silicendence 长期自治旅者的日常口语思考、工具协同、潜意识 `[闪念]` 与出处合规巩固，是未来 `Mac M5 Ultra 96GB` 本地常驻开源主脑的极具性价比候选基线。

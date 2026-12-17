@@ -1114,6 +1114,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     t_stat_p.add_argument("--json", action="store_true", dest="as_json", help="Emit status as JSON.")
 
+    t_exp_p = traveler_sub.add_parser(
+        "export-context-transcript",
+        parents=[data_dir_parent],
+        help=(
+            "Export sanitized Wire-Level Context transcript Markdown from `logs/wire/` "
+            "(or deterministically reconstruct from Git history + `state.json` + `logs/cycles/` for legacy runs) "
+            "with mandatory zero-leak pre-write verification."
+        ),
+    )
+    t_exp_p.add_argument(
+        "--out",
+        required=True,
+        help="Destination Markdown file path for the redacted Wire-Level Context transcript.",
+    )
+    t_exp_p.add_argument(
+        "--cycles",
+        default=None,
+        help="Optional comma-separated cycle IDs to include (e.g. '1,2,3,4'; defaults to all available cycles).",
+    )
+    t_exp_p.add_argument(
+        "--title",
+        default=None,
+        help="Optional custom Markdown document title.",
+    )
+    t_exp_p.add_argument(
+        "--redact",
+        action="append",
+        default=[],
+        help="Optional additional literal secret/host/wallet string to redact (repeatable).",
+    )
+    t_exp_p.add_argument("--json", action="store_true", dest="as_json", help="Emit export receipt as JSON.")
+
     # 12. silicendence waystation {init,register-traveler,status,close-traveler,serve}
     ws_dir_parent = argparse.ArgumentParser(add_help=False)
     ws_dir_parent.add_argument(
@@ -2276,6 +2308,29 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                     f"executor={exec_m.model if exec_m else 'none'} [backend={loaded_cfg.executor_backend}], "
                     f"daily_allowance_usd=0.0)"
                 )
+        return 0
+
+    if args.traveler_cmd == "export-context-transcript":
+        from harness.wire_log import export_context_transcript
+
+        parsed_cycles: list[int] | None = None
+        if args.cycles:
+            parsed_cycles = [int(tok.strip()) for tok in str(args.cycles).split(",") if tok.strip()]
+        receipt = export_context_transcript(
+            data_dir=paths.root,
+            out_path=Path(args.out).expanduser(),
+            cycles=parsed_cycles,
+            title=args.title,
+            extra_redact_literals=list(args.redact or ()),
+        )
+        if args.as_json:
+            print(json.dumps(receipt, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Exported sanitized Wire-Level Context transcript ({receipt['mode']}, "
+                f"cycles={receipt['cycles']}, wire_records={receipt['wire_records']}, "
+                f"bytes={receipt['bytes_written']}) -> {receipt['out_path']}"
+            )
         return 0
 
     if args.traveler_cmd == "rotate-key":
