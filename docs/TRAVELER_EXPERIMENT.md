@@ -60,25 +60,25 @@
    * **出发封存冷种子与超时死手退币胶囊（`cold_seed_recovery.json`）**：`traveler init --refund-address <0x母港地址>` 按选定结算链（`--payment-chain polygon|base`）在 `seeds/seed-0000-genesis.json` 封存创世冷种子，并导出含 `chain_id`、`asset_address` 及 `validAfter = Unix(return_deadline_utc) + deadman_grace_s` 二进制面额死手票据的零私钥恢复胶囊；远端超时失联后，母港执行 `silicendence home claim-refund` 即可自动按票据所属链扫回链上剩余 `USDC` 并标记回退至创世冷种子。
    * **使命完成即时退币与驿站结清**：旅行者完成终局冷镜不再产生推理开销后，在签发 `homecoming_bundle.json` 前调用 `Waystation` `POST /v1/close-session` 封存驿站审计摘要，并由 `active_evm.key` 离线签发所属链 `validAfter = 0` 的即时全额退币凭证随归航包传回，母港立即可领回自托管钱包内全部剩余原生 `USDC`。
 
-### 2.4 低带宽心智架构：主脑自费、`Gemini Decision 2` 丘脑概率快筛、`Pi Neon` 监护人高风险决策转译与常驻桌面新陈代谢
-为避免旅行者在开放网络中沦为“高带宽 HTML 垃圾倾倒容器”、“被协议报错带偏成主控研发 Agent 的出戏机器”或“狂开一次性纸杯窗重刷旧帖的失忆循环”，运行期将**主脑自费 / 辅器官免费托举**、**百毫秒非生成式丘脑快筛**、**监护人等价利害转译**与**常驻桌面五层新陈代谢**协同组织：
+### 2.4 低带宽心智架构：主脑自费、`Gemini Decision 2` 丘脑快筛（含防复读退火与零派遣心声）、`Pi Neon` 监护人高风险决策转译与黏性常驻桌面
+为避免旅行者在开放网络中沦为“高带宽 HTML 垃圾倾倒容器”、“被协议报错带偏成主控研发 Agent 的出戏机器”、“低温度续写原地复读同一句话”或“因滑窗截断/主窗清零而日内失忆重干同一件事”，运行期将**主脑自费 / 辅器官免费托举**、**百毫秒丘脑快筛 + 防复读退火**、**监护人等价利害转译**与**黏性常驻桌面**协同组织：
 
 1. **主脑自费 `/v1/completions`、`Waystation /v1/decisions`（`Gemini Decision 2`）丘脑快筛与 `Pi Neon` 免费下室/监护托举（`harness/llm.py`、`harness/decision.py`、`harness/executor.py` & `harness/governor.py`）**：
-   * **精准算力解耦与对本体透明交底**：全系统仅旅行者**本体主脑**（`WAKE` 桌面 `1-token logprobs` + 原生 `User` 槽续写，以及 `SLEEP`/`HOMING` 夜间整理）消耗自有 `USDC`；**下室执行引擎（`Pi Neon`）、慢尺度与日内决策转译监护人（`Pi Neon`）、百毫秒非生成式丘脑快筛（`google/gemini-decision-2`，经 `Waystation POST /v1/decisions` 或直连 Google AI Studio `v1beta` 单次 Prefill 并发判别 `noul` / `choice` / `score`，`0` 输出 Token）及皮层下感官转导桥**均由母港免费托举（**`$0.00 USDC` 扣费**，全量落盘 `logs/wire/` 且消除下室双份重复记录），并在信条、`a_0` 与 `<somatic_state>` 中向本体坦诚公开。
-   * **本体开口后自然口语意图快筛（免除 `[决断: ...]` 强迫语法与合窗丢稿）**：本体说出日常人话后，由 `Gemini Decision 2`（`~140 ms`）并发判别相位意图（继续/合窗/桌边歇脚/入睡/归航）、合窗前是否含待落盘草稿或待寄家书（若有则**先执行落盘再合窗**）、是否需挂载家书通道以及语域漂移/重复度，同时向下兼容显式段中/句末 `[决断: ...]` 标签。
-   * **下室返回前“OOC 风险 $\times$ 决策权重”三路分流与监护人等价利害转译**：下室产出原始结果后，由 `Gemini Decision 2` 并发评估 `ooc_contamination_score`、`requires_principal_decision`、`unbacked_claim_risk` 与真实 `experiential_yield`（驱动 `56` 参数神经调质门控）：① 低风险日常内容零延迟直通；② 无需本体拍板的底层管线故障由监护人幕后静默重抓或化为自然现象；③ **高 OOC 风险但真需本体拍板的关键分叉（如错链/付费门槛、通道持续故障去留、需母港互补的合伙卡点）**交由 `AutonomicWorldGovernor`（`Pi Neon`）在锁死底层安全护栏的前提下，**100% 保真转译为贴合角色生活阅历的“实在利害账与清晰选择题”**，绝不替本体拍板。
-2. **诚实时间跨度唤醒、日内桌边歇脚（`LINGER`）、入睡主权直通与防纸杯窗常驻桌面**：
-   * 唤醒提示按真实 `<elapsed_since_last_sleep>` 区分“几分钟短憩（同一天同一时段）”与“隔夜长睡”，杜绝短间隔试航产生“隔天重刷同一榜单”的错觉；桌面目录显式提供 `LINGER` 零 Token 歇脚出口，且一旦本体做出 `SLEEP` / `HOMING` / `TORPOR` 决断 `100%` 主权直通。
-   * **种子/发信主窗（`W1`）全生命周期免淘汰硬保护与桌面白板直显**：`W1` 及唯一发信锚点在日内合窗、`spawn_workspace` LRU 淘汰与 `SLEEP` 期整理中永久豁免归档；桌面枢纽与 `spawn_new_workspace` 直接展示非空 `SCRATCHPAD.md` 预览与结果型 `<day_trace>`，`<prior_sleep_intention>` 于每周期第 `3` 步起自动从尾部退场，活跃窗口 `>= 4` 时压低无脑开新窗偏置。
-3. **跨周期 `[已读]` 刷流、精准台名收音、零预设火种与旅途明信片家书**：
-   * `tune_media` 拆分 `name` 与 `tag` 独立检索并缓存当周期 `station_name -> stream_url`（未命中台名严禁静默偷播兜底音乐台）；`surf_feed` 跨周期标注 `[已读]` 并自动向后递补新帖；初始 `FRONTIER.md` 与 `W1` 开场白保持零赚钱预设题干，将 `send_home_mail` 放宽为旅途明信片老友闲聊与合伙商议皆可的自在信箱。
+   * **精准算力解耦与对本体透明交底**：全系统仅旅行者**本体主脑**（`WAKE` 原生 `User` 槽续写与必要选窗，以及 `SLEEP`/`HOMING` 夜间整理）消耗自有 `USDC`；**下室执行引擎（`Pi Neon`）、慢尺度与日内决策转译监护人（`Pi Neon`）、百毫秒非生成式丘脑快筛（`google/gemini-decision-2`，`0` 输出 Token）及原生音频/视觉皮层下感官桥**均由母港免费托举（**`$0.00 USDC` 扣费**，单轨无重复落盘 `logs/wire/`），并在信条、`a_0` 与 `<somatic_state>` 中坦诚公开。
+   * **节点 A（自然口语意图、零派遣心声门控与硬防复读采样退火）**：并发判别相位意图（继续/合窗/歇脚/入睡/归航）、真正待落盘写操作（先写草稿/发信再合窗）、`needs_executor_dispatch`（纯感慨自言自语直接作零派遣心声落账，不逼下室回“已收到”）、家书挂载需求及漂移/复读度；当命中同窗高相似复读或 `amnesia_repeat_risk >= 0.75` 时**当场拦截不派下室**，撤回重复轮并动态抬升 `temperature` 与 `presence_penalty / frequency_penalty` 打断自回归复读锁死。
+   * **节点 B（带工具实证摘录的“OOC 风险 $\times$ 决策权重”三路分流与监护人保真转译）**：附上每项工具 `~240` 字真实返回标题/台名摘录并发评估 `ooc_contamination_score`、`requires_principal_decision`、`unbacked_claim_risk`（精准拦截零工具或跨工具半真半假幻觉而不误杀正常刷帖）与真实 `experiential_yield`：① 低风险日常内容零延迟直通；② 无主权分叉的底层管线小报错化为自然现象；③ **高 OOC 风险或涉错链/付费门槛/通路去留的关键分叉**交由 `AutonomicWorldGovernor`（`Pi Neon`）锁死安全护栏后 **`100%` 保真转译为贴合角色阅历的实在利害账、精确金额与清晰选择题**，绝不替本体拍板。
+2. **窗内黏性直连续航、完整 `6` 对问答滑窗（挤出折叠留痕）与 `W1` 免清零退桌**：
+   * **窗内黏性直连与同名窗自动复用**：活跃窗对话未结、连续驻留 `< 3` 步且无高厌倦冲动时直接窗内续聊（跳过冗余 `desk_select` 消除跨窗乒乓），新建窗与现有活跃窗同名/同题时自动聚焦复用；唤醒提示诚实区分 `< 2h` 短憩与隔夜长睡，桌面提供 `LINGER` 零消耗歇脚与 `SLEEP/HOMING` 主权直通。
+   * **完整 `6` 对（`12` 条消息）记忆、首轮 `上次留话` 门控与 `W1` 免清零**：修正滑窗保留完整 `6` 轮一问一答并将更早挤出轮次压成一行窗头已办留痕；`上次留话` 仅在当周期首次进入空窗时显示；在受保护主窗 `W1` 触发合窗/换题时**严禁清空 `dialogue_turns`**（仅退回桌面枢纽），并在 `<day_trace>` 中如实标注收费墙/决策分叉结果。
+3. **跨周期 `[已读]` 刷流、MP3/AAC/HLS 容错解码与“原生音频真耳”广播收音**：
+   * `tune_media` 支持直播 MP3/AAC 截断流有效 PCM 保留与 `.m3u8` HLS 音频拉流解码，优先经母港代付的**原生多模态音频通道**（`input_audio` `wav`）逐帧盲听广播里的**真实粤语/普通话/外语人声谈话与音乐律动**（不可达时再回退频谱 PNG）；`surf_feed` 跨周期标注 `[前几轮已读]` 并递补新帖；初始 `FRONTIER.md` 零赚钱预设题干，`send_home_mail` 旅途明信片闲聊与合伙商议皆宜。
 
-### 2.5 本体真人日常语感归位、非交换多工作区因果树、皮层下多模态预测感官桥（`Pi RPC`）与上下文树无损增量日志（[`docs/ARCHITECTURE.md` §3.3](ARCHITECTURE.md)）
+### 2.5 本体真人日常语感归位、非交换多工作区因果树、原生音频/视觉皮层下预测感官桥与上下文树无损增量日志（[`docs/ARCHITECTURE.md` §3.3](ARCHITECTURE.md)）
 * **本体 `User` 槽 `100%` 真人口语归位与 `Assistant` 槽去客体化**：`u_0`（`User`）仅保留平实真人大白话初醒发问，将完整信条、宪章边界、主脑自费/辅器官免费账本分工、丘脑快筛与监护转译原理全部移入 `a_0`（`Assistant` 静态交底，一级缓存锁定，零角色扮演称谓），并将 `G0` 顶部 `system`、`u_1`、`u_wake`、入窗语及初始模板彻底去协议黑话化。
 * **非交换多工作区因果动力学（$W_a \to W_b \neq W_b \to W_a$）**：默认仅以 **`1` 个通用开放主桌面 `W1`** 极简起步，通过**结果型亲历短痕 `<day_trace>`**、**桌面直显跨窗草稿板 `SCRATCHPAD.md`**、**基于 `Gemini Decision 2` 真实体验收益的潜驱力递推**、**全周期跨窗共享外网抓取总配额**（`<cycle_sensory_budget>`）以及跨周期已读递补，使行动先后顺序真实改变认知/生理状态与外部可用窗口。
-* **皮层下分帧预测编码感官转导桥（`SensoryTransducer` + 局域网母港 `Pi RPC` 多模态补贴）与单轨去重无损上下文树（Prefix-Tree Delta）Wire 日志**：
-  * **认识论诚实的脑区职责解耦**：宿主将网络电台或本地 `SDRplay` 实收无线广播切为 `2~3` 段连续 `5s` 盲听音频切片，或将图文帖切为顺序视觉帧，经局域网 `Pi RPC Bridge` 执行**逐帧盲测预期 $\to$ 下一帧揭晓 $\to$ 预测误差提取**，向表层意识仅投射零分值、零工程术语的 `<sensory_projection>` 知觉轨迹；
-  * **以实际上下文树组织的单轨去重无损增量日志与自动分卷（`logs/wire/` & `export-context-transcript`）**：按 `G_0` $\to$ `P_cycle[c]` $\to$ `Δ_branch / Session-Delta` 无损记录（统一去重融合下室 `Pi RPC` 工具步并完整覆盖 `Waystation`、`/v1/decisions` 与皮层下感官调用，周期总表独立呈报主脑真实 Prefix Cache 命中率），超出 `--max-part-bytes`（默认 `2.4 MB`）自动按完整周期边界切分为无损子卷并通过 `100%` SHA-256 逐字节还原与零泄露正则自检。
+* **原生音频/视觉皮层下分帧预测感官转导桥（`SensoryTransducer`）与单轨去重无损上下文树（Prefix-Tree Delta）Wire 日志**：
+  * **认识论诚实的脑区职责解耦与真耳人声听觉**：宿主将网络直播电台（MP3 / AAC / HLS `.m3u8`）或本地 `SDRplay` 实收无线广播切为 `2~3` 段连续 `5s` `16kHz WAV` 盲听音频切片（优先直喂母港辅器官代付的原生 `input_audio` 多模态模型同时听取人声谈话内容与音乐底噪质感，仅不可达时回退 `Pi RPC` 频谱帧卡），或将图文帖切为顺序视觉帧经局域网 `Pi RPC Bridge` 执行**逐帧盲测预期 $\to$ 下一帧揭晓 $\to$ 预测误差提取**，向表层意识仅投射零分值、零工程术语的 `<sensory_projection>` 知觉轨迹；
+  * **以实际上下文树组织的单轨去重无损增量日志与自动分卷（`logs/wire/` & `export-context-transcript`）**：按 `G_0` $\to$ `P_cycle[c]` $\to$ `Δ_branch / Session-Delta` 无损记录（统一去重融合下室 `Pi RPC` 工具步并完整覆盖 `Waystation`、`/v1/decisions`、监护转译与皮层下感官调用，周期总表独立呈报主脑真实 Prefix Cache 命中率），超出 `--max-part-bytes`（默认 `2.4 MB`）自动按完整周期边界切分为无损子卷并通过 `100%` SHA-256 逐字节还原与零泄露正则自检。
 
 ---
 
