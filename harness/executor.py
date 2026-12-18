@@ -309,6 +309,93 @@ _URL_TOKEN_RE = re.compile(r"""https?://[^\s"'\]<>)]+""")
 _IMAGE_URL_RE = re.compile(r"""https?://[^\s"'\]<>)]+\.(?:png|jpe?g|webp|gif)(?:\?[^\s"'\]<>)]*)?""", flags=re.IGNORECASE)
 _PROSE_TOKEN_SPLIT_RE = re.compile(r"""[\s'"=()\[\]<>]+""")
 
+FAKE_TOOL_CALL_VERIFICATION_NOTICE = (
+    "[执行层核验提示：本步未实际触发任何工具调用（当前窗口未挂载对应工具或已达单次步数上限），"
+    "未产生外部操作或投递回执；如需寄送母港家书请在带“+母港家书”权限的窗口（如 W1）发起。]"
+)
+_FAKE_TOOL_CALL_DETECT_RE = re.compile(
+    r"(?:<[｜|]DSML[｜|]|</?tool_call\b|</?function_calls\b)",
+    flags=re.IGNORECASE,
+)
+_FAKE_TOOL_CALL_BLOCK_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"<[｜|]DSML[｜|]function_calls\b[^>]*>.*?(?:</[｜|]DSML[｜|]function_calls\s*>|\Z)",
+        flags=re.IGNORECASE | re.DOTALL,
+    ),
+    re.compile(
+        r"<[｜|]DSML[｜|]invoke\b[^>]*>.*?(?:</[｜|]DSML[｜|]invoke\s*>|\Z)",
+        flags=re.IGNORECASE | re.DOTALL,
+    ),
+    re.compile(
+        r"<tool_call\b[^>]*>.*?(?:</tool_call\s*>|\Z)",
+        flags=re.IGNORECASE | re.DOTALL,
+    ),
+    re.compile(
+        r"<function_calls\b[^>]*>.*?(?:</function_calls\s*>|\Z)",
+        flags=re.IGNORECASE | re.DOTALL,
+    ),
+    re.compile(r"</?tool_call\b[^>]*>", flags=re.IGNORECASE),
+    re.compile(r"</?function_calls\b[^>]*>", flags=re.IGNORECASE),
+    re.compile(r"</?[｜|]DSML[｜|][^>\n]*>?", flags=re.IGNORECASE),
+)
+
+
+def strip_fake_tool_call_markup(raw_text: str) -> tuple[str, bool]:
+    """Strip unexecuted literal tool-call markup (`<｜DSML｜...>`, `<tool_call>`, `<function_calls>`) and append verification notice."""
+    text = str(raw_text or "")
+    if not _FAKE_TOOL_CALL_DETECT_RE.search(text):
+        return text, False
+    stripped = text
+    for pat in _FAKE_TOOL_CALL_BLOCK_RES:
+        stripped = pat.sub("", stripped)
+    stripped = re.sub(r"\n{3,}", "\n\n", stripped).strip()
+    if stripped:
+        return f"{stripped}\n\n{FAKE_TOOL_CALL_VERIFICATION_NOTICE}", True
+    return FAKE_TOOL_CALL_VERIFICATION_NOTICE, True
+
+
+_UNBACKED_MAIL_CLAIM_RE = re.compile(
+    r"(?:家书已寄出|邮件已寄出|已寄出回执|投递回执|delivered_to_relay|message_id[\"'`]*\s*[:=]\s*[\"'`]?msg-|outbound_mail_status[\"'`]*\s*[:=]\s*[\"'`]?delivered)",
+    flags=re.IGNORECASE,
+)
+_UNBACKED_WEB_CLAIM_RE = re.compile(
+    r"(?:surf_feed\s*\(|web_fetch\s*\(|\|\s*200\s*\||HTTP\s+200\b[^\n]{0,40}(?:summary\.json|热帖|实测|已取))",
+    flags=re.IGNORECASE,
+)
+_UNBACKED_SENSORY_CLAIM_RE = re.compile(
+    r"(?:radio_capture\s*\(|FM\s*\d{2,3}\.\d+[^\n]{0,40}(?:未检出[^\n]{0,12}人声|信号偏弱|噪声为主|已采音|监听实测))",
+    flags=re.IGNORECASE,
+)
+
+
+def detect_unbacked_execution_claim(
+    text: str,
+    *,
+    executed_tool_names: list[str] | tuple[str, ...],
+    fetches_used: int,
+    pi_sensory_calls: int,
+) -> str | None:
+    """Detect plain-text fabricated tool execution receipts when the corresponding tool was never actually invoked."""
+    body = str(text or "")
+    if not body:
+        return None
+    executed_set = set(executed_tool_names)
+    if "send_home_mail" not in executed_set and _UNBACKED_MAIL_CLAIM_RE.search(body):
+        return "unbacked_mail_send"
+    if (
+        int(fetches_used) <= 0
+        and not (executed_set & {"web_fetch", "fetch_url", "surf_feed", "search_web", "web_search"})
+        and _UNBACKED_WEB_CLAIM_RE.search(body)
+    ):
+        return "unbacked_web_fetch"
+    if (
+        int(pi_sensory_calls) <= 0
+        and not (executed_set & {"capture_local_fm_radio", "capture_internet_radio", "capture_visual_frame", "pi_sensory_capture"})
+        and _UNBACKED_SENSORY_CLAIM_RE.search(body)
+    ):
+        return "unbacked_sensory_capture"
+    return None
+
 
 def clamp_executor_briefing(raw_text: str, max_chars: int) -> tuple[str, bool]:
     """Sanitize reserved system XML tags and deterministically bound briefing length to `<= max_chars`."""
@@ -720,6 +807,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
         tx_hashes: list[str] = []
         tools_used_list: list[str] = []
         hit_sensory_quota_wall = False
+        unbacked_retry_used = False
         final_raw_briefing = ""
         x402_cli = getattr(self.executor_adapter, "x402_client", None)
         ws_cli = self._explicit_waystation_client or getattr(self.executor_adapter, "waystation_client", None)
@@ -799,12 +887,19 @@ class BuiltinExecutorHarness(ExecutorHarness):
             total_completion_tokens += max(0, int(resp.usage.completion_tokens))
 
             clean_assistant = sanitize_untrusted_text(resp.content)
-            if clean_assistant.strip():
-                assistant_fragments.append(clean_assistant.strip())
-
             if not resp.tool_calls:
-                final_raw_briefing = clean_assistant
-                self._messages.append(TurnMessage(role="assistant", content=clean_assistant))
+                raw_before_markup_strip = clean_assistant
+                clean_assistant, _had_fake_tool_markup = strip_fake_tool_call_markup(clean_assistant)
+                unbacked_kind = (
+                    None
+                    if _had_fake_tool_markup
+                    else detect_unbacked_execution_claim(
+                        raw_before_markup_strip,
+                        executed_tool_names=tools_used_list,
+                        fetches_used=fetches_used,
+                        pi_sensory_calls=len(self._turn_sensory_results),
+                    )
+                )
                 wire_log = get_active_wire_logger()
                 if wire_log is not None:
                     wire_log.log_executor_chat(
@@ -828,7 +923,46 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     )
                 if ledger.preview_balance(now_after) <= self.reserve_floor_usd:
                     halted_by_reserve_floor = True
+                if (
+                    unbacked_kind is not None
+                    and not unbacked_retry_used
+                    and not halted_by_reserve_floor
+                    and (turn_idx + 1) < self.max_turns_per_dispatch
+                    and len(offered_tools) > 0
+                ):
+                    unbacked_retry_used = True
+                    self._messages.append(TurnMessage(role="assistant", content=clean_assistant))
+                    avail_names = ", ".join(t.name for t in offered_tools)
+                    self._messages.append(
+                        TurnMessage(
+                            role="user",
+                            content=(
+                                f"[执行层硬核验拦截: {unbacked_kind}] 你刚才未调用任何对应真实工具"
+                                f"（已实调工具={tools_used_list or '无'}，外网抓取={fetches_used}，感官采集={len(self._turn_sensory_results)}），"
+                                f"却在纯文本中编造了外部操作/投递回执/抓取或收音结果。"
+                                f"严禁口头伪造 message_id、HTTP 状态码表或 FM 采音结论！"
+                                f"当前窗口可用真实工具：[{avail_names}]。请立刻通过原生工具调用实际执行，或如实说明未执行。"
+                            ),
+                        )
+                    )
+                    continue
+                if unbacked_kind is not None:
+                    mail_sent_cnt = tools_used_list.count("send_home_mail")
+                    quarantine_msg = (
+                        f"[执行层硬核验拦截（{unbacked_kind}）：本次派遣实际已触发工具="
+                        f"{tools_used_list or '无'}（外网抓取={fetches_used}、感官采集={len(self._turn_sensory_results)}、"
+                        f"母港发信={mail_sent_cnt}），并未实际执行上述外部操作/发信/抓取，未产生任何真实回执或外部数据！"
+                        f"切勿将未实调工具的文字当成已送达或已核实事实；如需寄送母港家书请在带“+母港家书”权限的窗口（如 W1）发起。]"
+                    )
+                    clean_assistant = quarantine_msg
+                if clean_assistant.strip():
+                    assistant_fragments.append(clean_assistant.strip())
+                final_raw_briefing = clean_assistant
+                self._messages.append(TurnMessage(role="assistant", content=clean_assistant))
                 break
+
+            if clean_assistant.strip():
+                assistant_fragments.append(clean_assistant.strip())
 
             # Pre-validate ALL tool calls against keystore/holdout/observer isolation BEFORE executing any I/O
             for tc in resp.tool_calls:
@@ -1840,11 +1974,12 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     mail_payload.get("delivery") if isinstance(mail_payload.get("delivery"), Mapping) else {}
                 )
                 msg_id = str(delivery_info.get("message_id") or "")
+                out_mail_st = str(mail_payload.get("outbound_mail_status") or "sent_cooling_down")
                 return (
                     mail_payload,
                     None,
                     None,
-                    f"[send_home_mail({subject[:40]!r}) -> SENT message_id={msg_id} outbound_mail_status=sent_cooling_down]",
+                    f"[send_home_mail({subject[:40]!r}) -> SENT message_id={msg_id} outbound_mail_status={out_mail_st}]",
                     0.0,
                 )
             return (

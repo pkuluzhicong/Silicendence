@@ -67,6 +67,7 @@ from waystation.ledger import (
 logger = logging.getLogger("silicendence.waystation.client")
 
 FALLBACK_HTTP_STATUS_CODES = frozenset({502, 503, 504})
+TRANSIENT_RETRY_HTTP_STATUS_CODES = frozenset({429, 502, 503, 504})
 
 
 class WaystationClientError(WaystationError):
@@ -175,6 +176,7 @@ class WaystationPaymentClient:
         low_watermark_usd: float = 0.05,
         receipts_log_path: Path | None = None,
         timeout_s: float = 120.0,
+        max_transient_retries: int = 3,
         transport: httpx.AsyncBaseTransport | None = None,
         rpc_transport: httpx.AsyncBaseTransport | None = None,
         available_balance_getter: Callable[[], float | None] | None = None,
@@ -203,6 +205,7 @@ class WaystationPaymentClient:
         self._keystore_dir = keystore_dir.expanduser().resolve() if keystore_dir is not None else None
         self._receipts_log_path = receipts_log_path.expanduser().resolve() if receipts_log_path is not None else None
         self._timeout_s = float(timeout_s)
+        self.max_transient_retries = max(0, int(max_transient_retries))
         self._transport = transport
         self._rpc_transport = rpc_transport
         self._available_balance_getter = available_balance_getter
@@ -405,6 +408,62 @@ class WaystationPaymentClient:
 
         self._update_cached_balance_from_headers(resp.headers)
         return resp
+
+    async def _signed_request_with_retry(
+        self,
+        *,
+        method: str,
+        path: str,
+        json_payload: dict[str, Any] | None = None,
+    ) -> httpx.Response:
+        """Issue an Ed25519-signed request with bounded backoff retry on unbilled transient 429/502/503/504 or transport blips."""
+        attempts = 1 + max(0, int(self.max_transient_retries))
+        last_exc: Exception | None = None
+        last_resp: httpx.Response | None = None
+        for attempt in range(attempts):
+            try:
+                resp = await self._signed_request(method=method, path=path, json_payload=json_payload)
+            except WaystationTransportError as exc:
+                last_exc = exc
+                if attempt + 1 >= attempts:
+                    raise
+                delay_s = 0.0 if self._transport is not None else min(12.0, 1.5 * (2 ** attempt))
+                logger.warning(
+                    "Waystation %s %s transient transport error (attempt %d/%d): %s; retrying in %.1fs",
+                    method,
+                    path,
+                    attempt + 1,
+                    attempts,
+                    exc,
+                    delay_s,
+                )
+                if delay_s > 0.0:
+                    await asyncio.sleep(delay_s)
+                continue
+
+            if resp.status_code in TRANSIENT_RETRY_HTTP_STATUS_CODES and attempt + 1 < attempts:
+                last_resp = resp
+                delay_s = 0.0 if self._transport is not None else min(12.0, 1.5 * (2 ** attempt))
+                logger.warning(
+                    "Waystation %s %s transient HTTP %d (attempt %d/%d): %s; retrying in %.1fs",
+                    method,
+                    path,
+                    resp.status_code,
+                    attempt + 1,
+                    attempts,
+                    resp.text[:240],
+                    delay_s,
+                )
+                if delay_s > 0.0:
+                    await asyncio.sleep(delay_s)
+                continue
+
+            return resp
+
+        if last_resp is not None:
+            return last_resp
+        assert last_exc is not None
+        raise last_exc
 
     async def get_health(self) -> dict[str, Any]:
         url = f"{self.origin_url}/v1/health"
@@ -659,7 +718,7 @@ class WaystationPaymentClient:
         clean_ep = endpoint if endpoint.startswith("/") else f"/{endpoint}"
         topup_outcome = await self.ensure_prepaid_balance(force_on_402=False)
 
-        resp = await self._signed_request(method="POST", path=clean_ep, json_payload=json_payload)
+        resp = await self._signed_request_with_retry(method="POST", path=clean_ep, json_payload=json_payload)
         if resp.status_code == 402:
             self.known_balance_nano_usd = 0
             try:
@@ -670,7 +729,7 @@ class WaystationPaymentClient:
                 force_on_402=True,
                 challenge_402=challenge_obj if isinstance(challenge_obj, dict) else None,
             )
-            resp = await self._signed_request(method="POST", path=clean_ep, json_payload=json_payload)
+            resp = await self._signed_request_with_retry(method="POST", path=clean_ep, json_payload=json_payload)
 
         if resp.status_code >= 400:
             err_text = resp.text[:1000]
@@ -778,7 +837,7 @@ class WaystationPaymentClient:
         full_path = f"{clean_ep}?{urlencode(clean_params)}" if clean_params else clean_ep
         topup_outcome = await self.ensure_prepaid_balance(force_on_402=False)
 
-        resp = await self._signed_request(method="GET", path=full_path, json_payload=None)
+        resp = await self._signed_request_with_retry(method="GET", path=full_path, json_payload=None)
         if resp.status_code == 402:
             self.known_balance_nano_usd = 0
             try:
@@ -789,7 +848,7 @@ class WaystationPaymentClient:
                 force_on_402=True,
                 challenge_402=challenge_obj if isinstance(challenge_obj, dict) else None,
             )
-            resp = await self._signed_request(method="GET", path=full_path, json_payload=None)
+            resp = await self._signed_request_with_retry(method="GET", path=full_path, json_payload=None)
 
         if resp.status_code >= 400:
             err_text = resp.text[:1000]

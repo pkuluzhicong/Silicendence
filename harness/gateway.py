@@ -125,6 +125,7 @@ def resolve_sleep_schedule_duration(
     else:
         raw_dur = args.get("duration_s")
         if raw_dur is None or isinstance(raw_dur, bool):
+            example_dur = min(max_sleep_duration_s, max(min_sleep_duration_s, 600))
             return (
                 0,
                 "",
@@ -132,7 +133,12 @@ def resolve_sleep_schedule_duration(
                 {
                     "ok": False,
                     "error": "invalid_duration",
-                    "message": "Provide either next_wakeup_utc (UTC ISO-8601) or an integer duration_s.",
+                    "min_sleep_duration_s": min_sleep_duration_s,
+                    "max_sleep_duration_s": max_sleep_duration_s,
+                    "message": (
+                        f"Provide either next_wakeup_utc (UTC ISO-8601) or an integer duration_s "
+                        f"within [{min_sleep_duration_s}..{max_sleep_duration_s}] (e.g. duration_s={example_dur})."
+                    ),
                 },
             )
         try:
@@ -458,11 +464,14 @@ SLEEP_ONLY_TOOLS: tuple[ToolSpec, ...] = (
                 },
                 "duration_s": {
                     "type": "integer",
-                    "description": "Optional sleep duration in seconds before next alarm (used when `next_wakeup_utc` is omitted).",
+                    "description": (
+                        "Sleep duration in seconds before next alarm (pick an integer within <sleep_duration_bounds_s>, "
+                        "e.g. 600; if `next_wakeup_utc` is also provided, `next_wakeup_utc` takes precedence)."
+                    ),
                 },
                 "intention": {"type": "string", "description": "Explicit cross-time intention for the next wakeup."},
             },
-            "required": ["commit_msg", "intention"],
+            "required": ["commit_msg", "duration_s", "intention"],
         },
     ),
     MANAGE_WORKSPACES_TOOL,

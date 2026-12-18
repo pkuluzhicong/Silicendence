@@ -520,6 +520,23 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"On-chain `AllowanceModule` reset period in minutes (default: {DEFAULT_SAFE_RESET_MINUTES}).",
     )
     h_safe_p.add_argument(
+        "--reset-spent",
+        action="store_true",
+        help="Include `AllowanceModule.resetAllowance(operator, token)` in MultiSend to zero out current period spent.",
+    )
+    h_safe_p.add_argument(
+        "--max-per-grant-usdc",
+        type=float,
+        default=None,
+        help="Optional local `home_treasury_policy.json` max_per_grant_usdc override synced upon setup-safe.",
+    )
+    h_safe_p.add_argument(
+        "--max-daily-total-usdc",
+        type=float,
+        default=None,
+        help="Optional local `home_treasury_policy.json` max_daily_total_usdc override synced upon setup-safe.",
+    )
+    h_safe_p.add_argument(
         "--owner-key-env",
         default=None,
         help="Temporary env var holding Safe Owner private key for offline EIP-712 SafeTx signing (zero disk residue).",
@@ -812,11 +829,39 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional circadian daily wakeup preference anchor in 24-hour 'HH:MM' UTC (e.g. '07:00').",
     )
     t_init_p.add_argument(
+        "--max-wake-turns",
+        dest="max_wake_turns",
+        type=int,
+        default=None,
+        help="Optional `max_wake_turns` cap per WAKE cycle (default: 24).",
+    )
+    t_init_p.add_argument(
+        "--max-dispatches-per-cycle",
+        dest="max_dispatches_per_cycle",
+        type=int,
+        default=None,
+        help="Optional `executor_max_dispatches_per_cycle` cap (default: 8).",
+    )
+    t_init_p.add_argument(
         "--max-external-fetches-per-cycle",
         dest="max_external_fetches_per_cycle",
         type=int,
         default=10,
         help="Shared cycle-wide external sensory fetch quota across all workspaces (default: 10).",
+    )
+    t_init_p.add_argument(
+        "--sleep-trigger-ceiling-tokens",
+        dest="sleep_trigger_ceiling_tokens",
+        type=int,
+        default=None,
+        help="Optional `sleep_trigger_ceiling_tokens` cognitive fatigue ceiling (default: 32000).",
+    )
+    t_init_p.add_argument(
+        "--max-outbound-mails-per-cycle",
+        dest="max_outbound_mails_per_cycle",
+        type=int,
+        default=None,
+        help="Optional `max_outbound_mails_per_cycle` outbound home-letter cap (default: 1).",
     )
     t_init_p.add_argument(
         "--temperament",
@@ -966,6 +1011,39 @@ def build_parser() -> argparse.ArgumentParser:
     )
     t_rel_p.add_argument("--min-sleep-s", type=int, default=None, help="Optional `min_sleep_duration_s` override.")
     t_rel_p.add_argument("--max-sleep-s", type=int, default=None, help="Optional `max_sleep_duration_s` override.")
+    t_rel_p.add_argument("--min-sleep-duration-s", dest="min_sleep_duration_s_alias", type=int, default=None, help="Alias for `--min-sleep-s`.")
+    t_rel_p.add_argument("--max-sleep-duration-s", dest="max_sleep_duration_s_alias", type=int, default=None, help="Alias for `--max-sleep-s`.")
+    t_rel_p.add_argument("--max-wake-turns", type=int, default=None, help="Optional `max_wake_turns` override in `config.yaml`.")
+    t_rel_p.add_argument(
+        "--max-dispatches-per-cycle",
+        type=int,
+        default=None,
+        help="Optional `executor_max_dispatches_per_cycle` override in `config.yaml`.",
+    )
+    t_rel_p.add_argument(
+        "--max-external-fetches-per-cycle",
+        type=int,
+        default=None,
+        help="Optional `max_external_fetches_per_cycle` override synced to BOTH `config.yaml` and `traveler.yaml`.",
+    )
+    t_rel_p.add_argument(
+        "--sleep-trigger-ceiling-tokens",
+        type=int,
+        default=None,
+        help="Optional `sleep_trigger_ceiling_tokens` override in `config.yaml`.",
+    )
+    t_rel_p.add_argument(
+        "--waystation-topup-tranche-usd",
+        type=float,
+        default=None,
+        help="Optional `waystation_topup_tranche_usd` override in `config.yaml`.",
+    )
+    t_rel_p.add_argument(
+        "--max-outbound-mails-per-cycle",
+        type=int,
+        default=None,
+        help="Optional `max_outbound_mails_per_cycle` override in `config.yaml`.",
+    )
     t_rel_p.add_argument(
         "--executor-reasoning",
         default=None,
@@ -1143,6 +1221,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="Optional additional literal secret/host/wallet string to redact (repeatable).",
+    )
+    t_exp_p.add_argument(
+        "--max-part-bytes",
+        type=int,
+        default=2_400_000,
+        help="Maximum UTF-8 bytes per exported Markdown part before auto-chunking by cycle (default: 2400000; 0 disables chunking).",
     )
     t_exp_p.add_argument("--json", action="store_true", dest="as_json", help="Emit export receipt as JSON.")
 
@@ -2036,6 +2120,9 @@ def _cmd_home(args: argparse.Namespace) -> int:
                 salt_nonce=args.salt_nonce,
                 daily_cap_usdc=args.daily_cap_usdc,
                 reset_minutes=args.reset_minutes,
+                reset_spent=bool(args.reset_spent),
+                max_per_grant_usdc=args.max_per_grant_usdc,
+                max_daily_total_usdc=args.max_daily_total_usdc,
                 owner_key_env=args.owner_key_env,
                 owner_signature=args.owner_signature,
                 serve_browser_signer=bool(args.serve_browser_signer),
@@ -2216,6 +2303,11 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             subconscious_mode=args.subconscious_mode,
             awakening_stance=args.awakening_stance,
             workspace_architecture_mode=args.workspace_mode,
+            max_wake_turns=args.max_wake_turns,
+            max_dispatches_per_cycle=args.max_dispatches_per_cycle,
+            max_external_fetches_per_cycle=int(args.max_external_fetches_per_cycle),
+            sleep_trigger_ceiling_tokens=args.sleep_trigger_ceiling_tokens,
+            max_outbound_mails_per_cycle=args.max_outbound_mails_per_cycle,
             initial_wakeup_utc=args.wake_at,
             seed_genesis_pack=not bool(args.no_seed_pack),
             temperament_override=args.temperament,
@@ -2322,14 +2414,16 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             cycles=parsed_cycles,
             title=args.title,
             extra_redact_literals=list(args.redact or ()),
+            max_part_bytes=int(args.max_part_bytes),
         )
         if args.as_json:
             print(json.dumps(receipt, ensure_ascii=False, indent=2))
         else:
+            part_info = f", parts={receipt['part_count']}" if receipt.get("chunked") else ""
             print(
                 f"Exported sanitized Wire-Level Context transcript ({receipt['mode']}, "
                 f"cycles={receipt['cycles']}, wire_records={receipt['wire_records']}, "
-                f"bytes={receipt['bytes_written']}) -> {receipt['out_path']}"
+                f"bytes={receipt['total_bytes_written']}{part_info}) -> {receipt['out_path']}"
             )
         return 0
 
@@ -2523,6 +2617,16 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                 f"  Return Runway     : ${mr['available_budget_usd']:.2f} available "
                 f"(homing_floor=${mr['homing_reserve_floor_usd']:.2f}, sleep_floor=${mr['sleep_reserve_floor_usd']:.2f})"
             )
+            lcm = status.get("last_cycle_metrics")
+            if isinstance(lcm, dict):
+                print(
+                    f"  Last Cycle Wake   : cycle={lcm.get('cycle_id')} | "
+                    f"active={lcm.get('wake_active_duration_s', 0.0):.1f}s | "
+                    f"turns={lcm.get('wake_turns', 0)} | dispatches={lcm.get('executor_dispatches', 0)} | "
+                    f"fetches={lcm.get('external_fetches_used', 0)} | "
+                    f"workspaces={lcm.get('distinct_workspaces_visited', 0)} | "
+                    f"peak_fatigue={float(lcm.get('peak_fatigue_ratio', 0.0)) * 100.0:.1f}%"
+                )
         return 0
 
     if args.traveler_cmd == "relaunch":
@@ -2542,8 +2646,18 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             return_deadline_utc=args.return_deadline_utc,
             duration_hours=args.duration_hours,
             wake_at=args.wake_at,
-            min_sleep_duration_s=args.min_sleep_s,
-            max_sleep_duration_s=args.max_sleep_s,
+            min_sleep_duration_s=(
+                args.min_sleep_s if args.min_sleep_s is not None else args.min_sleep_duration_s_alias
+            ),
+            max_sleep_duration_s=(
+                args.max_sleep_s if args.max_sleep_s is not None else args.max_sleep_duration_s_alias
+            ),
+            max_wake_turns=args.max_wake_turns,
+            max_dispatches_per_cycle=args.max_dispatches_per_cycle,
+            max_external_fetches_per_cycle=args.max_external_fetches_per_cycle,
+            sleep_trigger_ceiling_tokens=args.sleep_trigger_ceiling_tokens,
+            waystation_topup_tranche_usd=args.waystation_topup_tranche_usd,
+            max_outbound_mails_per_cycle=args.max_outbound_mails_per_cycle,
             executor_reasoning_mode=args.executor_reasoning,
             subconscious_mode=args.subconscious_mode,
             external_fetch_max_bytes=args.external_fetch_max_bytes,

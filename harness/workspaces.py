@@ -189,6 +189,7 @@ class OpenWorkspace:
     consecutive_empty_or_error_turns: int = 0
     last_yield_score: float = 0.0
     cycle_receipt_summary: list[str] = field(default_factory=list)
+    cycle_visited_urls: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.workspace_id = str(self.workspace_id or "").strip() or "ws-001"
@@ -304,6 +305,55 @@ class OpenWorkspace:
             self.cycle_receipt_summary.append(rcpt)
         return clean_note
 
+    def record_visited_urls(
+        self,
+        visited_urls: Sequence[Mapping[str, Any]],
+        *,
+        max_items: int = 8,
+    ) -> None:
+        """Record compact deduplicated `'{final_url} (HTTP {status_code})'` entries visited in this cycle."""
+        cap = max(1, int(max_items))
+        for item in visited_urls:
+            if not isinstance(item, Mapping):
+                continue
+            raw_url = str(item.get("final_url") or item.get("url") or "").strip()
+            if not raw_url:
+                continue
+            status_code = item.get("status_code")
+            label = f"{raw_url} (HTTP {status_code})" if status_code is not None else raw_url
+            clean_entry = _clean_single_line(label, max_chars=180)
+            if not clean_entry:
+                continue
+            if clean_entry in self.cycle_visited_urls:
+                self.cycle_visited_urls.remove(clean_entry)
+            self.cycle_visited_urls.append(clean_entry)
+            if len(self.cycle_visited_urls) > cap:
+                del self.cycle_visited_urls[:-cap]
+
+    def format_visited_urls_citation(self, *, max_chars: int = 200) -> str:
+        """Format compact `[已核出处: url1 (HTTP 200); ...]` tail citation bounded by `max_chars`."""
+        if not self.cycle_visited_urls:
+            return ""
+        limit = max(24, int(max_chars))
+        prefix = "[已核出处: "
+        suffix = "]"
+        inner_cap = limit - len(prefix) - len(suffix)
+        kept: list[str] = []
+        used_len = 0
+        for entry in self.cycle_visited_urls:
+            sep_len = 2 if kept else 0
+            if used_len + sep_len + len(entry) <= inner_cap:
+                kept.append(entry)
+                used_len += sep_len + len(entry)
+            else:
+                if not kept:
+                    clipped = entry[: max(1, inner_cap - 3)].rstrip() + "..."
+                    kept.append(clipped)
+                elif used_len + 5 <= inner_cap:
+                    kept.append("...")
+                break
+        return sanitize_untrusted_text(f"{prefix}{'; '.join(kept)}{suffix}")[:limit]
+
     def reset_cycle_transients(self) -> None:
         """Clear intra-cycle raw dialogue turns & counters across SLEEP while keeping metadata & `last_note`."""
         self.dialogue_turns.clear()
@@ -311,6 +361,7 @@ class OpenWorkspace:
         self.consecutive_empty_or_error_turns = 0
         self.last_yield_score = 0.0
         self.cycle_receipt_summary.clear()
+        self.cycle_visited_urls.clear()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -621,6 +672,59 @@ class WorkspaceRegistry:
             target.archived = False
         return target
 
+    def is_protected_close_anchor(
+        self,
+        ws: OpenWorkspace,
+        *,
+        is_traveler: bool = False,
+    ) -> bool:
+        """Return True when `[决断: CLOSE]` must reset rather than archive `ws` (`origin=='seed'` or sole mail anchor)."""
+        if ws.origin == "seed":
+            return True
+        if is_traveler and ws.capabilities.allow_mail_send:
+            other_mail_active = any(
+                other.handle != ws.handle and other.capabilities.allow_mail_send
+                for other in self.active_workspaces()
+            )
+            if not other_mail_active:
+                return True
+        return False
+
+    def ensure_seed_and_mail_anchors_active(self, *, is_traveler: bool = True) -> list[str]:
+        """Auto-restore archived `origin=='seed'` main desk(s) and guarantee a live mail-send window for Travelers."""
+        restored: list[str] = []
+        for w in self.workspaces:
+            if w.origin == "seed" and w.archived:
+                w.archived = False
+                w.dialogue_turns.clear()
+                w.cycle_visited_urls.clear()
+                restored.append(w.handle)
+        if is_traveler and not any(w.capabilities.allow_mail_send for w in self.active_workspaces()):
+            archived_mail = [w for w in self.workspaces if w.archived and w.capabilities.allow_mail_send]
+            if archived_mail:
+                archived_mail.sort(key=lambda item: (0 if item.origin == "seed" else 1, item.created_cycle, item.handle))
+                target = archived_mail[0]
+                target.archived = False
+                target.dialogue_turns.clear()
+                target.cycle_visited_urls.clear()
+                if target.handle not in restored:
+                    restored.append(target.handle)
+            else:
+                active = self.active_workspaces()
+                if active:
+                    seed_active = next((w for w in active if w.origin == "seed"), active[0])
+                    seed_active.capabilities = WorkspaceCapabilityFlags(
+                        allow_external_fetch=seed_active.capabilities.allow_external_fetch,
+                        allow_vault_read=seed_active.capabilities.allow_vault_read,
+                        allow_mail_send=True,
+                        allow_notes=seed_active.capabilities.allow_notes,
+                        allow_interactive_media=seed_active.capabilities.allow_interactive_media,
+                        phase_transition=seed_active.capabilities.phase_transition,
+                    )
+                    if seed_active.handle not in restored:
+                        restored.append(seed_active.handle)
+        return restored
+
     def archive_workspace(self, handle_or_id: str) -> tuple[bool, str]:
         """Retire an unused workspace while guaranteeing at least 1 active dialogue workspace remains."""
         target = self.get(handle_or_id, include_archived=True)
@@ -876,6 +980,19 @@ _TRUTHY_TOKENS = frozenset({"yes", "true", "1", "on", "是"})
 _FALSY_TOKENS = frozenset({"no", "false", "0", "off", "否", "无"})
 
 
+_NATURAL_MAIL_INTENT_KEYWORDS: tuple[str, ...] = (
+    "带发信权限",
+    "开启发信",
+    "发信权限",
+    "家书权限",
+    "发信窗口",
+    "寄家书",
+    "给母港写信",
+    "给母港回信",
+    "收官家书",
+)
+
+
 @dataclass(frozen=True)
 class ParsedNewWorkspaceDeclaration:
     title: str
@@ -889,7 +1006,7 @@ def parse_new_workspace_declaration(
     *,
     is_traveler: bool = False,
 ) -> ParsedNewWorkspaceDeclaration:
-    """Forgivingly parse `[标题 | fetch=yes/no]` or free-form `NEW` output."""
+    """Forgivingly parse `[标题 | fetch=yes/no | mail=yes/no]` or free-form `NEW` output."""
     cleaned = sanitize_untrusted_text(str(raw_text or "")).strip()
     cleaned = re.sub(r"^\s*\[?\s*新建工作区[^\]]*\]?\s*[:：]?\s*", "", cleaned).strip()
     if not cleaned:
@@ -902,7 +1019,7 @@ def parse_new_workspace_declaration(
 
     allow_fetch: bool | None = None
     allow_vault: bool | None = None
-    allow_mail: bool = False
+    explicit_mail_flag: bool | None = None
     title = ""
     utterance = ""
 
@@ -920,23 +1037,32 @@ def parse_new_workspace_declaration(
             tok_v = m_v.group(1).lower()
             allow_vault = tok_v.lower() in _TRUTHY_TOKENS and tok_v.lower() not in _FALSY_TOKENS
         m_m = _MAIL_FLAG_RE.search(opts_str)
-        if m_m is not None and is_traveler:
+        if m_m is not None:
             tok_m = m_m.group(1).lower()
-            allow_mail = tok_m in _TRUTHY_TOKENS and tok_m not in _FALSY_TOKENS
+            explicit_mail_flag = tok_m in _TRUTHY_TOKENS and tok_m not in _FALSY_TOKENS
         if allow_fetch is False and allow_vault is None:
             # `[标题 | fetch=no]` defaults to pure quiet reflection/scratchpad unless `vault=yes` was requested
             allow_vault = False
     else:
-        # Check inline `fetch=no` anywhere at head or `标题：首句`
-        m_f_any = _FETCH_FLAG_RE.search(cleaned[:120])
+        # Check inline `fetch=...` / `vault=...` / `mail=...` anywhere at head or `标题：首句`
+        cleaned_no_flag = cleaned
+        m_f_any = _FETCH_FLAG_RE.search(cleaned_no_flag[:160])
         if m_f_any is not None:
             tok = m_f_any.group(1).lower()
             allow_fetch = tok in _TRUTHY_TOKENS and tok not in _FALSY_TOKENS
             if allow_fetch is False:
                 allow_vault = False
-            cleaned_no_flag = _FETCH_FLAG_RE.sub("", cleaned, count=1).strip(" |:：-")
-        else:
-            cleaned_no_flag = cleaned
+            cleaned_no_flag = _FETCH_FLAG_RE.sub("", cleaned_no_flag, count=1).strip(" |:：-")
+        m_v_any = _VAULT_FLAG_RE.search(cleaned_no_flag[:160])
+        if m_v_any is not None:
+            tok_v = m_v_any.group(1).lower()
+            allow_vault = tok_v in _TRUTHY_TOKENS and tok_v not in _FALSY_TOKENS
+            cleaned_no_flag = _VAULT_FLAG_RE.sub("", cleaned_no_flag, count=1).strip(" |:：-")
+        m_m_any = _MAIL_FLAG_RE.search(cleaned_no_flag[:160])
+        if m_m_any is not None:
+            tok_m = m_m_any.group(1).lower()
+            explicit_mail_flag = tok_m in _TRUTHY_TOKENS and tok_m not in _FALSY_TOKENS
+            cleaned_no_flag = _MAIL_FLAG_RE.sub("", cleaned_no_flag, count=1).strip(" |:：-")
 
         m_colon = re.match(r"^([^:：\n]{2,36})\s*[:：]\s*(.+)$", cleaned_no_flag, flags=re.DOTALL)
         if m_colon is not None:
@@ -948,6 +1074,14 @@ def parse_new_workspace_declaration(
             utterance = cleaned_no_flag.strip()
 
     lower_combo = f"{title} {utterance}".lower()
+    raw_combo = f"{title} {utterance}"
+    if is_traveler:
+        if explicit_mail_flag is not None:
+            allow_mail = bool(explicit_mail_flag)
+        else:
+            allow_mail = any(kw in raw_combo for kw in _NATURAL_MAIL_INTENT_KEYWORDS)
+    else:
+        allow_mail = False
     is_pure_introspection = any(
         kw in lower_combo
         for kw in ("生理", "节律", "内省", "自察", "随想", "札记", "不联网", "不外派", "托举", "疲劳体感")

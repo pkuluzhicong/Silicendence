@@ -674,6 +674,7 @@ class HarnessConfig:
     max_episodic_archive_chars: int = 8000
     max_inbound_mails_per_cycle: int = 3
     max_inbound_mail_chars_per_cycle: int = 4000
+    max_outbound_mails_per_cycle: int = 1
     keep_uncompressed_wire_cycles: int = 4
     max_verbose_log_bytes: int = 5 * 1024 * 1024
 
@@ -871,6 +872,8 @@ class HarnessConfig:
             raise ValueError("max_inbound_mails_per_cycle must be >= 1")
         if int(self.max_inbound_mail_chars_per_cycle) < 256:
             raise ValueError("max_inbound_mail_chars_per_cycle must be >= 256")
+        if int(self.max_outbound_mails_per_cycle) < 1:
+            raise ValueError("max_outbound_mails_per_cycle must be >= 1")
         if int(self.max_persisted_cost_events) < 1:
             raise ValueError("max_persisted_cost_events must be >= 1")
         if int(self.keep_uncompressed_wire_cycles) < 1:
@@ -1017,6 +1020,7 @@ class HarnessConfig:
             max_episodic_archive_chars=int(data.get("max_episodic_archive_chars", 8000)),
             max_inbound_mails_per_cycle=int(data.get("max_inbound_mails_per_cycle", 3)),
             max_inbound_mail_chars_per_cycle=int(data.get("max_inbound_mail_chars_per_cycle", 4000)),
+            max_outbound_mails_per_cycle=int(data.get("max_outbound_mails_per_cycle", 1)),
             keep_uncompressed_wire_cycles=int(data.get("keep_uncompressed_wire_cycles", 4)),
             max_verbose_log_bytes=int(data.get("max_verbose_log_bytes", 5 * 1024 * 1024)),
             min_sleep_duration_s=int(data.get("min_sleep_duration_s", 300)),

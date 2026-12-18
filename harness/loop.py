@@ -746,13 +746,19 @@ class HarnessRunner:
         )
         day_trace_entries: list[str] = []
 
-        def _append_day_trace(ws_handle: str, ws_title: str, detail: str) -> None:
+        def _append_day_trace(
+            ws_handle: str,
+            ws_title: str,
+            detail: str,
+            *,
+            max_chars: int = 140,
+        ) -> None:
             step_no = len(day_trace_entries) + 1
             raw_line = (
                 f"[今日第{step_no}步 @ {ws_handle}·{ws_title[:12]}] {detail}"
                 f"（余外网额度 {cycle_fetch_quota.remaining}/{cycle_fetch_quota.limit}）"
             )
-            formatted = ContextAssembler.format_day_trace_entry(raw_line, max_chars=140)
+            formatted = ContextAssembler.format_day_trace_entry(raw_line, max_chars=max_chars)
             if formatted:
                 day_trace_entries.append(formatted)
                 if len(day_trace_entries) > 8:
@@ -815,6 +821,9 @@ class HarnessRunner:
         executor_dispatches = 0
         consecutive_idle_wake_ticks = 0
         peak_uncompacted_tokens = 0
+        shared_prefix_token_baseline: int | None = None
+        active_wake_exertion_tokens = 0
+        latest_branch_net_tokens = 0
         habituation_events = 0
         external_fetch_attempts = 0
         external_fetch_successes = 0
@@ -901,6 +910,7 @@ class HarnessRunner:
                         step_kind: str,
                     ) -> RawCompletionResponse:
                         nonlocal uncompacted_tokens, peak_uncompacted_tokens
+                        nonlocal shared_prefix_token_baseline, active_wake_exertion_tokens, latest_branch_net_tokens
                         raw_resp = await self.primary_adapter.complete_raw(raw_req)
                         now_raw = self._now()
                         raw_cost = compute_usage_cost_usd(self.config.primary_model, raw_resp.usage)
@@ -936,11 +946,19 @@ class HarnessRunner:
                             model=raw_resp.model or self.config.primary_model.model,
                             cycle_id=cycle_id,
                         )
-                        uncompacted_tokens = _update_context_watermark(
-                            uncompacted_tokens,
-                            raw_resp.usage,
-                            raw_resp.text,
-                        )
+                        if shared_prefix_token_baseline is None:
+                            shared_prefix_token_baseline = (
+                                max(0, int(raw_resp.usage.prompt_tokens) - 250)
+                                if int(raw_resp.usage.prompt_tokens) > 2000
+                                else 0
+                            )
+                        active_wake_exertion_tokens += max(20, int(raw_resp.usage.completion_tokens))
+                        if raw_resp.usage.total_tokens > 0:
+                            branch_net_tokens = max(0, int(raw_resp.usage.total_tokens) - shared_prefix_token_baseline)
+                        else:
+                            branch_net_tokens = latest_branch_net_tokens + _estimate_text_tokens(raw_resp.text)
+                        latest_branch_net_tokens = branch_net_tokens
+                        uncompacted_tokens = max(branch_net_tokens, active_wake_exertion_tokens)
                         peak_uncompacted_tokens = max(peak_uncompacted_tokens, uncompacted_tokens)
                         self._append_cycle_log(
                             cycle_log_path,
@@ -989,6 +1007,7 @@ class HarnessRunner:
                         has_unread_inbox_signal=bool(inbox_receipts) and wake_turns == 1,
                         cycle_id=cycle_id,
                         max_cycles=None,
+                        expected_wake_dispatches=self.config.executor_max_dispatches_per_cycle,
                     )
                     try:
                         tree_out = await execute_workspace_tree_wake_turn(
@@ -1120,39 +1139,94 @@ class HarnessRunner:
                             )
                             closing_utt = tree_out.utterance.strip()
                             note_text = closing_utt or "本窗阶段性收尾合上。"
+                            url_cite = close_ws.format_visited_urls_citation(max_chars=180)
+                            trace_url_cite = close_ws.format_visited_urls_citation(max_chars=110)
+                            visited_urls_snapshot = list(close_ws.cycle_visited_urls)
+                            note_with_urls = f"{note_text} {url_cite}".strip() if url_cite else note_text
                             close_ws.record_closing_note(
-                                note_text,
+                                note_with_urls,
                                 phase_exit="CLOSE",
                                 cycle_id=cycle_id,
                             )
-                            if closing_utt:
+                            if closing_utt or url_cite:
+                                base_prefix = f"[{close_ws.handle} {close_ws.title}] "
+                                if url_cite:
+                                    avail_body = max(
+                                        16,
+                                        self.config.max_cycle_note_chars - len(base_prefix) - len(url_cite) - 1,
+                                    )
+                                    trimmed_body = (closing_utt or note_text)[:avail_body].rstrip()
+                                    raw_close_note = f"{base_prefix}{trimmed_body} {url_cite}"
+                                else:
+                                    raw_close_note = f"{base_prefix}{closing_utt}"
                                 stored_close_note, _ = clamp_cycle_note_text(
-                                    f"[{close_ws.handle} {close_ws.title}] {closing_utt}",
+                                    raw_close_note,
                                     max_chars=self.config.max_cycle_note_chars,
                                 )
                                 if stored_close_note:
                                     workspace.cycle_notes.append(stored_close_note)
-                            if len(live_workspace_registry.active_workspaces()) > 1:
+
+                            is_protected_anchor = live_workspace_registry.is_protected_close_anchor(
+                                close_ws,
+                                is_traveler=False,
+                            )
+                            seed_or_mail_anchor_reset = False
+                            if not is_protected_anchor and len(live_workspace_registry.active_workspaces()) > 1:
                                 archived_ok, _ = live_workspace_registry.archive_workspace(close_ws.handle)
                                 workspace.record_action(
-                                    f"workspace_inline_close[{close_ws.handle}](archived={archived_ok}, note={note_text[:80]!r})"
+                                    f"workspace_inline_close[{close_ws.handle}](archived={archived_ok}, note={note_with_urls[:80]!r})"
+                                )
+                                trace_detail = (
+                                    f"收尾合上窗口：{note_text[:30]} {trace_url_cite}"
+                                    if trace_url_cite
+                                    else f"收尾合上窗口：{note_text[:36]}"
                                 )
                                 _append_day_trace(
                                     close_ws.handle,
                                     close_ws.title,
-                                    f"收尾合上窗口：{note_text[:36]}",
+                                    trace_detail,
+                                    max_chars=220 if trace_url_cite else 140,
+                                )
+                            elif is_protected_anchor:
+                                archived_ok = False
+                                seed_or_mail_anchor_reset = True
+                                close_ws.dialogue_turns.clear()
+                                close_ws.cycle_visited_urls.clear()
+                                workspace.record_action(
+                                    f"workspace_inline_close[{close_ws.handle}](archived=False, seed_or_mail_anchor_reset=True, note={note_with_urls[:80]!r})"
+                                )
+                                trace_detail = (
+                                    f"种子/主窗清空重置留桌：{note_text[:28]} {trace_url_cite}"
+                                    if trace_url_cite
+                                    else f"种子/主窗清空重置留桌：{note_text[:36]}"
+                                )
+                                _append_day_trace(
+                                    close_ws.handle,
+                                    close_ws.title,
+                                    trace_detail,
+                                    max_chars=220 if trace_url_cite else 140,
                                 )
                             else:
                                 archived_ok = False
                                 close_ws.dialogue_turns.clear()
+                                close_ws.cycle_visited_urls.clear()
                                 workspace.record_action(
-                                    f"workspace_inline_close[{close_ws.handle}](archived=False, sole_active_reset=True, note={note_text[:80]!r})"
+                                    f"workspace_inline_close[{close_ws.handle}](archived=False, sole_active_reset=True, note={note_with_urls[:80]!r})"
+                                )
+                                trace_detail = (
+                                    f"唯一活跃窗清空重置：{note_text[:28]} {trace_url_cite}"
+                                    if trace_url_cite
+                                    else f"唯一活跃窗清空重置：{note_text[:36]}"
                                 )
                                 _append_day_trace(
                                     close_ws.handle,
                                     close_ws.title,
-                                    f"唯一活跃窗清空重置：{note_text[:36]}",
+                                    trace_detail,
+                                    max_chars=220 if trace_url_cite else 140,
                                 )
+                            active_wake_exertion_tokens += 40
+                            uncompacted_tokens = max(latest_branch_net_tokens, active_wake_exertion_tokens)
+                            peak_uncompacted_tokens = max(peak_uncompacted_tokens, uncompacted_tokens)
                             self._append_cycle_log(
                                 cycle_log_path,
                                 "workspace_inline_closed",
@@ -1160,8 +1234,10 @@ class HarnessRunner:
                                     "turn": wake_turns,
                                     "workspace": close_ws.handle,
                                     "archived": archived_ok,
+                                    "seed_or_mail_anchor_reset": seed_or_mail_anchor_reset,
+                                    "visited_urls": visited_urls_snapshot,
                                     "remaining_active_handles": [w.handle for w in live_workspace_registry.active_workspaces()],
-                                    "closing_note": note_text[:160],
+                                    "closing_note": note_with_urls[:220],
                                 },
                             )
                             gate_net.record_step_outcome(
@@ -1232,7 +1308,9 @@ class HarnessRunner:
                                 ),
                                 prev_sensors=sensors,
                             )
-                            uncompacted_tokens += _estimate_text_tokens(quiet_ack)
+                            active_wake_exertion_tokens += 40
+                            uncompacted_tokens = max(latest_branch_net_tokens, active_wake_exertion_tokens)
+                            peak_uncompacted_tokens = max(peak_uncompacted_tokens, uncompacted_tokens)
                             continue
 
                         if executor_dispatches >= self.config.executor_max_dispatches_per_cycle:
@@ -1291,6 +1369,7 @@ class HarnessRunner:
                             continue
 
                         any_http_ok = False
+                        active_ws.record_visited_urls(exec_res.visited_urls)
                         for u_item in exec_res.visited_urls:
                             external_fetch_attempts += 1
                             if bool(u_item.get("ok")):
@@ -1334,7 +1413,17 @@ class HarnessRunner:
                             if exec_res.sensory_projections
                             else briefing_xml
                         )
-                        uncompacted_tokens += _estimate_text_tokens(combined_briefing_xml)
+                        sensory_frames = (
+                            int(exec_res.pi_sensory_calls)
+                            if int(exec_res.pi_sensory_calls) > 0
+                            else len(exec_res.sensory_projections)
+                        )
+                        active_wake_exertion_tokens += (
+                            _estimate_text_tokens(exec_res.briefing)
+                            + 180 * max(0, int(exec_res.steps_used))
+                            + 250 * sensory_frames
+                        )
+                        uncompacted_tokens = max(latest_branch_net_tokens, active_wake_exertion_tokens)
                         peak_uncompacted_tokens = max(peak_uncompacted_tokens, uncompacted_tokens)
                         self._append_cycle_log(
                             cycle_log_path,
@@ -2071,6 +2160,7 @@ class HarnessRunner:
             if executor_tabs:
                 await asyncio.gather(*(ex.close_cycle() for ex in executor_tabs.values()))
 
+        wake_active_duration_s = round(max(0.0, (self._now() - cycle_start_dt).total_seconds()), 2)
         # Persist state transition into SLEEP (still keeping `in_progress_cycle_id = cycle_id` until commit!)
         state.mode = "SLEEP"
         state.uncompacted_cycle_tokens = uncompacted_tokens
@@ -2220,7 +2310,7 @@ class HarnessRunner:
                     workspace.provenance_lint_warning = False
                 workspace.pending_sleep_proposal = SleepCommitProposal(
                     commit_msg="sleep(fallback): auto-commit after exhausting max_sleep_turns",
-                    duration_s=max(3600, self.config.min_sleep_duration_s),
+                    duration_s=min(self.config.max_sleep_duration_s, max(self.config.min_sleep_duration_s, 3600)),
                     intention=state.prior_sleep_intention or "恢复清醒后复盘上一周期未完成事项。",
                 )
                 break
@@ -2776,6 +2866,19 @@ class HarnessRunner:
                 "auto_archived_handles": ws_sweep["auto_archived_handles"],
                 "pruned_tombstone_handles": ws_sweep["pruned_tombstone_handles"],
                 "created_episode_ids": list(workspace.created_episode_ids),
+                "wake_active_duration_s": wake_active_duration_s,
+                "wake_turns": wake_turns,
+                "executor_dispatches": executor_dispatches,
+                "external_fetches_used": int(cycle_fetch_quota.used),
+                "distinct_workspaces_visited": distinct_visited,
+                "peak_fatigue_ratio": round(
+                    min(
+                        1.0,
+                        max(peak_uncompacted_tokens, uncompacted_tokens)
+                        / float(max(1, self.config.sleep_trigger_ceiling_tokens)),
+                    ),
+                    4,
+                ),
             },
         )
 

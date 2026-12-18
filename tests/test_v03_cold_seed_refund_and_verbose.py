@@ -47,6 +47,7 @@ from harness.x402 import (
     ERC20_BALANCE_OF_SELECTOR,
     USDC_ATOMIC_PER_UNIT,
     USDC_REFUND_BINARY_DENOMINATIONS,
+    USDC_REFUND_BINARY_TIERS,
     USDCRefundVoucherBundle,
     X402Config,
     X402RefundExpiredError,
@@ -410,10 +411,10 @@ async def test_genesis_cold_seed_capsule_and_deadman_timelock_refund_e2e(
     assert deadman_bundle.valid_after == expected_unlock_after
     assert deadman_bundle.valid_before == expected_unlock_after + 180 * 86400
     assert deadman_bundle.exact_voucher is None
-    assert len(deadman_bundle.binary_vouchers) == 18
+    assert len(deadman_bundle.binary_vouchers) == USDC_REFUND_BINARY_TIERS
     assert tuple(v.value_atomic for v in deadman_bundle.binary_vouchers) == USDC_REFUND_BINARY_DENOMINATIONS
-    assert deadman_bundle.binary_max_cover_atomic == 26_214_300  # $26.2143 USDC
-    assert len({v.nonce_hex for v in deadman_bundle.binary_vouchers}) == 18
+    assert deadman_bundle.binary_max_cover_atomic == sum(USDC_REFUND_BINARY_DENOMINATIONS)  # $104.8575 USDC (20 tiers)
+    assert len({v.nonce_hex for v in deadman_bundle.binary_vouchers}) == USDC_REFUND_BINARY_TIERS
 
     # Set up offline simulated Base chain: traveler had 3.00 USDC, spent some before dying -> 1.734500 USDC left
     sim_chain = SimulatedBaseUSDCChain(now_unix_getter=lambda: int(clock().timestamp()))
@@ -1000,7 +1001,7 @@ async def test_short_interval_verbose_voyage_and_immediate_homecoming_full_refun
     assert imm_refund.valid_after == 0
     assert imm_refund.exact_voucher is not None
     assert imm_refund.exact_voucher.value_atomic == remaining_onchain_atomic
-    assert len(imm_refund.binary_vouchers) == 18
+    assert len(imm_refund.binary_vouchers) == USDC_REFUND_BINARY_TIERS
 
     # Tamper test: modifying `usdc_refund_bundle.to_address` MUST fail Ed25519 verification and block `claim-refund`
     tampered_path = tmp_path / "tampered_homecoming_bundle.json"

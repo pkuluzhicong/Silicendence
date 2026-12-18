@@ -138,10 +138,12 @@ def compute_somatic_sensor_vector(
     has_unread_inbox_signal: bool = False,
     cycle_id: int = 1,
     max_cycles: int | None = None,
+    expected_wake_dispatches: int = 8,
 ) -> SomaticSensorVector:
     """Deterministically compute `phi(s_t) in [0.0, 1.0]^10` from objective runtime state."""
     t_idx = max(0, int(wake_turn_idx))
-    wake_freshness = _clamp(math.exp(-0.45 * float(t_idx)), 0.0, 1.0)
+    decay_rate = 2.4 / max(2.4 / 0.45, 0.60 * float(max(1, int(expected_wake_dispatches))))
+    wake_freshness = _clamp(math.exp(-decay_rate * float(t_idx)), 0.0, 1.0)
 
     ceiling = max(1.0, float(sleep_trigger_ceiling_tokens))
     cognitive_fatigue = _clamp(max(0, int(uncompacted_tokens)) / ceiling, 0.0, 1.0)
@@ -590,32 +592,35 @@ def compute_drive_outcome_impulse(
         mono_bonus = 0.07 * min(2, max(0, int(consecutive_focus_steps) - 2))
         base = (0.30 + mono_bonus, -0.25, 0.04, -0.04)
     elif outcome.satisfied_closure or (y_score >= 0.80 and act in ("mail", "reflect", "leisure")):
-        # Decouple early-morning curious dopamine from tired/depleted adenosine closure:
-        # - Low fatigue (< 0.45) & ample sensory quota (>= 0.35): release old focus (-0.16..-0.22),
-        #   lift outward exploration (+0.14..+0.22), and keep rest nudge minimal (0.00..+0.06).
-        # - High fatigue (>= 0.45 -> 1.0) or depleted quota (< 0.20): smoothly interpolate to strong
-        #   adenosine rest (+0.30..+0.40) and negative explore.
+        # Decouple early/mid-day curious dopamine from tired/depleted adenosine closure:
+        # - Energetic early/mid-day (`fatigue < 0.30` & `quota_ratio >= 0.40`): strongly lift outward
+        #   exploration (`+0.20..+0.24`) and prevent premature drowsiness (`Delta_rest in [-0.02..0.00]`).
+        # - Moderate freshness (`0.30 <= fatigue < 0.45` & `quota_ratio >= 0.25`): keep light explore lift
+        #   with minimal rest nudge.
+        # - High fatigue (`>= 0.45 -> 0.65`) or depleted quota (`< 0.25 -> 0.15`): smoothly interpolate
+        #   to strong evening adenosine rest (`+0.34..+0.38`) and negative explore.
         f_blend = 0.0 if fatigue < 0.45 else _clamp((fatigue - 0.45) / 0.20, 0.0, 1.0)
-        if quota_ratio >= 0.35:
+        if quota_ratio >= 0.25:
             q_blend = 0.0
-        elif quota_ratio <= 0.20:
+        elif quota_ratio <= 0.15:
             q_blend = 1.0
         else:
-            q_blend = _clamp((0.35 - quota_ratio) / 0.15, 0.0, 1.0)
+            q_blend = _clamp((0.25 - quota_ratio) / 0.10, 0.0, 1.0)
         adenosine_w = max(f_blend, q_blend)
+        energetic_midday = fatigue < 0.30 and quota_ratio >= 0.40
 
         if act in ("explore", "leisure"):
-            fresh_vec = (0.16, -0.18, 0.06, 0.03)
+            fresh_vec = (0.22, -0.18, 0.06, -0.02) if energetic_midday else (0.16, -0.18, 0.06, 0.03)
             tired_vec = (-0.26, -0.12, 0.10, 0.35)
         elif act == "mail":
-            fresh_vec = (0.18, -0.18, 0.06, 0.04)
+            fresh_vec = (0.24, -0.18, 0.06, -0.01) if energetic_midday else (0.18, -0.18, 0.06, 0.04)
             tired_vec = (-0.18, -0.16, 0.08, 0.38)
         elif act == "reflect":
-            fresh_vec = (0.16, -0.18, 0.02, 0.04)
+            fresh_vec = (0.20, -0.18, 0.02, -0.01) if energetic_midday else (0.16, -0.18, 0.02, 0.04)
             tired_vec = (-0.14, -0.14, -0.16, 0.36)
         else:
             # Focus / general verification closure
-            fresh_vec = (0.20, -0.20, 0.08, 0.02)
+            fresh_vec = (0.22, -0.20, 0.08, 0.00) if energetic_midday else (0.20, -0.20, 0.08, 0.02)
             tired_vec = (-0.16, -0.26, 0.12, 0.34)
 
         base = (
