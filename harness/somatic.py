@@ -97,11 +97,13 @@ class AutonomicProprioception:
 
 @dataclass(frozen=True)
 class CycleSensoryBudget:
-    """Shared cycle-wide external sensory fetch quota and single-cycle outbound mail lock."""
+    """Shared cycle-wide external sensory fetch quota and per-cycle outbound mail quota."""
 
     external_fetches_remaining: int
     external_fetches_limit: int
     outbound_mail_status: str = "ready"  # "ready" | "sent_cooling_down" | "disabled"
+    outbound_mails_sent: int = 0
+    outbound_mails_limit: int = 1
 
     def __post_init__(self) -> None:
         rem = max(0, int(self.external_fetches_remaining))
@@ -120,6 +122,12 @@ class CycleSensoryBudget:
             )
         if clean_mail != self.outbound_mail_status:
             object.__setattr__(self, "outbound_mail_status", clean_mail)
+        sent = max(0, int(self.outbound_mails_sent))
+        m_lim = max(1, int(self.outbound_mails_limit))
+        if sent != self.outbound_mails_sent:
+            object.__setattr__(self, "outbound_mails_sent", sent)
+        if m_lim != self.outbound_mails_limit:
+            object.__setattr__(self, "outbound_mails_limit", m_lim)
 
 
 @dataclass
@@ -348,10 +356,16 @@ def render_somatic_state(readings: SomaticReadings) -> str:
     sensory_budget_block = ""
     if readings.cycle_sensory_budget is not None:
         csb = readings.cycle_sensory_budget
+        if csb.outbound_mail_status == "ready":
+            mail_status_display = f"ready ({int(csb.outbound_mails_sent)}/{int(csb.outbound_mails_limit)})"
+        elif csb.outbound_mail_status == "sent_cooling_down":
+            mail_status_display = f"sent_cooling_down ({int(csb.outbound_mails_sent)}/{int(csb.outbound_mails_limit)}, cooldown)"
+        else:
+            mail_status_display = csb.outbound_mail_status
         sensory_budget_block = (
             "  <cycle_sensory_budget>\n"
             f"    external_fetches_remaining: {int(csb.external_fetches_remaining)}/{int(csb.external_fetches_limit)}\n"
-            f"    outbound_mail_status: {xml_escape(csb.outbound_mail_status)}\n"
+            f"    outbound_mail_status: {xml_escape(mail_status_display)}\n"
             "  </cycle_sensory_budget>\n"
         )
 

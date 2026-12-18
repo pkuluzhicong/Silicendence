@@ -31,9 +31,11 @@ import httpx
 from harness.git_repo import format_utc_iso
 from harness.signer import SECP256K1_CURVE_ORDER, secure_zero_buffer
 from harness.x402 import (
+    ACCEPTED_USDC_REFUND_BINARY_TIERS,
     USDC_ATOMIC_PER_UNIT,
     USDC_REFUND_BINARY_DENOMINATIONS,
     USDC_REFUND_BINARY_TIERS,
+    USDC_REFUND_MIN_UNIT_ATOMIC,
     USDCRefundVoucherBundle,
     X402RPCError,
     X402SecurityError,
@@ -44,6 +46,7 @@ from harness.x402 import (
     resolve_default_rpc_url_for_chain,
     resolve_payment_chain_defaults,
     verify_eip3009_authorization_signature,
+    verify_refund_voucher_bundle,
 )
 
 # ============================================================================
@@ -94,6 +97,7 @@ MULTISEND_SIG = "multiSend(bytes)"
 ALLOWANCE_ADD_DELEGATE_SIG = "addDelegate(address)"
 ALLOWANCE_GET_DELEGATES_SIG = "getDelegates(address,uint48,uint8)"
 ALLOWANCE_SET_ALLOWANCE_SIG = "setAllowance(address,address,uint96,uint16,uint32)"
+ALLOWANCE_RESET_ALLOWANCE_SIG = "resetAllowance(address,address)"
 ALLOWANCE_GET_TOKEN_ALLOWANCE_SIG = "getTokenAllowance(address,address,address)"
 ALLOWANCE_EXECUTE_TRANSFER_SIG = (
     "executeAllowanceTransfer(address,address,address,uint96,address,uint96,address,bytes)"
@@ -115,6 +119,7 @@ MULTISEND_SELECTOR = "0x" + keccak(text=MULTISEND_SIG)[:4].hex()
 ALLOWANCE_ADD_DELEGATE_SELECTOR = "0x" + keccak(text=ALLOWANCE_ADD_DELEGATE_SIG)[:4].hex()
 ALLOWANCE_GET_DELEGATES_SELECTOR = "0x" + keccak(text=ALLOWANCE_GET_DELEGATES_SIG)[:4].hex()
 ALLOWANCE_SET_ALLOWANCE_SELECTOR = "0x" + keccak(text=ALLOWANCE_SET_ALLOWANCE_SIG)[:4].hex()  # 0xbeaeb388
+ALLOWANCE_RESET_ALLOWANCE_SELECTOR = "0x" + keccak(text=ALLOWANCE_RESET_ALLOWANCE_SIG)[:4].hex()
 ALLOWANCE_GET_TOKEN_ALLOWANCE_SELECTOR = "0x" + keccak(text=ALLOWANCE_GET_TOKEN_ALLOWANCE_SIG)[:4].hex()  # 0x94b31fbd
 ALLOWANCE_EXECUTE_TRANSFER_SELECTOR = "0x" + keccak(text=ALLOWANCE_EXECUTE_TRANSFER_SIG)[:4].hex()  # 0x4515641a
 ERC20_ALLOWANCE_SELECTOR = "0x" + keccak(text=ERC20_ALLOWANCE_SIG)[:4].hex()
@@ -280,6 +285,18 @@ def encode_allowance_set_allowance(
         ["address", "address", "uint96", "uint16", "uint32"],
         [checksum_del, checksum_tok, amt, r_time, r_base],
     )
+
+
+def encode_allowance_reset_allowance(
+    *,
+    delegate_address: str,
+    token_address: str,
+) -> bytes:
+    """Encode `AllowanceModule.resetAllowance(address,address)` to zero out `spent` for the current period."""
+    checksum_del = normalize_evm_checksum_address(delegate_address, field_label="delegate")
+    checksum_tok = normalize_evm_checksum_address(token_address, field_label="token")
+    selector = keccak(text=ALLOWANCE_RESET_ALLOWANCE_SIG)[:4]
+    return selector + eth_abi.encode(["address", "address"], [checksum_del, checksum_tok])
 
 
 def encode_allowance_execute_transfer(
@@ -1820,6 +1837,9 @@ async def setup_mother_port_safe(
     salt_nonce: int = 0,
     daily_cap_usdc: float = DEFAULT_SAFE_DAILY_CAP_USDC,
     reset_minutes: int = DEFAULT_SAFE_RESET_MINUTES,
+    reset_spent: bool = False,
+    max_per_grant_usdc: float | None = None,
+    max_daily_total_usdc: float | None = None,
     owner_key_env: str | None = None,
     owner_private_key: str | bytes | bytearray | None = None,
     owner_signature: str | bytes | None = None,
@@ -1987,6 +2007,7 @@ async def setup_mother_port_safe(
             module_enabled = False
             delegate_added = False
             allowance_matches = False
+            needs_reset_spent = False
 
             if safe_already_deployed:
                 raw_n = await _eth_call_bytes(client, eff_rpc, to=target_safe, data=SAFE_NONCE_SELECTOR)
@@ -2028,10 +2049,12 @@ async def setup_mother_port_safe(
                     delegate_address=op_addr,
                     token_address=cfg.asset_address,
                 )
+                needs_reset_spent = bool(reset_spent) or (cur_allow.spent_atomic > 0)
                 allowance_matches = (
                     cur_allow.amount_atomic == daily_cap_atomic
                     and cur_allow.reset_time_min == r_min
                     and cur_allow.amount_atomic > 0
+                    and not needs_reset_spent
                 )
             elif target_safe:
                 if setup_initializer is None or create_proxy_calldata is None:
@@ -2074,6 +2097,18 @@ async def setup_mother_port_safe(
                     )
                 )
                 included_steps.append("addDelegate")
+            if safe_already_deployed and needs_reset_spent:
+                sub_calls.append(
+                    MultiSendSubCall(
+                        to=cfg.allowance_module_address,
+                        data=encode_allowance_reset_allowance(
+                            delegate_address=op_addr,
+                            token_address=cfg.asset_address,
+                        ),
+                        label="resetAllowance",
+                    )
+                )
+                included_steps.append("resetAllowance")
             if not allowance_matches:
                 sub_calls.append(
                     MultiSendSubCall(
@@ -2368,6 +2403,47 @@ async def setup_mother_port_safe(
             (json.dumps(updated_cfg.to_dict(), ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
         )
 
+        # Synchronize `home_treasury_policy.json` when daily cap scales up or explicit policy bounds are provided
+        cur_policy = load_home_treasury_policy(home_dir)
+        cap_f = float(daily_cap_usdc)
+        eff_max_daily = (
+            float(max_daily_total_usdc)
+            if max_daily_total_usdc is not None
+            else (
+                max(cur_policy.max_daily_total_usdc, cap_f)
+                if cap_f > cur_policy.max_daily_total_usdc
+                else cur_policy.max_daily_total_usdc
+            )
+        )
+        eff_max_per_grant = (
+            float(max_per_grant_usdc)
+            if max_per_grant_usdc is not None
+            else (
+                max(cur_policy.max_per_grant_usdc, min(cap_f, 10.0))
+                if cap_f > cur_policy.max_daily_total_usdc
+                else cur_policy.max_per_grant_usdc
+            )
+        )
+        if eff_max_daily < eff_max_per_grant:
+            eff_max_daily = eff_max_per_grant
+        if (
+            abs(eff_max_daily - cur_policy.max_daily_total_usdc) > 1e-9
+            or abs(eff_max_per_grant - cur_policy.max_per_grant_usdc) > 1e-9
+            or max_per_grant_usdc is not None
+            or max_daily_total_usdc is not None
+        ):
+            updated_policy = HomeTreasuryPolicy(
+                version=cur_policy.version,
+                max_per_grant_usdc=eff_max_per_grant,
+                max_daily_total_usdc=eff_max_daily,
+                require_verified_deadman_capsule=cur_policy.require_verified_deadman_capsule,
+            )
+            updated_policy.validate()
+            _write_private_bytes_atomic(
+                home_dir / HOME_TREASURY_POLICY_FILENAME,
+                (json.dumps(updated_policy.to_dict(), ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+            )
+
         return SafeSetupOutcome(
             dry_run=False,
             broadcasted=True,
@@ -2603,16 +2679,20 @@ async def fund_traveler_from_treasury(
             f"Gate 1 (Deadman-First Escrow) rejected: deadman refund to_address ({deadman_bundle.to_address}) "
             f"does NOT match Mother-Port treasury refund_target_address / Safe ({refund_target})."
         )
-    if len(deadman_bundle.binary_vouchers) != USDC_REFUND_BINARY_TIERS:
+    deadman_tier_count = len(deadman_bundle.binary_vouchers)
+    if deadman_tier_count not in ACCEPTED_USDC_REFUND_BINARY_TIERS:
         raise TreasuryGateError(
-            f"Gate 1 rejected: expected {USDC_REFUND_BINARY_TIERS} binary EIP-3009 deadman vouchers, "
-            f"got {len(deadman_bundle.binary_vouchers)}."
+            f"Gate 1 rejected: expected {sorted(ACCEPTED_USDC_REFUND_BINARY_TIERS)} binary EIP-3009 deadman vouchers, "
+            f"got {deadman_tier_count}."
         )
+    expected_denoms = tuple(USDC_REFUND_MIN_UNIT_ATOMIC * (2**k) for k in range(deadman_tier_count))
     voucher_denoms = tuple(sorted(int(v.value_atomic) for v in deadman_bundle.binary_vouchers))
-    if voucher_denoms != tuple(sorted(USDC_REFUND_BINARY_DENOMINATIONS)):
-        raise TreasuryGateError("Gate 1 rejected: deadman binary voucher denominations do not match canonical 18 tiers.")
+    if voucher_denoms != expected_denoms:
+        raise TreasuryGateError(
+            f"Gate 1 rejected: deadman binary voucher denominations do not match canonical {deadman_tier_count} tiers."
+        )
     voucher_nonces = {v.nonce_hex.lower() for v in deadman_bundle.binary_vouchers}
-    if len(voucher_nonces) != USDC_REFUND_BINARY_TIERS:
+    if len(voucher_nonces) != deadman_tier_count:
         raise TreasuryGateError("Gate 1 rejected: duplicate EIP-3009 nonces inside deadman voucher bundle.")
 
     for idx_v, voucher in enumerate(deadman_bundle.binary_vouchers):
@@ -2782,7 +2862,7 @@ async def fund_traveler_from_treasury(
                     traveler_wallet_address=target_wallet,
                     amount_atomic=amount_atomic,
                     amount_usdc=amount_atomic / float(USDC_ATOMIC_PER_UNIT),
-                    deadman_vouchers_verified=USDC_REFUND_BINARY_TIERS,
+                    deadman_vouchers_verified=deadman_tier_count,
                     estimated_gas=estimated_gas,
                     tx_to=tx_to,
                     calldata=calldata,
@@ -2864,7 +2944,7 @@ async def fund_traveler_from_treasury(
             traveler_wallet_address=target_wallet,
             amount_atomic=amount_atomic,
             amount_usdc=amount_atomic / float(USDC_ATOMIC_PER_UNIT),
-            deadman_vouchers_verified=USDC_REFUND_BINARY_TIERS,
+            deadman_vouchers_verified=deadman_tier_count,
             estimated_gas=est_gas_used,
             tx_to=tx_to,
             calldata=calldata,
@@ -2880,7 +2960,10 @@ __all__ = [
     "ALLOWANCE_EXECUTE_TRANSFER_SELECTOR",
     "ALLOWANCE_GET_DELEGATES_SELECTOR",
     "ALLOWANCE_GET_TOKEN_ALLOWANCE_SELECTOR",
+    "ALLOWANCE_RESET_ALLOWANCE_SELECTOR",
+    "ALLOWANCE_RESET_ALLOWANCE_SIG",
     "ALLOWANCE_SET_ALLOWANCE_SELECTOR",
+    "encode_allowance_reset_allowance",
     "DEFAULT_MAX_DAILY_TOTAL_USDC",
     "DEFAULT_MAX_PER_GRANT_USDC",
     "DEFAULT_SAFE_DAILY_CAP_USDC",

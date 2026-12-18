@@ -716,15 +716,15 @@ async def test_a4_relaunch_full_loop_waystation_reopen_cross_leg_provenance_and_
     assert "A3 视网膜结构化压缩器" in shore_frag.body
     assert not contains_reserved_tags(shore_frag.body)
 
-    # Verify regenerated 18 EIP-3009 deadman vouchers in `cold_seed_recovery.json` (signed by `wallet_epoch1`!)
-    assert relaunch_out["deadman_voucher_count"] == 18
+    # Verify regenerated 20 EIP-3009 deadman vouchers in `cold_seed_recovery.json` (signed by `wallet_epoch1`!)
+    assert relaunch_out["deadman_voucher_count"] == 20
     for rec_p in (paths.cold_seed_recovery_json, home_mgr.traveler_dir("voyager-a4-002") / "cold_seed_recovery.json"):
         cap = json.loads(rec_p.read_text(encoding="utf-8"))
         assert_no_forbidden_secret_keys(cap, label=str(rec_p))
         assert cap["voyage_leg"] == 2
         assert cap["payment_wallet_address"] == wallet_epoch1
         assert cap["deadman_usdc_refund_bundle"]["from_address"] == wallet_epoch1
-        assert len(cap["deadman_usdc_refund_bundle"]["binary_vouchers"]) == 18
+        assert len(cap["deadman_usdc_refund_bundle"]["binary_vouchers"]) == 20
 
     # 4. Reopen Waystation session & unfreeze OpenRouter child key via CLI `waystation reopen-traveler`
     patch_count_before_reopen = len(or_org.patch_keys_calls)

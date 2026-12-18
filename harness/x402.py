@@ -103,9 +103,16 @@ ZERO_EVM_ADDRESS = "0x0000000000000000000000000000000000000000"
 
 USDC_REFUND_BUNDLE_VERSION = "silicendence-usdc-refund-v1"
 USDC_REFUND_MIN_UNIT_ATOMIC = 100  # $0.0001 USDC
-USDC_REFUND_BINARY_TIERS = 18  # k = 0..17 -> max cover $26.2143 USDC, max residual dust < $0.0001
+LEGACY_USDC_REFUND_BINARY_TIERS = 18  # legacy k = 0..17 -> max cover $26.2143 USDC
+LEGACY_USDC_REFUND_BINARY_DENOMINATIONS: tuple[int, ...] = tuple(
+    USDC_REFUND_MIN_UNIT_ATOMIC * (2**k) for k in range(LEGACY_USDC_REFUND_BINARY_TIERS)
+)
+USDC_REFUND_BINARY_TIERS = 20  # k = 0..19 -> max cover $104.8575 USDC, max residual dust < $0.0001
 USDC_REFUND_BINARY_DENOMINATIONS: tuple[int, ...] = tuple(
     USDC_REFUND_MIN_UNIT_ATOMIC * (2**k) for k in range(USDC_REFUND_BINARY_TIERS)
+)
+ACCEPTED_USDC_REFUND_BINARY_TIERS: frozenset[int] = frozenset(
+    {LEGACY_USDC_REFUND_BINARY_TIERS, USDC_REFUND_BINARY_TIERS}
 )
 DEADMAN_VOUCHER_TTL_S = 180 * 86400
 IMMEDIATE_HOMECOMING_VOUCHER_TTL_S = 90 * 86400
@@ -1161,6 +1168,74 @@ def encode_eip3009_transfer_with_authorization_calldata(auth: EIP3009SignedAutho
         s_bytes.hex(),
     ]
     return "0x" + selector_bytes.hex() + "".join(words)
+
+
+def verify_refund_voucher_bundle(
+    bundle: USDCRefundVoucherBundle | dict[str, Any],
+    *,
+    expected_from: str | None = None,
+    expected_to: str | None = None,
+    expected_chain_id: int | None = None,
+    expected_asset: str | None = None,
+    expected_mode: str | None = None,
+    now_unix: int | None = None,
+) -> USDCRefundVoucherBundle:
+    """Cryptographically verify a legacy 18-tier or current 20-tier `USDCRefundVoucherBundle`."""
+    parsed = USDCRefundVoucherBundle.from_dict(bundle) if isinstance(bundle, dict) else bundle
+    eff_now = int(time.time()) if now_unix is None else int(now_unix)
+
+    if expected_mode is not None and parsed.mode != str(expected_mode).strip().lower():
+        raise X402SecurityError(f"Refund bundle mode mismatch: expected {expected_mode!r}, got {parsed.mode!r}.")
+    if expected_chain_id is not None and int(parsed.chain_id) != int(expected_chain_id):
+        raise X402SecurityError(f"Refund bundle chain_id mismatch: expected {expected_chain_id}, got {parsed.chain_id}.")
+    if expected_asset is not None and parsed.asset_address.lower() != str(expected_asset).strip().lower():
+        raise X402SecurityError(f"Refund bundle asset mismatch: expected {expected_asset}, got {parsed.asset_address}.")
+    if expected_from is not None and parsed.from_address.lower() != str(expected_from).strip().lower():
+        raise X402SecurityError(
+            f"Refund bundle from_address mismatch: expected {expected_from}, got {parsed.from_address}."
+        )
+    if expected_to is not None and parsed.to_address.lower() != str(expected_to).strip().lower():
+        raise X402SecurityError(
+            f"Refund bundle to_address mismatch: expected {expected_to}, got {parsed.to_address}."
+        )
+
+    tier_count = len(parsed.binary_vouchers)
+    if tier_count not in ACCEPTED_USDC_REFUND_BINARY_TIERS:
+        raise X402SecurityError(
+            f"Refund bundle binary_vouchers tier count {tier_count} is not in accepted tiers "
+            f"{sorted(ACCEPTED_USDC_REFUND_BINARY_TIERS)}."
+        )
+    expected_denoms = tuple(USDC_REFUND_MIN_UNIT_ATOMIC * (2**k) for k in range(tier_count))
+    actual_denoms = tuple(sorted(int(v.value_atomic) for v in parsed.binary_vouchers))
+    if actual_denoms != expected_denoms:
+        raise X402SecurityError(
+            f"Refund bundle binary voucher denominations do not match canonical {tier_count} tiers."
+        )
+    nonces = {v.nonce_hex.lower() for v in parsed.binary_vouchers}
+    if len(nonces) != tier_count:
+        raise X402SecurityError("Refund bundle contains duplicate EIP-3009 nonces.")
+
+    all_vouchers = list(parsed.binary_vouchers)
+    if parsed.exact_voucher is not None:
+        all_vouchers.insert(0, parsed.exact_voucher)
+
+    for idx_v, voucher in enumerate(all_vouchers):
+        if expected_to is not None and voucher.to_address.lower() != str(expected_to).strip().lower():
+            raise X402SecurityError(f"Voucher #{idx_v} to_address mismatch ({voucher.to_address} != {expected_to}).")
+        if int(voucher.valid_before) <= eff_now:
+            raise X402SecurityError(
+                f"Voucher #{idx_v} expired (valid_before={voucher.valid_before} <= now={eff_now})."
+            )
+        if expected_chain_id is not None and int(voucher.domain.get("chainId", 0)) != int(expected_chain_id):
+            raise X402SecurityError(f"Voucher #{idx_v} EIP-712 domain chainId mismatch.")
+        if (
+            expected_asset is not None
+            and str(voucher.domain.get("verifyingContract") or "").lower() != str(expected_asset).strip().lower()
+        ):
+            raise X402SecurityError(f"Voucher #{idx_v} EIP-712 domain verifyingContract mismatch.")
+        verify_eip3009_authorization_signature(voucher, expected_from=expected_from or parsed.from_address)
+
+    return parsed
 
 
 def select_refund_vouchers_for_balance(
@@ -2238,8 +2313,12 @@ __all__ = [
     "USDCRefundVoucherBundle",
     "USDC_ATOMIC_PER_UNIT",
     "USDC_DECIMALS",
+    "ACCEPTED_USDC_REFUND_BINARY_TIERS",
+    "LEGACY_USDC_REFUND_BINARY_DENOMINATIONS",
+    "LEGACY_USDC_REFUND_BINARY_TIERS",
     "USDC_REFUND_BINARY_DENOMINATIONS",
     "USDC_REFUND_BINARY_TIERS",
+    "verify_refund_voucher_bundle",
     "USDC_REFUND_BUNDLE_VERSION",
     "USDC_REFUND_MIN_UNIT_ATOMIC",
     "VALID_REFUND_BUNDLE_MODES",

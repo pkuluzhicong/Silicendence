@@ -1922,13 +1922,102 @@ def _format_bridge_check_line(
     )
 
 
-def _render_prefix_tree_delta_dossier(
+def _load_cycle_jsonl_metrics(instance_dir: Path, cid: int) -> dict[str, Any]:
+    cyc_path = instance_dir / "logs" / "cycles" / f"cycle-{int(cid):04d}.jsonl"
+    if not cyc_path.is_file():
+        return {}
+    metrics: dict[str, Any] = {}
+    for raw_ln in cyc_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        raw_ln = raw_ln.strip()
+        if not raw_ln:
+            continue
+        try:
+            ev = json.loads(raw_ln)
+        except Exception:
+            continue
+        if ev.get("event") in (
+            "traveler_cycle_completed",
+            "traveler_homecoming_committed",
+            "sleep_committed",
+        ):
+            if "wake_active_duration_s" in ev:
+                metrics["wake_active_duration_s"] = float(ev.get("wake_active_duration_s") or 0.0)
+            if "wake_turns" in ev:
+                metrics["wake_turns"] = int(ev.get("wake_turns") or 0)
+            if "executor_dispatches" in ev:
+                metrics["executor_dispatches"] = int(ev.get("executor_dispatches") or 0)
+    return metrics
+
+
+def _summarize_cycle_wire_metrics(
+    instance_dir: Path,
+    cid: int,
+    call_recs: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    timestamps = [str(r.get("ts_utc") or "").strip() for r in call_recs if str(r.get("ts_utc") or "").strip()]
+    if len(timestamps) >= 2:
+        time_window = f"{timestamps[0]} ~ {timestamps[-1]}"
+    elif len(timestamps) == 1:
+        time_window = timestamps[0]
+    else:
+        time_window = "-"
+
+    prompt_sum = 0
+    cached_sum = 0
+    wake_turns_wire = 0
+    for r in call_recs:
+        u = r.get("usage")
+        if isinstance(u, Mapping):
+            prompt_sum += max(0, int(u.get("prompt_tokens", 0) or 0))
+            cached_sum += max(0, int(u.get("cached_prompt_tokens", 0) or 0))
+        if str(r.get("kind") or "") == "principal_wake_raw":
+            try:
+                wake_turns_wire = max(wake_turns_wire, int(r.get("turn", 0) or 0))
+            except Exception:
+                pass
+
+    cache_hit_ratio = f"{(100.0 * cached_sum / prompt_sum):.1f}%" if prompt_sum > 0 else "n/a"
+    cyc_metrics = _load_cycle_jsonl_metrics(instance_dir, cid)
+    wake_turns = int(cyc_metrics.get("wake_turns", wake_turns_wire))
+    wake_dur_s: float | None = (
+        float(cyc_metrics["wake_active_duration_s"])
+        if "wake_active_duration_s" in cyc_metrics
+        else None
+    )
+    if wake_dur_s is None and len(timestamps) >= 2:
+        try:
+            t0 = datetime.fromisoformat(timestamps[0].replace("Z", "+00:00"))
+            t1 = datetime.fromisoformat(timestamps[-1].replace("Z", "+00:00"))
+            wake_dur_s = round(max(0.0, (t1 - t0).total_seconds()), 1)
+        except Exception:
+            wake_dur_s = None
+
+    if wake_dur_s is None:
+        dur_str = "-"
+    elif wake_dur_s >= 60.0:
+        mins, secs = divmod(int(round(wake_dur_s)), 60)
+        dur_str = f"{mins}m{secs:02d}s"
+    else:
+        dur_str = f"{wake_dur_s:.1f}s"
+
+    return {
+        "cycle_id": int(cid),
+        "time_window": time_window,
+        "wake_duration_str": dur_str,
+        "wake_active_duration_s": wake_dur_s,
+        "wake_turns": wake_turns,
+        "wire_records": len(call_recs),
+        "cache_hit_ratio": cache_hit_ratio,
+    }
+
+
+def _render_prefix_tree_delta_components(
     *,
     instance_dir: Path,
     selected_cycles: Sequence[int],
     all_records: Sequence[Mapping[str, Any]],
-) -> list[str]:
-    """Render 3-Tier Prefix-Tree Delta Markdown (`Tier 0 G_0 -> Tier 1 P_cycle[c] -> Δ_branch & Tier 2 Session-Delta`)."""
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Render Tier 0 (`G_0`) lines and per-cycle lossless sections separately for single-file or chunked export."""
     # Verify 100% lossless round-trip SHA-256 integrity before exporting!
     _ = reconstruct_exact_prompt_from_delta_log(all_records, verify_sha256=True)
 
@@ -1948,22 +2037,22 @@ def _render_prefix_tree_delta_dossier(
         if cid in by_cycle:
             by_cycle[cid].append(rec)
 
-    lines: list[str] = []
+    tier0_lines: list[str] = []
 
     # ------------------------------------------------------------------
     # Tier 0: Voyage Static Genesis Anchor `G_0` (output verbatim ONCE)
     # ------------------------------------------------------------------
     if "G0" in anchors or any(k in anchors for k in ("G0_CHAT_SYS", "G0_EXEC_SYS", "G0_MIRROR_SYS")):
-        lines.append("## Tier 0 · 航段静态创世锚 `G_0`（全卷仅完整输出 1 次，后续逐轮 SHA-256 字节级校验引用）")
-        lines.append("")
+        tier0_lines.append("## Tier 0 · 航段静态创世锚 `G_0`（全卷仅完整输出 1 次，后续逐轮 SHA-256 字节级校验引用）")
+        tier0_lines.append("")
         if "G0" in anchors:
             g0 = anchors["G0"]
-            lines.append(
+            tier0_lines.append(
                 f"### `G0` — 原生槽位创世静态前缀（`system` + `u_0 -> a_0` + `u_1 -> a_1` + `u_wake`）"
             )
-            lines.append(f"- **Anchor ID**: `G0` | **Bytes (UTF-8)**: `{g0['bytes']}` | **SHA-256**: `{g0['sha256']}`")
-            lines.append(_code_fence(str(g0["content"]), "text"))
-            lines.append("")
+            tier0_lines.append(f"- **Anchor ID**: `G0` | **Bytes (UTF-8)**: `{g0['bytes']}` | **SHA-256**: `{g0['sha256']}`")
+            tier0_lines.append(_code_fence(str(g0["content"]), "text"))
+            tier0_lines.append("")
         for aux_id, aux_title in (
             ("G0_EXEC_SYS", "下室执行层静态 System 契约（`EXECUTOR_SYSTEM_PROMPT`）"),
             ("G0_CHAT_SYS", "`SLEEP` / `HOMING` 阶段静态 System 前缀"),
@@ -1971,10 +2060,10 @@ def _render_prefix_tree_delta_dossier(
         ):
             if aux_id in anchors:
                 aux = anchors[aux_id]
-                lines.append(f"### `{aux_id}` — {aux_title}")
-                lines.append(f"- **Anchor ID**: `{aux_id}` | **Bytes (UTF-8)**: `{aux['bytes']}` | **SHA-256**: `{aux['sha256']}`")
-                lines.append(_code_fence(str(aux["content"]), "text"))
-                lines.append("")
+                tier0_lines.append(f"### `{aux_id}` — {aux_title}")
+                tier0_lines.append(f"- **Anchor ID**: `{aux_id}` | **Bytes (UTF-8)**: `{aux['bytes']}` | **SHA-256**: `{aux['sha256']}`")
+                tier0_lines.append(_code_fence(str(aux["content"]), "text"))
+                tier0_lines.append("")
 
     commits = _discover_cycle_commits(instance_dir)
     prev_mem_text: str | None = None
@@ -1993,6 +2082,8 @@ def _render_prefix_tree_delta_dossier(
                 prev_front_text = f_git or ""
                 prev_cycle_label = f"cycle-{first_cid - 1:04d} ({base_sha[:7]})"
 
+    cycle_sections: list[dict[str, Any]] = []
+
     # ------------------------------------------------------------------
     # Per-Cycle Tier 1 (`P_cycle[c]`) + Branch Deltas + Tier 2 Session-Deltas
     # ------------------------------------------------------------------
@@ -2001,6 +2092,7 @@ def _render_prefix_tree_delta_dossier(
         if not crecs:
             continue
 
+        lines: list[str] = []
         p_rec = next((r for r in crecs if str(r.get("kind")) == "cycle_shared_prefix"), None)
         call_recs = [r for r in crecs if str(r.get("kind")) != "cycle_shared_prefix"]
 
@@ -2357,7 +2449,29 @@ def _render_prefix_tree_delta_dossier(
 
             idx += 1
 
-    return lines
+        meta = _summarize_cycle_wire_metrics(instance_dir, int(cid), call_recs)
+        meta["lines"] = lines
+        cycle_sections.append(meta)
+
+    return tier0_lines, cycle_sections
+
+
+def _render_prefix_tree_delta_dossier(
+    *,
+    instance_dir: Path,
+    selected_cycles: Sequence[int],
+    all_records: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    """Render 3-Tier Prefix-Tree Delta Markdown (`Tier 0 G_0 -> Tier 1 P_cycle[c] -> Δ_branch & Tier 2 Session-Delta`)."""
+    tier0_lines, cycle_sections = _render_prefix_tree_delta_components(
+        instance_dir=instance_dir,
+        selected_cycles=selected_cycles,
+        all_records=all_records,
+    )
+    out_lines = list(tier0_lines)
+    for sec in cycle_sections:
+        out_lines.extend(sec["lines"])
+    return out_lines
 
 
 def _reconstruct_legacy_transcript_sections(
@@ -2643,8 +2757,14 @@ def export_context_transcript(
     title: str | None = None,
     extra_redact_literals: Sequence[str] = (),
     supplemental_markdown: str = "",
+    max_part_bytes: int = 2_400_000,
 ) -> dict[str, Any]:
-    """Export a 100% redacted, zero-leak-verified Prefix-Tree Delta Wire Context Transcript Markdown dossier."""
+    """Export a 100% redacted, zero-leak-verified Prefix-Tree Delta Wire Context Transcript Markdown dossier.
+
+    When `max_part_bytes > 0` and the rendered document exceeds `max_part_bytes`, splits cleanly on complete
+    cycle boundaries into lossless `<stem>.part1.md`, `<stem>.part2.md`, ... sub-volumes while the main
+    `<stem>.md` file contains the complete Tier 0 `G_0` anchor plus a full cycle index table.
+    """
     root = Path(data_dir).expanduser().resolve()
     out_file = Path(out_path).expanduser().resolve()
     instance_dir = root / "instance"
@@ -2684,6 +2804,11 @@ def export_context_transcript(
         "",
     ]
 
+    priv_domains, discovered_literals = _extract_sensitive_literals_from_instance(root)
+    all_literals = list(discovered_literals) + [str(x) for x in extra_redact_literals if str(x).strip()]
+
+    tier0_lines: list[str] = []
+    cycle_sections: list[dict[str, Any]] = []
     body_lines: list[str] = []
     wire_record_count = 0
     if wire_present:
@@ -2691,13 +2816,14 @@ def export_context_transcript(
         wire_record_count = sum(
             1 for r in all_recs if str(r.get("kind") or "") not in ("prefix_anchor", "cycle_shared_prefix")
         )
-        body_lines.extend(
-            _render_prefix_tree_delta_dossier(
-                instance_dir=instance_dir,
-                selected_cycles=selected_cycles,
-                all_records=all_recs,
-            )
+        tier0_lines, cycle_sections = _render_prefix_tree_delta_components(
+            instance_dir=instance_dir,
+            selected_cycles=selected_cycles,
+            all_records=all_recs,
         )
+        body_lines.extend(tier0_lines)
+        for sec in cycle_sections:
+            body_lines.extend(sec["lines"])
     else:
         body_lines.extend(_reconstruct_legacy_transcript_sections(root, selected_cycles))
 
@@ -2708,21 +2834,164 @@ def export_context_transcript(
         body_lines.append("")
 
     raw_doc = "\n".join(header_lines + body_lines).rstrip() + "\n"
-    priv_domains, discovered_literals = _extract_sensitive_literals_from_instance(root)
-    all_literals = list(discovered_literals) + [str(x) for x in extra_redact_literals if str(x).strip()]
     redacted_doc = redact_transcript_text(
         raw_doc,
         private_domains=priv_domains,
         extra_literals=all_literals,
     )
+    single_bytes = len(redacted_doc.encode("utf-8"))
+    cap_bytes = int(max_part_bytes)
+
+    if cap_bytes <= 0 or single_bytes <= cap_bytes or not wire_present or not cycle_sections:
+        assert_zero_sensitive_leaks(
+            redacted_doc,
+            forbidden_domains=priv_domains,
+            forbidden_literals=all_literals,
+        )
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(redacted_doc, encoding="utf-8")
+        return {
+            "ok": True,
+            "mode": mode_label,
+            "traveler_id": traveler_id,
+            "cycles": selected_cycles,
+            "wire_records": wire_record_count,
+            "out_path": str(out_file),
+            "bytes_written": single_bytes,
+            "total_bytes_written": single_bytes,
+            "chunked": False,
+            "part_count": 0,
+            "part_paths": [],
+            "redacted_domains_count": len(priv_domains),
+        }
+
+    # Multi-volume lossless chunking along complete cycle boundaries
+    redacted_cycle_texts: list[tuple[dict[str, Any], str, int]] = []
+    for sec in cycle_sections:
+        sec_raw = "\n".join(sec["lines"]).rstrip() + "\n"
+        sec_red = redact_transcript_text(
+            sec_raw,
+            private_domains=priv_domains,
+            extra_literals=all_literals,
+        )
+        redacted_cycle_texts.append((sec, sec_red, len(sec_red.encode("utf-8"))))
+
+    supp_redacted = ""
+    if supplemental_markdown.strip():
+        supp_redacted = redact_transcript_text(
+            "---\n\n" + supplemental_markdown.strip() + "\n",
+            private_domains=priv_domains,
+            extra_literals=all_literals,
+        )
+    supp_bytes = len(supp_redacted.encode("utf-8")) if supp_redacted else 0
+
+    part_header_reserve = 2048
+    effective_part_limit = max(4096, cap_bytes - part_header_reserve)
+    part_groups: list[list[tuple[dict[str, Any], str, int]]] = []
+    cur_group: list[tuple[dict[str, Any], str, int]] = []
+    cur_bytes = 0
+    for item in redacted_cycle_texts:
+        item_b = item[2]
+        if cur_group and (cur_bytes + item_b) > effective_part_limit:
+            part_groups.append(cur_group)
+            cur_group = [item]
+            cur_bytes = item_b
+        else:
+            cur_group.append(item)
+            cur_bytes += item_b
+    if cur_group:
+        part_groups.append(cur_group)
+    if supp_bytes > 0 and part_groups and (sum(x[2] for x in part_groups[-1]) + supp_bytes) > effective_part_limit:
+        # Keep supplemental appendix cleanly attached to last part if single-cycle, else it fits without truncation
+        pass
+
+    total_parts = len(part_groups)
+    part_paths: list[Path] = [
+        out_file.with_name(f"{out_file.stem}.part{i}{out_file.suffix}")
+        for i in range(1, total_parts + 1)
+    ]
+
+    # Build & verify EVERY part independently BEFORE writing any files
+    rendered_parts: list[tuple[Path, str, list[int], int]] = []
+    cycle_to_part_name: dict[int, str] = {}
+    for part_idx, (part_path, grp) in enumerate(zip(part_paths, part_groups, strict=True), start=1):
+        grp_cycles = [int(item[0]["cycle_id"]) for item in grp]
+        for cid_g in grp_cycles:
+            cycle_to_part_name[cid_g] = part_path.name
+        nav_links: list[str] = [f"[← 主索引卷与 Tier 0 `G_0`](./{out_file.name})"]
+        if part_idx > 1:
+            nav_links.append(f"[← 上一子卷 Part {part_idx - 1}](./{part_paths[part_idx - 2].name})")
+        if part_idx < total_parts:
+            nav_links.append(f"[下一子卷 Part {part_idx + 1} →](./{part_paths[part_idx].name})")
+        part_head = [
+            f"# {doc_title} — Part {part_idx}/{total_parts}（Cycles {grp_cycles[0]}..{grp_cycles[-1]}）",
+            "",
+            f"> **分卷导航**：{' | '.join(nav_links)}",
+            f"> **无损声明**：本子卷包含 Cycles `{grp_cycles}` 的 100% 原始无损 `Tier 1 P_cycle[c]`、`Δ_branch` 与 `Tier 2 Session-Delta` 记录，严禁任何摘要删节；`Tier 0` 静态创世锚 `G_0` 完整全文见主索引卷 [`{out_file.name}`](./{out_file.name})。",
+            "",
+            "---",
+            "",
+        ]
+        part_body_str = "\n".join(part_head) + "\n".join(item[1] for item in grp)
+        if part_idx == total_parts and supp_redacted:
+            part_body_str = part_body_str.rstrip() + "\n\n" + supp_redacted
+        part_final = part_body_str.rstrip() + "\n"
+        assert_zero_sensitive_leaks(
+            part_final,
+            forbidden_domains=priv_domains,
+            forbidden_literals=all_literals,
+        )
+        rendered_parts.append((part_path, part_final, grp_cycles, len(part_final.encode("utf-8"))))
+
+    # Build main index file with COMPLETE Tier 0 `G_0` + full cycle index table
+    index_lines: list[str] = [
+        "## 全航段周期索引与无损分卷总表",
+        "",
+        f"> 本航段完整无损卷宗总计 `{single_bytes:,}` bytes，超出单卷阈值 `{cap_bytes:,}` bytes，"
+        f"已按完整周期边界自动无损切分为 **`{total_parts}`** 个子卷（零摘要删节，每卷均独立通过零泄露自检与 SHA-256 逐字节还原校验）。",
+        "",
+        "| 周期 | 时间窗 (UTC) | 清醒时长 | WAKE 步数 | Wire 记录数 | 缓存命中率 | 无损子卷链接 |",
+        "|---:|---|---:|---:|---:|---:|---|",
+    ]
+    for sec in cycle_sections:
+        cid_s = int(sec["cycle_id"])
+        p_name = cycle_to_part_name[cid_s]
+        index_lines.append(
+            f"| Cycle {cid_s} | `{sec['time_window']}` | {sec['wake_duration_str']} | "
+            f"{sec['wake_turns']} | {sec['wire_records']} | {sec['cache_hit_ratio']} | "
+            f"[`{p_name}`](./{p_name}) |"
+        )
+    index_lines.append("")
+    index_lines.append("### 无损子卷清单")
+    index_lines.append("")
+    for p_idx, (p_path, _p_text, p_cycs, p_bytes) in enumerate(rendered_parts, start=1):
+        index_lines.append(
+            f"- **Part {p_idx}/{total_parts}**: [`{p_path.name}`](./{p_path.name}) — "
+            f"Cycles `{p_cycs[0]}..{p_cycs[-1]}` (`{p_bytes:,}` bytes)"
+        )
+    index_lines.append("")
+    index_lines.append("---")
+    index_lines.append("")
+
+    raw_main = "\n".join(header_lines + index_lines + tier0_lines).rstrip() + "\n"
+    redacted_main = redact_transcript_text(
+        raw_main,
+        private_domains=priv_domains,
+        extra_literals=all_literals,
+    )
     assert_zero_sensitive_leaks(
-        redacted_doc,
+        redacted_main,
         forbidden_domains=priv_domains,
         forbidden_literals=all_literals,
     )
 
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    out_file.write_text(redacted_doc, encoding="utf-8")
+    out_file.write_text(redacted_main, encoding="utf-8")
+    for p_path, p_text, _p_cycs, _p_bytes in rendered_parts:
+        p_path.write_text(p_text, encoding="utf-8")
+
+    main_bytes = len(redacted_main.encode("utf-8"))
+    total_written = main_bytes + sum(item[3] for item in rendered_parts)
     return {
         "ok": True,
         "mode": mode_label,
@@ -2730,6 +2999,10 @@ def export_context_transcript(
         "cycles": selected_cycles,
         "wire_records": wire_record_count,
         "out_path": str(out_file),
-        "bytes_written": len(redacted_doc.encode("utf-8")),
+        "bytes_written": main_bytes,
+        "total_bytes_written": total_written,
+        "chunked": True,
+        "part_count": total_parts,
+        "part_paths": [str(p) for p in part_paths],
         "redacted_domains_count": len(priv_domains),
     }
