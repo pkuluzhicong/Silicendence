@@ -259,9 +259,12 @@ class SomaticReadings:
     sleep_trigger_ceiling_tokens: int
     memory_md_chars: int
     memory_md_char_limit: int
+    scratchpad_md_chars: int = 0
+    scratchpad_md_char_limit: int = 8000
     net_earned_usd: float = 0.0
     avg_cycle_burn_usd: float = 0.025
     discretionary_runway_cycles: float | None = None
+    organ_billing_split: str | None = None
     preferred_daily_wake_utc: str | None = None
     sleep_bounds_s: tuple[int, int] | None = None
     expedition_progress: str | None = None
@@ -298,6 +301,10 @@ def render_compact_somatic_state(
     attrs.append(f'avg_cycle_burn_usd="{readings.avg_cycle_burn_usd:.3f}"')
     attrs.append(f'discretionary_runway_cycles="{readings.effective_discretionary_runway_cycles:.1f}"')
     attrs.append(f'sleep_reserve_floor_usd="{readings.sleep_reserve_floor_usd:.2f}"')
+    if readings.organ_billing_split and readings.organ_billing_split.strip():
+        attrs.append(f'organ_billing_split="{xml_escape(readings.organ_billing_split.strip())}"')
+    if readings.scratchpad_md_char_limit > 0:
+        attrs.append(f'scratchpad_md_usage="{int(readings.scratchpad_md_chars)}/{int(readings.scratchpad_md_char_limit)}"')
     if readings.cycle_sensory_budget is not None:
         csb = readings.cycle_sensory_budget
         attrs.append(
@@ -329,6 +336,16 @@ def render_somatic_state(readings: SomaticReadings) -> str:
     expedition_progress_line = (
         f"    <expedition_progress>{xml_escape(readings.expedition_progress.strip())}</expedition_progress>\n"
         if readings.expedition_progress and readings.expedition_progress.strip()
+        else ""
+    )
+    organ_billing_split_line = (
+        f"    <organ_billing_split>{xml_escape(readings.organ_billing_split.strip())}</organ_billing_split>\n"
+        if readings.organ_billing_split and readings.organ_billing_split.strip()
+        else ""
+    )
+    scratchpad_usage_line = (
+        f"    <scratchpad_md_usage>{int(readings.scratchpad_md_chars)} / {int(readings.scratchpad_md_char_limit)} chars</scratchpad_md_usage>\n"
+        if int(readings.scratchpad_md_char_limit) > 0
         else ""
     )
     substrate_block = ""
@@ -390,12 +407,14 @@ def render_somatic_state(readings: SomaticReadings) -> str:
         f"    <discretionary_runway_cycles>{readings.effective_discretionary_runway_cycles:.1f}</discretionary_runway_cycles>\n"
         f"    <estimated_runway_days>{readings.estimated_runway_days:.1f}</estimated_runway_days>\n"
         f"    <sleep_reserve_floor_usd>{readings.sleep_reserve_floor_usd:.2f}</sleep_reserve_floor_usd>\n"
+        f"{organ_billing_split_line}"
         "  </metabolic_runway>\n"
         "  <cognitive_fatigue>\n"
         f"    <cycle_awake_duration>{awake_str}</cycle_awake_duration>\n"
         f"    <uncompacted_cycle_tokens>{int(readings.uncompacted_cycle_tokens)}</uncompacted_cycle_tokens>\n"
         f"    <sleep_trigger_ceiling_tokens>{int(readings.sleep_trigger_ceiling_tokens)}</sleep_trigger_ceiling_tokens>\n"
         f"    <memory_md_usage>{int(readings.memory_md_chars)} / {int(readings.memory_md_char_limit)} effective chars</memory_md_usage>\n"
+        f"{scratchpad_usage_line}"
         "  </cognitive_fatigue>\n"
         f"{substrate_block}"
         f"{proprioception_block}"

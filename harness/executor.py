@@ -53,6 +53,7 @@ from harness.vault_store import (
     assert_no_keystore_reference,
     assert_not_inside_forbidden_dirs,
     assert_not_inside_keystore,
+    assert_not_inside_vault,
     references_isolated_observation_dir,
 )
 from harness.x402 import X402InsufficientBalanceError
@@ -155,7 +156,7 @@ EXECUTOR_TOOLS: tuple[ToolSpec, ...] = (
             "properties": {
                 "target": {
                     "type": "string",
-                    "enum": ["MEMORY.md", "FRONTIER.md", "HOMECOMING.md", "inbox", "cycle_notes"],
+                    "enum": ["MEMORY.md", "FRONTIER.md", "SCRATCHPAD.md", "HOMECOMING.md", "inbox", "cycle_notes"],
                 },
                 "offset": {"type": "integer", "default": 0, "description": "Optional 0-based start index for `inbox` pagination."},
                 "limit": {"type": "integer", "default": 10, "description": "Optional page size for `inbox` pagination."},
@@ -196,7 +197,7 @@ EXECUTOR_TOOLS: tuple[ToolSpec, ...] = (
         description=(
             "Browse live social, community, entertainment/gossip, or commercial deal feeds in read-only mode. "
             "Supports Waystation-proxied platforms (`x`, `instagram`, `weibo_hot`, `catalog`) when a Waystation is "
-            "configured, plus public channels (`v2ex`, `bluesky`, `mastodon`, `gossip`, `gaming`, `deals`, `producthunt`)."
+            "configured, plus public channels (`v2ex`, `reddit`, `hn`, `lobsters`, `bluesky`, `mastodon`, `gossip`, `gaming`, `deals`, `producthunt`)."
         ),
         input_schema={
             "type": "object",
@@ -204,8 +205,8 @@ EXECUTOR_TOOLS: tuple[ToolSpec, ...] = (
                 "source_or_platform": {
                     "type": "string",
                     "description": (
-                        "Platform or channel name: 'x', 'instagram', 'bluesky', 'v2ex', 'mastodon', "
-                        "'weibo_hot', 'gossip', 'gaming', 'deals', 'producthunt', or 'catalog'."
+                        "Platform or channel name: 'x', 'instagram', 'bluesky', 'v2ex', 'reddit', 'hn', 'lobsters', "
+                        "'mastodon', 'weibo_hot', 'gossip', 'gaming', 'deals', 'producthunt', or 'catalog'."
                     ),
                 },
                 "target": {
@@ -263,6 +264,37 @@ EXECUTOR_TOOLS: tuple[ToolSpec, ...] = (
             "required": ["medium"],
         },
     ),
+    ToolSpec(
+        name="update_scratchpad",
+        description=(
+            "Write or append to the cross-workspace intra-day persistent scratchpad (`instance/SCRATCHPAD.md`, "
+            "0 external fetch quota, `<= 8,000 chars`). Drafts survive `[决断: CLOSE]` workspace closure and are "
+            "automatically presented read-only during `SLEEP` consolidation."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "content": {"type": "string", "description": "Markdown/plain-text draft or note content."},
+                "mode": {
+                    "type": "string",
+                    "enum": ["replace", "append_section"],
+                    "default": "replace",
+                    "description": "'replace' overwrites SCRATCHPAD.md; 'append_section' appends a new section.",
+                },
+                "heading": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Optional section heading when mode='append_section'.",
+                },
+            },
+            "required": ["content"],
+        },
+    ),
+    ToolSpec(
+        name="read_scratchpad",
+        description="Read the current cross-workspace intra-day scratchpad (`instance/SCRATCHPAD.md`, 0 external fetch quota).",
+        input_schema={"type": "object", "properties": {}},
+    ),
 )
 
 PLAY_INTERACTIVE_SESSION_STUB_TOOL = ToolSpec(
@@ -300,9 +332,229 @@ SEND_HOME_MAIL_TOOL = ToolSpec(
 )
 
 EXTERNAL_SENSORY_TOOL_NAMES: frozenset[str] = frozenset({"fetch_external_text", "surf_feed", "tune_media"})
+ZERO_FETCH_TAIL_COMMIT_TOOL_NAMES: frozenset[str] = frozenset(
+    {"update_scratchpad", "read_scratchpad", "send_home_mail", "vault_list_tags", "vault_search", "vault_read_fragment"}
+)
 EXECUTOR_ALLOWED_TOOL_NAMES: frozenset[str] = frozenset(
     {*(t.name for t in EXECUTOR_TOOLS), PLAY_INTERACTIVE_SESSION_STUB_TOOL.name, SEND_HOME_MAIL_TOOL.name}
 )
+
+KNOWN_V2EX_NODES: frozenset[str] = frozenset(
+    {
+        "all4all",
+        "jobs",
+        "qna",
+        "share",
+        "create",
+        "programmer",
+        "apple",
+        "hardware",
+        "lifestyle",
+        "travel",
+        "music",
+        "movie",
+        "bb",
+        "random",
+        "career",
+        "invest",
+        "outsourcing",
+        "macos",
+        "linux",
+        "python",
+        "broadband",
+    }
+)
+
+BUILTIN_SURVIVING_RADIO_STREAM_PRESETS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "SomaFM Groove Salad (Chill / Ambient Downtempo)",
+        "country": "US",
+        "tags": "ambient,chillout,downtempo,maritime,night",
+        "bitrate_kbps": 128,
+        "codec": "MP3",
+        "stream_url": "https://ice2.somafm.com/groovesalad-128-mp3",
+    },
+    {
+        "name": "SomaFM Suburbs of Goa (World / Coastal & Desi Grooves)",
+        "country": "US",
+        "tags": "world,latin,coastal,sea,maritime,shortwave,folk",
+        "bitrate_kbps": 128,
+        "codec": "MP3",
+        "stream_url": "https://ice2.somafm.com/suburbsofgoa-128-mp3",
+    },
+    {
+        "name": "SomaFM Illinois Street Lounge (Exotica / Vintage Lounge & Bossa)",
+        "country": "US",
+        "tags": "jazz,latin,bossa,chile,spanish,lounge,retro",
+        "bitrate_kbps": 128,
+        "codec": "MP3",
+        "stream_url": "https://ice2.somafm.com/illstreet-128-mp3",
+    },
+    {
+        "name": "SomaFM Secret Agent (Noir Jazz / Spy Soundtrack)",
+        "country": "US",
+        "tags": "jazz,soundtrack,night,shortwave",
+        "bitrate_kbps": 128,
+        "codec": "MP3",
+        "stream_url": "https://ice2.somafm.com/secretagent-128-mp3",
+    },
+    {
+        "name": "Radio Swiss Jazz (Live European Jazz Stream)",
+        "country": "CH",
+        "tags": "jazz,blues,soul,swing",
+        "bitrate_kbps": 128,
+        "codec": "MP3",
+        "stream_url": "https://stream.srg-ssr.ch/m/rsj/mp3_128",
+    },
+    {
+        "name": "SomaFM Seven Inch Soul (Vintage Soul & Rhythm)",
+        "country": "US",
+        "tags": "soul,rnb,vintage,harbor",
+        "bitrate_kbps": 128,
+        "codec": "MP3",
+        "stream_url": "https://ice2.somafm.com/7soul-128-mp3",
+    },
+)
+
+EVERYDAY_HUMAN_VIEWPORT_CONTRACT = (
+    "=== [EVERYDAY_HUMAN_VIEWPORT_MODE — 去子Agent简报化浏览器阅读视口] ===\n"
+    "当前工作区面向非程序员生活化本人（`epistemic_profile=everyday_human`），请像透明的浏览器阅读模式与收音机面板一样自然呈现所见所闻：\n"
+    "1. **保留行囊记忆出处，剥离协议黑话与裸 API URL**：凡引用个人行囊/冷档案切片**必须原样保留** `[v:<fragment_id>]` 标记（供其睡前整理日记标出处）；"
+    "但在呈现正文中**严禁输出** `HTTP 200 / 403 / 404`、`JSON / API / REST / GeoJSON / Endpoint / Schema / 字段 / Payload / 查询参数 / 脚本架构` 等开发黑话，亦**严禁贴出带参长 API URL**（底层 Python 已自动记录精确 URL 与状态码入审计卷宗）。"
+    "正文中仅用自然人话括号点明媒体或页面出处，如 `（维基百科《柴滕火山》词条）`、`（V2EX 奇闻帖）`、`（BBC 中文网）`、`（美国地质调查局地震实况）`；"
+    "遇到未登录拦截或失效链接，只用一句普通网民口语如“那边页面拦了未登录访客没打开”轻轻带过，绝不报 WAF/403 错误码勾引修接口。\n"
+    "2. **禁写 `1) 2) 3)` 咨询顾问汇总表，递回活人细节**：严禁分点列管理简报或对照清单；直接用自然连贯的段落呈现具体的人物故事、当事人/网友原话摘录、现场细节、真实商品标价（`$ / € / ¥ / USDC`）与电台听感。单次常规检索抓取控制在 `<= 4` 次以内，不做包办式大尽调。\n"
+    "3. **越界技术提问软降维（不接技术茬）**：若对方偶发冒出技术黑话（问接口参数、脚本怎么写）或下达多路调研工单，绝不顺着展开技术架构或列规格书，仅从普通人眼里的实际用途与大白话见闻平淡答回。"
+)
+
+INTERNAL_COMPASS_ROUTING_REFERENCE = (
+    "=== [下室幕后免鉴权信源路由备查（仅供下室选工具，严禁向工作区背诵以下裸 URL）] ===\n"
+    "- 百科史料/地理旧事/柴滕火山/港口掌故：`fetch_external_text` 调维基搜索 `https://<zh|en|es>.wikipedia.org/w/api.php?action=query&list=search&srsearch=<词>&srlimit=5&format=json` 及正文提取 `...&prop=extracts&explaintext=1&exchars=4000&titles=<标题>&format=json`，或随机词条 `https://zh.wikipedia.org/api/rest_v1/page/random/summary`；老网页快照可查 Wayback `https://web.archive.org/cdx/search/cdx?url=<前缀>&output=json&limit=5&filter=statuscode:200`。\n"
+    "- 国际与民生新闻：`fetch_external_text` 读 BBC 中文 `https://feeds.bbci.co.uk/zhongwen/simp/rss.xml`、德国之声中文 `https://rss.dw.com/rdf/rss-chi-all`、Guardian World `https://www.theguardian.com/world/rss`、NPR `https://feeds.npr.org/1001/rss.xml`。\n"
+    "- 全球地震/火山风暴/野外博物：`fetch_external_text` 读 USGS 地震 `https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/4.5_day.geojson`、NASA 活跃火山风暴 `https://eonet.gsfc.nasa.gov/api/v3/events?status=open&limit=15`、GDACS `https://www.gdacs.org/xml/rss.xml`、iNaturalist 野外实拍 `https://api.inaturalist.org/v1/observations?quality_grade=research&per_page=5`。\n"
+    "- 社区热帖/人间奇闻/二手折扣：优先调 `surf_feed(source_or_platform='v2ex'|'reddit'|'bluesky'|'mastodon'|'hn'|'gossip'|'deals', target='hot' 或 'search:<关键词>')`。\n"
+    "- 全球实时广播电台与本地空中收音：调 `tune_media(medium='radio', query_or_genre='<jazz|latin|maritime|shortwave...>')` 或宿主物理天线 `tune_media(medium='local_rf')`。"
+)
+
+
+def _human_source_label_for_url(raw_url: str) -> str:
+    try:
+        host = (urlparse(raw_url).hostname or "").lower()
+    except Exception:
+        host = ""
+    if "wikipedia.org" in host:
+        return "（维基百科）"
+    if "v2ex.com" in host:
+        return "（V2EX 社区）"
+    if "bbci.co.uk" in host or "bbc.com" in host:
+        return "（BBC 新闻）"
+    if "dw.com" in host:
+        return "（德国之声）"
+    if "theguardian.com" in host:
+        return "（卫报报道）"
+    if "npr.org" in host:
+        return "（NPR 报道）"
+    if "usgs.gov" in host:
+        return "（USGS 地震实况）"
+    if "nasa.gov" in host:
+        return "（NASA 自然事件实况）"
+    if "gdacs.org" in host:
+        return "（全球灾害预警网）"
+    if "inaturalist.org" in host:
+        return "（iNaturalist 野外实拍）"
+    if "reddit.com" in host:
+        return "（Reddit 社区）"
+    if "algolia.com" in host or "ycombinator.com" in host or "firebaseio.com" in host:
+        return "（Hacker News 社区）"
+    if "lobste.rs" in host:
+        return "（Lobsters 社区）"
+    if "bsky.app" in host:
+        return "（Bluesky 动态）"
+    if "mastodon" in host:
+        return "（Mastodon 动态）"
+    if "slickdeals.net" in host:
+        return "（Slickdeals 折扣帖）"
+    if "radio-browser.info" in host or "somafm.com" in host or "srg-ssr.ch" in host:
+        return "（网络广播电台）"
+    if "tvmaze.com" in host:
+        return "（当日节目单）"
+    if "archive.org" in host:
+        return "（互联网档案馆旧快照）"
+    if host:
+        parts = [p for p in host.split(".") if p and p not in ("www", "api", "public", "feeds", "rss", "de1")]
+        short = ".".join(parts[-2:]) if len(parts) >= 2 else host
+        return f"（来源：{short}）"
+    return ""
+
+
+_VIEWPORT_HTTP_ERROR_RE = re.compile(
+    r"(?:\bHTTP\s*(?:status\s*)?40[13]\b|\b403\s+Forbidden\b|\bWAF\b(?:\s*拦截)?)",
+    flags=re.IGNORECASE,
+)
+_VIEWPORT_HTTP_404_RE = re.compile(
+    r"(?:\bHTTP\s*(?:status\s*)?404\b|\b404\s+Not\s+Found\b)",
+    flags=re.IGNORECASE,
+)
+_VIEWPORT_HTTP_OK_RE = re.compile(
+    r"(?:[（(]\s*HTTP\s*20\d\s*[)）]|\bHTTP\s*(?:status\s*)?[235]\d\d\b|状态码\s*[：:=]?\s*\d{3})",
+    flags=re.IGNORECASE,
+)
+_VIEWPORT_JARGON_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bGeoJSON\b", flags=re.IGNORECASE), "实况通报"),
+    (re.compile(r"\bRESTful\s+API\b|\bREST\s+API\b", flags=re.IGNORECASE), "公开页面"),
+    (re.compile(r"\bJSON\s*Schema\b", flags=re.IGNORECASE), "资料格式"),
+    (re.compile(r"\bJSON\b", flags=re.IGNORECASE), "公开资料"),
+    (re.compile(r"\bAPI\b", flags=re.IGNORECASE), "公开渠道"),
+    (re.compile(r"\bREST\b", flags=re.IGNORECASE), "公开页面"),
+    (re.compile(r"\bEndpoints?\b", flags=re.IGNORECASE), "页面"),
+    (re.compile(r"\bSchemas?\b", flags=re.IGNORECASE), "格式"),
+    (re.compile(r"\bPayloads?\b", flags=re.IGNORECASE), "内容"),
+    (re.compile(r"查询参数", flags=re.IGNORECASE), "检索词"),
+    (re.compile(r"脚本架构", flags=re.IGNORECASE), "具体做法"),
+    (re.compile(r"字段", flags=re.IGNORECASE), "条目"),
+)
+_INLINE_CONSULTANT_LIST_RE = re.compile(r"(?:^|(?<=[\s；;。：\n]))[1-9]\s*[)）]\s*")
+_LINE_NUMBERED_LIST_RE = re.compile(r"(?m)^\s*[1-9]\.\s+")
+
+
+def purify_everyday_human_viewport_briefing(text: str) -> str:
+    """Purify `<executor_briefing>` for `everyday_human` personas: strip raw API URLs, HTTP codes,
+    JSON/Schema/API jargon, and `1) 2) 3)` consultant outlines while preserving `[v:<fragment_id>]` and prices.
+    """
+    if not text:
+        return ""
+    # Protect `[v:...]` citations during scrubbing
+    protected_citations: list[str] = []
+
+    def _stash_cite(m: re.Match[str]) -> str:
+        idx = len(protected_citations)
+        protected_citations.append(m.group(0))
+        return f"__VAULT_CITE_PLACEHOLDER_{idx}__"
+
+    out = re.sub(r"\[v:(?:vf|ep)-[A-Za-z0-9._-]+\]", _stash_cite, str(text))
+    out = _URL_TOKEN_RE.sub(lambda m: _human_source_label_for_url(m.group(0)), out)
+    out = _VIEWPORT_HTTP_ERROR_RE.sub("那边页面拦了未登录访客没打开", out)
+    out = _VIEWPORT_HTTP_404_RE.sub("那边老页面已失效没打开", out)
+    out = _VIEWPORT_HTTP_OK_RE.sub("", out)
+    for pat, repl in _VIEWPORT_JARGON_REPLACEMENTS:
+        out = pat.sub(repl, out)
+    out = _INLINE_CONSULTANT_LIST_RE.sub("", out)
+    out = _LINE_NUMBERED_LIST_RE.sub("", out)
+    out = re.sub(r"（来源：[^）]+）(?:\s*（来源：[^）]+）)+", lambda m: m.group(0).split("）", 1)[0] + "）", out)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r"\n{3,}", "\n\n", out).strip()
+
+    for idx, cite in enumerate(protected_citations):
+        out = out.replace(f"__VAULT_CITE_PLACEHOLDER_{idx}__", cite)
+    return out
+
+
+def _is_system_compass_fragment_meta(title: str, tags: Sequence[str] | None) -> bool:
+    low_tags = {str(t).strip().lower() for t in (tags or ())}
+    if "compass" in low_tags:
+        return True
+    low_title = str(title or "").lower()
+    return "open-world feed compass" in low_title or "信源罗盘" in str(title or "")
 
 _VAULT_ID_TOKEN_RE = re.compile(r"\b((?:vf|ep)-[A-Za-z0-9][A-Za-z0-9_-]*)\b")
 _URL_TOKEN_RE = re.compile(r"""https?://[^\s"'\]<>)]+""")
@@ -637,6 +889,10 @@ class BuiltinExecutorHarness(ExecutorHarness):
         sensory_transducer: SensoryTransducer | None = None,
         local_rf_tuner: LocalRFBroadcastTuner | None = None,
         home_mail_sender: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
+        stateless_per_dispatch: bool | None = None,
+        epistemic_profile: str | None = None,
+        style_override_getter: Callable[[], str] | None = None,
+        on_scratchpad_update: Callable[[int], None] | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.paths = paths
@@ -660,9 +916,14 @@ class BuiltinExecutorHarness(ExecutorHarness):
         self._explicit_sensory_transducer = sensory_transducer
         self._local_rf_tuner = local_rf_tuner
         self._home_mail_sender = home_mail_sender
+        self._stateless_per_dispatch = stateless_per_dispatch
+        self._explicit_epistemic_profile = epistemic_profile
+        self._style_override_getter = style_override_getter
+        self._on_scratchpad_update = on_scratchpad_update
         self._home_mail_lock = asyncio.Lock()
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._messages: list[TurnMessage] = []
+        self._dispatch_action_log: list[str] = []
         self._tab_index: int = 0
         self._turn_sensory_results: list[SensoryProjectionResult] = []
 
@@ -697,12 +958,75 @@ class BuiltinExecutorHarness(ExecutorHarness):
         """Read-only view of intra-cycle Executor session history (empty after `reset_tab()` or `close_cycle()`)."""
         return tuple(self._messages)
 
+    @property
+    def dispatch_action_log(self) -> tuple[str, ...]:
+        """Deterministic intra-window executed action log (`<= 600 chars` rendered) for stateless dispatches."""
+        return tuple(self._dispatch_action_log)
+
+    def _effective_epistemic_profile(self) -> str:
+        if self._explicit_epistemic_profile is not None and str(self._explicit_epistemic_profile).strip():
+            return str(self._explicit_epistemic_profile).strip().lower()
+        return str(getattr(self.config, "epistemic_profile", "everyday_human") or "everyday_human").strip().lower()
+
+    def _format_dispatch_action_log_block(self, *, max_chars: int = 600) -> str:
+        if not self._dispatch_action_log:
+            return ""
+        header = "[本窗今日已执行操作记录]\n"
+        budget = max(48, int(max_chars) - len(header))
+        chosen_rev: list[str] = []
+        used = 0
+        for entry in reversed(self._dispatch_action_log):
+            ln = entry.strip()
+            if not ln:
+                continue
+            add_len = len(ln) + (1 if chosen_rev else 0)
+            if used + add_len > budget:
+                if not chosen_rev:
+                    chosen_rev.append(ln[: max(16, budget - 3)] + "...")
+                break
+            chosen_rev.append(ln)
+            used += add_len
+        if not chosen_rev:
+            return ""
+        body = "\n".join(reversed(chosen_rev))
+        return f"{header}{body}"[:max_chars]
+
+    def _build_effective_system_prompt(
+        self,
+        *,
+        use_stateless: bool,
+        epistemic_profile: str,
+        is_no_tool_synthesis: bool = False,
+    ) -> str:
+        if not use_stateless and self._explicit_epistemic_profile is None and self._style_override_getter is None:
+            if is_no_tool_synthesis:
+                return (
+                    f"{EXECUTOR_SYSTEM_PROMPT}\n\n"
+                    "【收尾汇总提示】已达单次派活步数上限：请仅如实汇总上方已实际执行的工具结果，严禁谎称桌面或当前窗口未挂载工具。"
+                )
+            return EXECUTOR_SYSTEM_PROMPT
+
+        sections: list[str] = [EXECUTOR_SYSTEM_PROMPT, INTERNAL_COMPASS_ROUTING_REFERENCE]
+        if epistemic_profile == "everyday_human":
+            sections.append(EVERYDAY_HUMAN_VIEWPORT_CONTRACT)
+        if self._style_override_getter is not None:
+            ov = str(self._style_override_getter() or "").strip()
+            if ov:
+                sections.append(ov)
+        if is_no_tool_synthesis:
+            sections.append(
+                "【收尾汇总提示】已达单次派活步数上限：请仅如实汇总上方已实际执行的工具结果，严禁谎称桌面或当前窗口未挂载工具，亦严禁附带反问句。"
+            )
+        return "\n\n".join(sections)
+
     async def reset_tab(self) -> None:
         self._messages.clear()
+        self._dispatch_action_log.clear()
         self._tab_index += 1
 
     async def close_cycle(self) -> None:
         self._messages.clear()
+        self._dispatch_action_log.clear()
         self._tab_index = 0
 
     def _now(self) -> datetime:
@@ -790,8 +1114,24 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 backend="builtin",
             )
 
+        use_stateless = (
+            bool(self._stateless_per_dispatch)
+            if self._stateless_per_dispatch is not None
+            else (workspace_handle is not None)
+        )
+        eff_epistemic = self._effective_epistemic_profile()
+        eff_max_fetches = (
+            min(self.max_fetches_per_dispatch, 4)
+            if (use_stateless and eff_epistemic == "everyday_human")
+            else self.max_fetches_per_dispatch
+        )
+
+        if use_stateless:
+            self._messages.clear()
         msg_start_idx = len(self._messages)
-        self._messages.append(TurnMessage(role="user", content=clean_instruction))
+        prior_ops_block = self._format_dispatch_action_log_block(max_chars=600) if use_stateless else ""
+        user_msg_content = f"{prior_ops_block}\n\n{clean_instruction}" if prior_ops_block else clean_instruction
+        self._messages.append(TurnMessage(role="user", content=user_msg_content))
         self._turn_sensory_results = []
 
         steps_used = 0
@@ -813,23 +1153,43 @@ class BuiltinExecutorHarness(ExecutorHarness):
         ws_cli = self._explicit_waystation_client or getattr(self.executor_adapter, "waystation_client", None)
         eff_home_mail_sender = home_mail_sender if home_mail_sender is not None else self._home_mail_sender
 
-        for turn_idx in range(self.max_turns_per_dispatch):
+        max_loop_turns = self.max_turns_per_dispatch + 1 if self.max_turns_per_dispatch > 1 else 1
+        for turn_idx in range(max_loop_turns):
             if ledger.preview_balance(self._now()) <= self.reserve_floor_usd:
                 halted_by_reserve_floor = True
                 break
 
-            is_final_synthesis = (
+            is_post_tail_wrapup = self.max_turns_per_dispatch > 1 and turn_idx >= self.max_turns_per_dispatch
+            is_tail_step = (
                 self.max_turns_per_dispatch > 1
                 and turn_idx == self.max_turns_per_dispatch - 1
                 and steps_used > 0
             )
-            if is_final_synthesis:
+            ext_quota_exhausted = (
+                (not allow_external_fetch)
+                or (fetches_used >= eff_max_fetches)
+                or (self._cycle_fetch_quota is not None and self._cycle_fetch_quota.remaining <= 0)
+            )
+
+            if is_post_tail_wrapup:
                 offered_tools: tuple[ToolSpec, ...] = ()
+            elif is_tail_step:
+                # Tail step: unload external network tools to prevent further fetch loops,
+                # while preserving zero-fetch local tools (`update_scratchpad`, `read_scratchpad`, `vault_*`, `send_home_mail`)!
+                tail_offered = [
+                    t
+                    for t in EXECUTOR_TOOLS
+                    if t.name in ZERO_FETCH_TAIL_COMMIT_TOOL_NAMES
+                    and (allow_vault_read or not t.name.startswith("vault_"))
+                ]
+                if allow_mail_send and eff_home_mail_sender is not None:
+                    tail_offered.append(SEND_HOME_MAIL_TOOL)
+                offered_tools = tuple(tail_offered)
             else:
                 base_offered = [
                     t
                     for t in EXECUTOR_TOOLS
-                    if (allow_external_fetch or t.name not in EXTERNAL_SENSORY_TOOL_NAMES)
+                    if ((not ext_quota_exhausted) or t.name not in EXTERNAL_SENSORY_TOOL_NAMES)
                     and (allow_vault_read or not t.name.startswith("vault_"))
                 ]
                 if allow_interactive_media:
@@ -838,13 +1198,19 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     base_offered.append(SEND_HOME_MAIL_TOOL)
                 offered_tools = tuple(base_offered)
 
+            is_no_tool_synthesis = len(offered_tools) == 0 and steps_used > 0
+            eff_sys_prompt = self._build_effective_system_prompt(
+                use_stateless=use_stateless,
+                epistemic_profile=eff_epistemic,
+                is_no_tool_synthesis=is_no_tool_synthesis,
+            )
             eff_reasoning = (
                 None
                 if self.config.executor_reasoning_mode == "auto"
                 else self.config.executor_reasoning_mode
             )
             req = LLMRequest(
-                system_prompt=EXECUTOR_SYSTEM_PROMPT,
+                system_prompt=eff_sys_prompt,
                 messages=tuple(self._messages),
                 tools=offered_tools,
                 max_tokens=min(self.executor_adapter.spec.max_output_tokens, 1536),
@@ -1018,7 +1384,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     if self._cycle_fetch_quota is not None and self._cycle_fetch_quota.remaining <= 0:
                         hit_sensory_quota_wall = True
                         planned_calls.append((tc, "cycle_exhausted", 0, 0))
-                    elif fetches_used >= self.max_fetches_per_dispatch:
+                    elif fetches_used >= eff_max_fetches:
                         cur_cyc_rem = self._cycle_fetch_quota.remaining if self._cycle_fetch_quota is not None else None
                         planned_calls.append((tc, "dispatch_exhausted", 0, cur_cyc_rem))
                     else:
@@ -1027,13 +1393,13 @@ class BuiltinExecutorHarness(ExecutorHarness):
                             planned_calls.append((tc, "cycle_exhausted", 0, 0))
                         else:
                             fetches_used += 1
-                            rem_disp = max(0, self.max_fetches_per_dispatch - fetches_used)
+                            rem_disp = max(0, eff_max_fetches - fetches_used)
                             rem_cyc = self._cycle_fetch_quota.remaining if self._cycle_fetch_quota is not None else None
                             if rem_cyc is not None:
                                 rem_disp = min(rem_disp, rem_cyc)
                             planned_calls.append((tc, "granted", rem_disp, rem_cyc))
                 else:
-                    rem_disp = max(0, self.max_fetches_per_dispatch - fetches_used)
+                    rem_disp = max(0, eff_max_fetches - fetches_used)
                     rem_cyc = self._cycle_fetch_quota.remaining if self._cycle_fetch_quota is not None else None
                     if rem_cyc is not None:
                         rem_disp = min(rem_disp, rem_cyc)
@@ -1090,8 +1456,8 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     payload = {
                         **payload,
                         "budget_notice": (
-                            "Entering final Executor synthesis turn: synthesize your concise factual briefing now "
-                            "citing `[v:<fragment_id>]` and URLs with zero trailing questions."
+                            "Entering final Executor synthesis turn:仅如实汇总上方已实际执行的工具结果"
+                            "（保留 `[v:<fragment_id>]` 出处与零反问），若仍需写草稿板或发家书可在尾步调用对应本地工具，严禁谎称桌面未挂载工具。"
                         ),
                     }
                 tool_json = sanitize_untrusted_text(json.dumps(payload, ensure_ascii=False))
@@ -1148,33 +1514,59 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 if self._on_vault_reference is not None:
                     self._on_vault_reference(cited_id)
 
+        if use_stateless and eff_epistemic == "everyday_human" and final_raw_briefing.strip():
+            if not final_raw_briefing.lstrip().startswith("[执行层"):
+                final_raw_briefing = purify_everyday_human_viewport_briefing(final_raw_briefing)
+
         clean_briefing, was_truncated = clamp_executor_briefing(final_raw_briefing, self.max_briefing_chars)
 
-        # L1 Post-Dispatch Tool Folding: keep full `role="tool"` JSON during steps 1..K of THIS dispatch,
-        # then immediately collapse `[msg_start_idx:]` into a clean `(user, assistant)` pair and apply a
-        # sliding window of at most `executor_max_folded_dispatches` pairs (default 4 pairs = 8 messages).
-        fold_meta_parts: list[str] = []
-        if referenced_ids:
-            fold_meta_parts.append("refs=" + ",".join(f"[v:{vid}]" for vid in referenced_ids))
-        if visited_urls:
-            compact_urls = [
-                f"{u.get('final_url') or u.get('url')} (HTTP {u.get('status_code')}, ok={u.get('ok')})"
-                for u in visited_urls[:8]
-            ]
-            fold_meta_parts.append("visited_urls=[" + "; ".join(compact_urls) + "]")
-        folded_summary = clean_briefing
-        if fold_meta_parts:
-            folded_summary = sanitize_untrusted_text(
-                f"{clean_briefing}\n\n[Dispatch Index: {' | '.join(fold_meta_parts)}]"
+        if use_stateless:
+            # Stateless cross-dispatch hygiene (§3.3.4 / L1): zero assistant prose carried across dispatches!
+            self._messages.clear()
+            act_tools = ",".join(tools_used_list) if tools_used_list else "none"
+            act_refs = ",".join(f"[v:{vid}]" for vid in referenced_ids[:3])
+            act_sources = ",".join(
+                dict.fromkeys(
+                    _human_source_label_for_url(str(u.get("final_url") or u.get("url") or "")).strip("（）")
+                    for u in visited_urls[:3]
+                    if str(u.get("final_url") or u.get("url") or "")
+                )
             )
-        self._messages[msg_start_idx:] = [
-            TurnMessage(role="user", content=clean_instruction),
-            TurnMessage(role="assistant", content=folded_summary),
-        ]
-        max_folded_pairs = max(1, int(getattr(self.config, "executor_max_folded_dispatches", 4)))
-        max_folded_messages = max_folded_pairs * 2
-        if len(self._messages) > max_folded_messages:
-            self._messages = self._messages[-max_folded_messages:]
+            log_parts = [f"#{len(self._dispatch_action_log) + 1} tools=[{act_tools}]"]
+            if act_refs:
+                log_parts.append(f"refs={act_refs}")
+            if act_sources:
+                log_parts.append(f"sources={act_sources}")
+            brief_snip = " ".join(clean_briefing.split())[:110]
+            if brief_snip:
+                log_parts.append(f"summary={brief_snip}")
+            self._dispatch_action_log.append(" ".join(log_parts)[:220])
+            if len(self._dispatch_action_log) > 8:
+                self._dispatch_action_log = self._dispatch_action_log[-8:]
+        else:
+            # Legacy flat-moves L1 Post-Dispatch Tool Folding
+            fold_meta_parts: list[str] = []
+            if referenced_ids:
+                fold_meta_parts.append("refs=" + ",".join(f"[v:{vid}]" for vid in referenced_ids))
+            if visited_urls:
+                compact_urls = [
+                    f"{u.get('final_url') or u.get('url')} (HTTP {u.get('status_code')}, ok={u.get('ok')})"
+                    for u in visited_urls[:8]
+                ]
+                fold_meta_parts.append("visited_urls=[" + "; ".join(compact_urls) + "]")
+            folded_summary = clean_briefing
+            if fold_meta_parts:
+                folded_summary = sanitize_untrusted_text(
+                    f"{clean_briefing}\n\n[Dispatch Index: {' | '.join(fold_meta_parts)}]"
+                )
+            self._messages[msg_start_idx:] = [
+                TurnMessage(role="user", content=clean_instruction),
+                TurnMessage(role="assistant", content=folded_summary),
+            ]
+            max_folded_pairs = max(1, int(getattr(self.config, "executor_max_folded_dispatches", 4)))
+            max_folded_messages = max_folded_pairs * 2
+            if len(self._messages) > max_folded_messages:
+                self._messages = self._messages[-max_folded_messages:]
 
         sensory_xmls = tuple(sr.projection_xml for sr in self._turn_sensory_results if sr.projection_xml)
         sensory_telemetry = tuple(sr.telemetry_dict() for sr in self._turn_sensory_results)
@@ -1394,8 +1786,9 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     )
 
         direct_url = ""
+        fallback_urls: list[tuple[str, str]] = []
         if raw_src in ("v2ex",):
-            t_low = target.lower()
+            t_low = target.lower().strip()
             if t_low.startswith("thread:") or (include_comments and target.isdigit()):
                 tid = target.split(":", 1)[1].strip() if ":" in target else target
                 direct_url = f"https://www.v2ex.com/api/replies/show.json?topic_id={quote(tid)}"
@@ -1407,8 +1800,160 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 direct_url = "https://www.v2ex.com/api/topics/latest.json"
             elif t_low in ("hot", "home_mix", "timeline"):
                 direct_url = "https://www.v2ex.com/api/topics/hot.json"
-            else:
+            elif t_low in KNOWN_V2EX_NODES and not t_low.startswith(("search:", "keyword:")):
                 direct_url = f"https://www.v2ex.com/api/topics/show.json?node_name={quote(t_low)}"
+            else:
+                # V2EX has NO server-side keyword search endpoint; never stuff keywords into `node_name=...` (HTTP 404)!
+                # Fetch `hot.json` + `latest.json` and filter topics locally by keyword tokens.
+                kw_raw = target.split(":", 1)[1].strip() if t_low.startswith(("search:", "keyword:")) else target.strip()
+                kw_tokens = [tok.lower() for tok in re.split(r"[\s,，/|+]+", kw_raw) if tok.strip()]
+                pool_urls = (
+                    "https://www.v2ex.com/api/topics/hot.json",
+                    "https://www.v2ex.com/api/topics/latest.json",
+                )
+                merged_topics: list[dict[str, Any]] = []
+                seen_topic_ids: set[Any] = set()
+                last_ok_url = pool_urls[0]
+                last_status = 200
+                fetch_err_str = ""
+                for p_url in pool_urls:
+                    try:
+                        p_res = await self.external_fetcher.fetch(p_url)
+                        last_status = int(p_res.get("status_code") or 200)
+                        if bool(p_res.get("ok")):
+                            last_ok_url = sanitize_untrusted_text(str(p_res.get("final_url") or p_url))
+                            loaded_arr = json.loads(str(p_res.get("text") or "[]"))
+                            if isinstance(loaded_arr, list):
+                                for item in loaded_arr:
+                                    if isinstance(item, dict):
+                                        tid_v = item.get("id") or item.get("title")
+                                        if tid_v not in seen_topic_ids:
+                                            seen_topic_ids.add(tid_v)
+                                            merged_topics.append(item)
+                    except Exception as exc:
+                        fetch_err_str = sanitize_untrusted_text(str(exc))
+
+                if not merged_topics and fetch_err_str:
+                    err_entry = {"url": pool_urls[0], "final_url": pool_urls[0], "status_code": None, "ok": False, "error": fetch_err_str}
+                    return (
+                        {
+                            "ok": False,
+                            "source": "v2ex",
+                            "url": pool_urls[0],
+                            "error": "external_fetch_error",
+                            "message": fetch_err_str,
+                            "fetches_remaining": int(fetches_remaining),
+                            "cycle_external_fetches_remaining": int(cyc_rem_val),
+                        },
+                        err_entry,
+                        f"[surf_feed(v2ex, search={kw_raw!r}) -> FETCH ERROR] {fetch_err_str[:160]}",
+                        0.0,
+                    )
+
+                matched_topics: list[dict[str, Any]] = []
+                for top in merged_topics:
+                    node_obj = top.get("node") if isinstance(top.get("node"), dict) else {}
+                    hay = " ".join(
+                        [
+                            str(top.get("title") or ""),
+                            str(top.get("content") or ""),
+                            str(node_obj.get("title") or ""),
+                            str(node_obj.get("name") or ""),
+                        ]
+                    ).lower()
+                    if not kw_tokens or any(kt in hay for kt in kw_tokens):
+                        matched_topics.append(top)
+
+                selected_topics = (matched_topics if matched_topics else merged_topics)[:10]
+                compact_items = [
+                    {
+                        "id": t_item.get("id"),
+                        "title": sanitize_untrusted_text(str(t_item.get("title") or "")),
+                        "node": sanitize_untrusted_text(
+                            str((t_item.get("node") or {}).get("title") or (t_item.get("node") or {}).get("name") or "")
+                            if isinstance(t_item.get("node"), dict)
+                            else ""
+                        ),
+                        "replies": t_item.get("replies", 0),
+                        "url": sanitize_untrusted_text(str(t_item.get("url") or "")),
+                        "excerpt": sanitize_untrusted_text(str(t_item.get("content") or ""))[:360],
+                    }
+                    for t_item in selected_topics
+                ]
+                ok_v2_entry = {
+                    "url": last_ok_url,
+                    "final_url": last_ok_url,
+                    "status_code": 200 if merged_topics else last_status,
+                    "ok": bool(merged_topics),
+                    "format_detected": "json",
+                }
+                lead_title = compact_items[0]["title"] if compact_items else "(no topics)"
+                return (
+                    {
+                        "ok": bool(merged_topics),
+                        "source": "v2ex",
+                        "target": sanitize_untrusted_text(target),
+                        "keyword_query": sanitize_untrusted_text(kw_raw),
+                        "keyword_matched_count": len(matched_topics),
+                        "fallback_recent_topics": bool(merged_topics and not matched_topics),
+                        "url": last_ok_url,
+                        "status_code": 200 if merged_topics else last_status,
+                        "driver_used": "v2ex_multi_pool_local_filter",
+                        "items": compact_items,
+                        "fetches_remaining": int(fetches_remaining),
+                        "cycle_external_fetches_remaining": int(cyc_rem_val),
+                    },
+                    ok_v2_entry,
+                    f"[surf_feed(v2ex, filter={kw_raw!r}) {last_ok_url} -> HTTP 200] matched={len(matched_topics)} lead={lead_title[:100]}",
+                    0.0,
+                )
+        elif raw_src in ("reddit",):
+            t_clean = target.strip()
+            t_low = t_clean.lower()
+            if t_low.startswith(("search:", "keyword:")):
+                q_val = t_clean.split(":", 1)[1].strip() or "weird story"
+                direct_url = f"https://www.reddit.com/search.rss?q={quote(q_val)}&sort=relevance"
+                fallback_urls = [
+                    ("hn_algolia_story_search", f"https://hn.algolia.com/api/v1/search?query={quote(q_val)}&tags=story&hitsPerPage=10"),
+                    ("bluesky_public_search", f"https://public.api.bsky.app/xrpc/app.bsky.feed.searchPosts?q={quote(q_val)}&limit=10"),
+                    ("hn_ask_stories", "https://hn.algolia.com/api/v1/search_by_date?tags=ask_hn&hitsPerPage=10"),
+                ]
+            elif t_low in ("hot", "home_mix", "timeline", "popular", "all"):
+                direct_url = "https://www.reddit.com/r/CasualConversation+todayilearned+offmychest/.rss"
+                fallback_urls = [
+                    ("hn_ask_stories", "https://hn.algolia.com/api/v1/search_by_date?tags=ask_hn&hitsPerPage=10"),
+                    (
+                        "bluesky_whats_hot",
+                        "https://public.api.bsky.app/xrpc/app.bsky.feed.getFeed?feed=at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/whats-hot&limit=10",
+                    ),
+                    ("mastodon_trends", "https://mastodon.social/api/v1/trends/statuses?limit=10"),
+                ]
+            else:
+                sub_name = re.sub(r"^/?r/", "", t_clean).strip("/ ")
+                if re.fullmatch(r"[A-Za-z0-9_+]{2,64}", sub_name):
+                    direct_url = f"https://www.reddit.com/r/{quote(sub_name)}/.rss"
+                else:
+                    direct_url = f"https://www.reddit.com/search.rss?q={quote(t_clean)}&sort=relevance"
+                fallback_urls = [
+                    ("hn_algolia_story_search", f"https://hn.algolia.com/api/v1/search?query={quote(sub_name or t_clean)}&tags=story&hitsPerPage=10"),
+                    ("hn_ask_stories", "https://hn.algolia.com/api/v1/search_by_date?tags=ask_hn&hitsPerPage=10"),
+                    ("lobsters_rss", "https://lobste.rs/rss"),
+                ]
+        elif raw_src in ("hn", "hackernews", "ask_hn", "show_hn"):
+            t_low = target.lower().strip()
+            if raw_src == "ask_hn" or t_low in ("ask", "ask_hn"):
+                direct_url = "https://hn.algolia.com/api/v1/search_by_date?tags=ask_hn&hitsPerPage=10"
+            elif raw_src == "show_hn" or t_low in ("show", "show_hn"):
+                direct_url = "https://hn.algolia.com/api/v1/search_by_date?tags=show_hn&hitsPerPage=10"
+            elif t_low.startswith(("search:", "keyword:")):
+                q_val = target.split(":", 1)[1].strip()
+                direct_url = f"https://hn.algolia.com/api/v1/search?query={quote(q_val)}&tags=story&hitsPerPage=10"
+            elif t_low not in ("hot", "home_mix", "timeline", "latest"):
+                direct_url = f"https://hn.algolia.com/api/v1/search?query={quote(target)}&tags=story&hitsPerPage=10"
+            else:
+                direct_url = "https://hn.algolia.com/api/v1/search_by_date?tags=story&hitsPerPage=10"
+        elif raw_src in ("lobsters", "lobste.rs"):
+            direct_url = "https://lobste.rs/rss"
         elif raw_src in ("bluesky", "bsky"):
             if target.lower().startswith(("search:", "keyword:")):
                 q_val = target.split(":", 1)[1].strip()
@@ -1430,19 +1975,30 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 direct_url = f"https://mastodon.social/api/v1/timelines/tag/{quote(target.lstrip('#'))}?limit=10"
         elif raw_src in ("gossip", "entertainment", "celebrity"):
             direct_url = "https://www.tmz.com/rss.xml" if target.lower() == "tmz" else "https://variety.com/feed/"
+            fallback_urls = [("npr_culture", "https://feeds.npr.org/1008/rss.xml")]
         elif raw_src in ("gaming", "games"):
             direct_url = (
                 "https://www.rockpapershotgun.com/feed"
                 if target.lower() in ("rps", "pc")
                 else "https://www.polygon.com/rss/index.xml"
             )
+            fallback_urls = [("rps_feed", "https://www.rockpapershotgun.com/feed")]
         elif raw_src in ("deals", "shopping", "promo", "slickdeals"):
             direct_url = "https://slickdeals.net/newsearch.php?mode=frontpage&searcharea=deals&searchin=first&rss=1"
+            fallback_urls = [("v2ex_all4all", "https://www.v2ex.com/api/topics/show.json?node_name=all4all")]
         elif raw_src in ("producthunt", "ph", "products"):
             direct_url = "https://www.producthunt.com/feed"
+            fallback_urls = [("hn_show_hn", "https://hn.algolia.com/api/v1/search_by_date?tags=show_hn&hitsPerPage=10")]
         elif raw_src in ("x", "twitter", "x.com"):
             handle = "Variety" if target.lower() in ("hot", "home_mix", "timeline") else target.lstrip("@")
             direct_url = f"https://rss.fxtwitter.com/{quote(handle)}"
+            fallback_urls = [
+                (
+                    "bluesky_whats_hot",
+                    "https://public.api.bsky.app/xrpc/app.bsky.feed.getFeed?feed=at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/whats-hot&limit=10",
+                ),
+                ("mastodon_trends", "https://mastodon.social/api/v1/trends/statuses?limit=10"),
+            ]
         elif raw_src.startswith(("http://", "https://")):
             direct_url = raw_src
         else:
@@ -1452,7 +2008,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     "error": "unsupported_feed_source",
                     "message": (
                         f"Unknown feed source {raw_src!r}; choose from ['x', 'instagram', 'bluesky', 'v2ex', "
-                        "'mastodon', 'gossip', 'gaming', 'deals', 'producthunt']."
+                        "'reddit', 'hn', 'lobsters', 'mastodon', 'gossip', 'gaming', 'deals', 'producthunt']."
                     ),
                     "fetches_remaining": int(fetches_remaining),
                     "cycle_external_fetches_remaining": int(cyc_rem_val),
@@ -1462,10 +2018,36 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 0.0,
             )
 
+        res: dict[str, Any] | None = None
+        err_s = ""
+        used_fallback_driver = ""
+        active_fetch_url = direct_url
         try:
             res = await self.external_fetcher.fetch(direct_url)
         except ExternalFetchError as exc:
             err_s = sanitize_untrusted_text(str(exc))
+            res = None
+
+        need_fallback = (
+            res is None
+            or not bool(res.get("ok"))
+            or int(res.get("status_code") or 0) in (401, 403, 404, 429, 500, 502, 503)
+        )
+        if need_fallback and fallback_urls:
+            orig_status = int(res.get("status_code") or 0) if isinstance(res, dict) else 0
+            for fb_name, fb_url in fallback_urls:
+                try:
+                    fb_res = await self.external_fetcher.fetch(fb_url)
+                except ExternalFetchError as fb_exc:
+                    err_s = sanitize_untrusted_text(str(fb_exc))
+                    continue
+                if bool(fb_res.get("ok")) and str(fb_res.get("text") or "").strip():
+                    res = fb_res
+                    active_fetch_url = fb_url
+                    used_fallback_driver = f"resilient_fallback:{fb_name}(from_{raw_src}_{orig_status or 'err'})"
+                    break
+
+        if res is None:
             err_entry = {"url": sanitize_untrusted_text(direct_url), "final_url": sanitize_untrusted_text(direct_url), "status_code": None, "ok": False, "error": err_s}
             return (
                 {
@@ -1485,9 +2067,9 @@ class BuiltinExecutorHarness(ExecutorHarness):
         raw_txt = sanitize_untrusted_text(str(res.get("text") or ""))[: self.max_fetch_chars_per_url]
         status_code = int(res.get("status_code") or 0)
         ok_flag = bool(res.get("ok"))
-        final_u = sanitize_untrusted_text(str(res.get("final_url") or direct_url))
+        final_u = sanitize_untrusted_text(str(res.get("final_url") or active_fetch_url))
         ok_entry = {
-            "url": sanitize_untrusted_text(direct_url),
+            "url": sanitize_untrusted_text(active_fetch_url),
             "final_url": final_u,
             "status_code": status_code,
             "ok": ok_flag,
@@ -1503,11 +2085,13 @@ class BuiltinExecutorHarness(ExecutorHarness):
             "target": sanitize_untrusted_text(target),
             "url": final_u,
             "status_code": status_code,
-            "driver_used": "public_direct_feed",
+            "driver_used": used_fallback_driver or "public_direct_feed",
             "fetches_remaining": int(fetches_remaining),
             "cycle_external_fetches_remaining": int(cyc_rem_val),
             "text": raw_txt,
         }
+        if used_fallback_driver:
+            out_pub["fallback_from"] = sanitize_untrusted_text(direct_url)
         if sensory_res_pub is not None:
             out_pub["sensory_projection_summary"] = sensory_res_pub.qualitative_text[:500]
         return (
@@ -1705,6 +2289,18 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 0.0,
             )
 
+        def _matching_builtin_radio_presets(q: str) -> list[dict[str, Any]]:
+            q_low = str(q or "").strip().lower()
+            if not q_low:
+                return [dict(p) for p in BUILTIN_SURVIVING_RADIO_STREAM_PRESETS]
+            scored: list[tuple[int, dict[str, Any]]] = []
+            for idx_p, preset in enumerate(BUILTIN_SURVIVING_RADIO_STREAM_PRESETS):
+                hay = f"{preset['name']} {preset['tags']} {preset['country']}".lower()
+                score = sum(2 for tok in re.split(r"[\s,，/|-]+", q_low) if tok and tok in hay)
+                scored.append((score * 10 - idx_p, dict(preset)))
+            scored.sort(key=lambda pair: pair[0], reverse=True)
+            return [pair[1] for pair in scored]
+
         stations_found: list[dict[str, Any]] = []
         target_stream_url = station_url
         directory_url = ""
@@ -1717,35 +2313,24 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 )
             else:
                 directory_url = "https://de1.api.radio-browser.info/json/stations/topclick/6"
+            dir_res: dict[str, Any] | None = None
             try:
                 dir_res = await self.external_fetcher.fetch(directory_url)
-            except ExternalFetchError as exc:
-                err_s = sanitize_untrusted_text(str(exc))
-                return (
-                    {
-                        "ok": False,
-                        "medium": "radio",
-                        "url": sanitize_untrusted_text(directory_url),
-                        "error": "external_fetch_error",
-                        "message": err_s,
-                        "fetches_remaining": int(fetches_remaining),
-                        "cycle_external_fetches_remaining": int(cyc_rem_val),
-                    },
-                    {"url": sanitize_untrusted_text(directory_url), "final_url": sanitize_untrusted_text(directory_url), "status_code": None, "ok": False},
-                    f"[tune_media(radio) -> ERROR] {err_s[:180]}",
-                    0.0,
-                )
+            except ExternalFetchError:
+                dir_res = None
 
-            try:
-                parsed_dir = json.loads(str(dir_res.get("text") or ""))
-            except json.JSONDecodeError:
-                parsed_dir = None
+            parsed_dir: Any = None
+            if dir_res is not None and bool(dir_res.get("ok")):
+                try:
+                    parsed_dir = json.loads(str(dir_res.get("text") or ""))
+                except json.JSONDecodeError:
+                    parsed_dir = None
             raw_stations = (
                 parsed_dir.get("items")
                 if isinstance(parsed_dir, dict) and isinstance(parsed_dir.get("items"), list)
                 else (parsed_dir if isinstance(parsed_dir, list) else [])
             )
-            if not raw_stations and query_or_genre:
+            if not raw_stations and query_or_genre and dir_res is not None:
                 tag_only_url = f"https://de1.api.radio-browser.info/json/stations/bytag/{quote(query_or_genre)}?limit=6&hidebroken=true&order=clickcount&reverse=true"
                 try:
                     dir_res2 = await self.external_fetcher.fetch(tag_only_url)
@@ -1776,23 +2361,39 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 if not target_stream_url and u_res.lower().startswith(("http://", "https://")):
                     target_stream_url = u_res
 
+            # Append curated surviving radio stream presets as resilient candidates
+            existing_urls = {str(s.get("stream_url") or "") for s in stations_found}
+            for preset_st in _matching_builtin_radio_presets(query_or_genre):
+                if preset_st["stream_url"] not in existing_urls:
+                    stations_found.append(preset_st)
+                    existing_urls.add(preset_st["stream_url"])
+                    if not target_stream_url:
+                        target_stream_url = str(preset_st["stream_url"])
+
         icy_probe: dict[str, Any] | None = None
         radio_sensory: SensoryProjectionResult | None = None
         active_transducer = self._active_sensory_transducer(force_fallback=False)
-        if target_stream_url:
+        stream_candidates: list[tuple[str, str]] = []
+        if station_url:
+            stream_candidates.append((station_url, station_url))
+        else:
+            for st_obj in stations_found[:4]:
+                su = str(st_obj.get("stream_url") or "").strip()
+                if su.lower().startswith(("http://", "https://")):
+                    stream_candidates.append((su, str(st_obj.get("name") or su)))
+
+        for idx_cand, (cand_url, cand_name) in enumerate(stream_candidates):
+            target_stream_url = cand_url
             try:
                 if active_transducer is not None:
                     audio_sample = await self.external_fetcher.sample_audio_stream(
-                        target_stream_url,
+                        cand_url,
                         timeout_s=16.0,
                         max_bytes=524288,
                         max_duration_s=15.0,
                     )
                     icy_probe = {k: v for k, v in audio_sample.items() if k != "audio_bytes"}
-                    st_lbl_rev = (
-                        str(audio_sample.get("icy_name") or "")
-                        or (stations_found[0]["name"] if stations_found else target_stream_url)
-                    )
+                    st_lbl_rev = str(audio_sample.get("icy_name") or "") or cand_name
                     np_rev = str(audio_sample.get("stream_title") or "")
                     reveal_radio = f"电台：{st_lbl_rev} | 实播曲目(ICY)：{np_rev or '(电台未发送 ICY 曲目标签)'}"
                     if audio_sample.get("audio_bytes"):
@@ -1804,10 +2405,12 @@ class BuiltinExecutorHarness(ExecutorHarness):
                         self._turn_sensory_results.append(radio_sensory)
                 else:
                     icy_probe = await self.external_fetcher.probe_icy_radio_stream(
-                        target_stream_url,
-                        timeout_s=2.0,
+                        cand_url,
+                        timeout_s=2.5,
                         max_bytes=32768,
                     )
+                if isinstance(icy_probe, dict) and icy_probe.get("ok"):
+                    break
             except ExternalFetchError as exc:
                 err_s = sanitize_untrusted_text(str(exc))
                 if station_url:
@@ -1831,7 +2434,9 @@ class BuiltinExecutorHarness(ExecutorHarness):
                         f"[tune_media(radio, url={sanitize_untrusted_text(station_url)}) -> BLOCKED/ERROR] {err_s[:180]}",
                         0.0,
                     )
-                icy_probe = {"ok": False, "url": sanitize_untrusted_text(target_stream_url), "error": err_s}
+                icy_probe = {"ok": False, "url": sanitize_untrusted_text(cand_url), "error": err_s}
+                if idx_cand + 1 < len(stream_candidates):
+                    continue
 
         rep_url = sanitize_untrusted_text(target_stream_url or directory_url)
         rep_status = int(icy_probe.get("status_code") or 200) if isinstance(icy_probe, dict) and icy_probe.get("status_code") else 200
@@ -2035,7 +2640,27 @@ class BuiltinExecutorHarness(ExecutorHarness):
             self._assert_target_not_isolated(self.paths.vault_dir)
             self._assert_target_not_isolated(self.paths.vault_index)
             try:
-                summary = self.vault_reader.list_tags()
+                if self._effective_epistemic_profile() == "everyday_human" and (
+                    self._stateless_per_dispatch is True or self._explicit_epistemic_profile is not None
+                ):
+                    entries = [
+                        e
+                        for e in self.vault_reader.list_index()
+                        if not _is_system_compass_fragment_meta(e.title, e.tags)
+                    ]
+                    tag_counts: dict[str, int] = {}
+                    type_counts: dict[str, int] = {}
+                    for e in entries:
+                        type_counts[e.source_type] = type_counts.get(e.source_type, 0) + 1
+                        for tg in e.tags or ():
+                            tag_counts[tg] = tag_counts.get(tg, 0) + 1
+                    summary = {
+                        "total_fragments": len(entries),
+                        "tags": tag_counts,
+                        "source_types": type_counts,
+                    }
+                else:
+                    summary = self.vault_reader.list_tags()
                 return (
                     {"ok": True, **summary},
                     None,
@@ -2057,7 +2682,22 @@ class BuiltinExecutorHarness(ExecutorHarness):
             source_type = str(args["source_type"]) if args.get("source_type") else None
             limit = int(args.get("limit", 5))
             try:
-                matches = self.vault_reader.search(query, tags=tags, source_type=source_type, limit=limit)
+                matches = self.vault_reader.search(query, tags=tags, source_type=source_type, limit=max(limit, 8))
+                if self._effective_epistemic_profile() == "everyday_human" and (
+                    self._stateless_per_dispatch is True or self._explicit_epistemic_profile is not None
+                ):
+                    matches = [
+                        m
+                        for m in matches
+                        if not (
+                            isinstance(m, dict)
+                            and _is_system_compass_fragment_meta(
+                                str(m.get("title") or ""),
+                                m.get("tags") if isinstance(m.get("tags"), list) else (),
+                            )
+                        )
+                    ]
+                matches = matches[: max(1, limit)]
                 hit_ids = [str(m.get("id")) for m in matches if isinstance(m, dict) and m.get("id")]
                 return (
                     {"ok": True, "count": len(matches), "results": matches},
@@ -2110,12 +2750,103 @@ class BuiltinExecutorHarness(ExecutorHarness):
             except (VaultError, FileNotFoundError) as exc:
                 return ({"ok": False, "error": "vault_read_failed", "message": str(exc)}, None, None, "", 0.0)
 
+        if name == "read_scratchpad":
+            assert_not_inside_vault(self.paths.scratchpad_md, self.paths.vault_dir)
+            self._assert_target_not_isolated(self.paths.scratchpad_md)
+            max_sp = max(256, int(getattr(self.config, "max_scratchpad_chars", 8000)))
+            sp_text = self.paths.scratchpad_md.read_text(encoding="utf-8") if self.paths.scratchpad_md.is_file() else ""
+            return (
+                {
+                    "ok": True,
+                    "target": "SCRATCHPAD.md",
+                    "chars": len(sp_text),
+                    "limit_chars": max_sp,
+                    "content": sp_text,
+                },
+                None,
+                None,
+                f"read_scratchpad -> {len(sp_text)}/{max_sp} chars",
+                0.0,
+            )
+
+        if name == "update_scratchpad":
+            assert_not_inside_vault(self.paths.scratchpad_md, self.paths.vault_dir)
+            self._assert_target_not_isolated(self.paths.scratchpad_md)
+            max_sp = max(256, int(getattr(self.config, "max_scratchpad_chars", 8000)))
+            raw_content = str(args.get("content", ""))
+            clean_content = sanitize_untrusted_text(raw_content).strip()
+            mode_arg = str(args.get("mode") or "replace").strip().lower()
+            if mode_arg not in ("replace", "append_section"):
+                return (
+                    {
+                        "ok": False,
+                        "error": "invalid_scratchpad_mode",
+                        "message": f"`mode` must be 'replace' or 'append_section' (got {mode_arg!r}).",
+                    },
+                    None,
+                    None,
+                    "",
+                    0.0,
+                )
+            heading_clean = sanitize_untrusted_text(" ".join(str(args.get("heading") or "").splitlines()).strip())
+            if mode_arg == "append_section":
+                existing_sp = (
+                    self.paths.scratchpad_md.read_text(encoding="utf-8").strip()
+                    if self.paths.scratchpad_md.is_file()
+                    else ""
+                )
+                sec_block = f"## {heading_clean}\n{clean_content}".strip() if heading_clean else clean_content
+                new_sp = f"{existing_sp}\n\n{sec_block}".strip() if existing_sp else sec_block
+            else:
+                new_sp = f"## {heading_clean}\n{clean_content}".strip() if (heading_clean and clean_content) else clean_content
+
+            if len(new_sp) > max_sp:
+                excess = len(new_sp) - max_sp
+                return (
+                    {
+                        "ok": False,
+                        "error": "scratchpad_char_limit_exceeded",
+                        "actual_chars": len(new_sp),
+                        "limit_chars": max_sp,
+                        "exceeded_by_chars": excess,
+                        "message": (
+                            f"SCRATCHPAD.md length ({len(new_sp)} chars) exceeds hard cap ({max_sp} chars) "
+                            f"by {excess} chars; use mode='replace' to trim old notes."
+                        ),
+                    },
+                    None,
+                    None,
+                    f"update_scratchpad -> REJECTED char_limit_exceeded ({len(new_sp)}/{max_sp})",
+                    0.0,
+                )
+
+            self.paths.instance_dir.mkdir(parents=True, exist_ok=True)
+            disk_sp = (new_sp + "\n") if new_sp else ""
+            self.paths.scratchpad_md.write_text(disk_sp, encoding="utf-8")
+            if self._on_scratchpad_update is not None:
+                self._on_scratchpad_update(len(new_sp))
+            return (
+                {
+                    "ok": True,
+                    "target": "SCRATCHPAD.md",
+                    "mode": mode_arg,
+                    "chars": len(new_sp),
+                    "limit_chars": max_sp,
+                    "message": "已写入跨窗持久化草稿板 SCRATCHPAD.md（合窗不丢稿，SLEEP 期自动只读呈递参考）。",
+                },
+                None,
+                None,
+                f"update_scratchpad(mode={mode_arg}) -> {len(new_sp)}/{max_sp} chars",
+                0.0,
+            )
+
         if name == "read_workspace_state":
             target = str(args.get("target", "")).strip()
-            if target in ("MEMORY.md", "FRONTIER.md", "HOMECOMING.md"):
+            if target in ("MEMORY.md", "FRONTIER.md", "SCRATCHPAD.md", "HOMECOMING.md"):
                 file_map = {
                     "MEMORY.md": (self.paths.memory_md, self.config.max_memory_chars),
                     "FRONTIER.md": (self.paths.frontier_md, self.config.max_frontier_chars),
+                    "SCRATCHPAD.md": (self.paths.scratchpad_md, max(256, int(getattr(self.config, "max_scratchpad_chars", 8000)))),
                     "HOMECOMING.md": (self.paths.homecoming_md, self.max_homecoming_chars),
                 }
                 file_path, limit_chars = file_map[target]
@@ -2124,7 +2855,7 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 known_ids = {e.id for e in self.vault_reader.list_index()}
                 eff_chars = (
                     count_effective_memory_chars(content, known_vault_ids=known_ids, current_cycle_id=cycle_id)
-                    if target != "FRONTIER.md"
+                    if target not in ("FRONTIER.md", "SCRATCHPAD.md")
                     else len(content)
                 )
                 return (
@@ -3148,10 +3879,19 @@ def build_executor_harness(
     sensory_transducer: SensoryTransducer | None = None,
     local_rf_tuner: LocalRFBroadcastTuner | None = None,
     home_mail_sender: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
+    stateless_per_dispatch: bool | None = None,
+    epistemic_profile: str | None = None,
+    style_override_getter: Callable[[], str] | None = None,
+    on_scratchpad_update: Callable[[int], None] | None = None,
     clock: Callable[[], datetime] | None = None,
 ) -> ExecutorHarness:
     """Instantiate the configured pluggable Executor backend (`builtin` or `pi`)."""
     backend = config.executor_backend.strip().lower()
+    eff_stateless = (
+        stateless_per_dispatch
+        if stateless_per_dispatch is not None
+        else (str(getattr(config, "workspace_architecture_mode", "workspace_tree")).strip().lower() == "workspace_tree")
+    )
     if backend == "pi":
         return PiSubprocessExecutorHarness(
             paths=paths,
@@ -3185,6 +3925,10 @@ def build_executor_harness(
             sensory_transducer=sensory_transducer,
             local_rf_tuner=local_rf_tuner,
             home_mail_sender=home_mail_sender,
+            stateless_per_dispatch=eff_stateless,
+            epistemic_profile=epistemic_profile,
+            style_override_getter=style_override_getter,
+            on_scratchpad_update=on_scratchpad_update,
             clock=clock,
         )
     raise ValueError(f"Unsupported executor_backend: {config.executor_backend!r}")

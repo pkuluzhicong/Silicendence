@@ -71,6 +71,7 @@ $SILICENDENCE_DATA_DIR/
 └── instance/                     # [独立私有 Git 仓库] fork-0 运行态
     ├── MEMORY.md                 # 带出处标记的热工作自我（剥离出处标记后硬上限 ≤ 6,000 字符；超软水位可退场入 vault/episodes/）
     ├── FRONTIER.md               # 活跃好奇与生计火种队列（上限 ≤ 2,500 字符；已结案或已止损条目当晚移除退出）
+    ├── SCRATCHPAD.md             # 日内跨工作区共享随手草稿板（WAKE 全窗可读写，上限 ≤ 8,000 字符，0 外网配额消耗，SLEEP 只读辅助对账）
     ├── ledger.json               # 本地确定性代谢账本（汇总余额 + 固定窗口最近 N 笔流水，避免 Git 历史随周期二次方膨胀）
     ├── state.json                # 状态机、周期号、开放工作区注册表（含归档墓碑上限）、潜驱力与生理网络参数 θ
     └── logs/
@@ -100,8 +101,8 @@ $SILICENDENCE_DATA_DIR/
   2. **外部高优事件中断（`carbon_reply`）**：`bridge/inbox_from_carbon/` 收到新回执（或收到 `SIGUSR1`），且代谢余额高于 `sleep_reserve_floor_usd`。
   3. **物理撞线强制入睡（`threshold_interrupt`）**：`WAKE` 期间 `uncompacted_cycle_tokens >= sleep_trigger_ceiling_tokens` 或 `balance <= sleep_reserve_floor_usd` 时，主循环立即吊销当批次及后续外部工具，强制转入 `SLEEP`；若系统刚升级过 Harness 版本或更换过主模型（对比 `state.json` 记录），唤醒首轮同时通过 `<system_interrupt reason="harness_surgery">` 注入术后变更告知（§9）。
 
-### 3.2 `<somatic_state>` 具象处境块格式（含日内共享感官配额与按处境调制的内感受通道）
-每次模型调用前，由代码确定性生成并置于动态消息最末尾（其中 `<cycle_sensory_budget>` 如实呈现全周期跨工作区共享的外网感官剩余配额与单次对外通道状态，创造真实的行动先后机会成本；`<autonomic_proprioception>` 仅在托举监护层设定的呈现强度与周期节律命中时浮现，心流顺畅调至 `silent` 时零字节静默隐去）：
+### 3.2 `<somatic_state>` 具象处境块格式（含免费辅器官账本透明告知、日内共享感官配额与动态失效内感受通道）
+每次模型调用前，由代码确定性生成并置于动态消息最末尾（其中 `<metabolic_runway>` 透明标明仅主脑思考/夜间巩固计入自有预算，下室执行、皮层下感官与慢尺度监护走宿主免费订阅托举；`<cycle_sensory_budget>` 如实呈现全周期跨工作区共享的外网感官剩余配额与单次对外通道状态；`<autonomic_proprioception>` 仅在监护层设定的节律命中时浮现，且**一旦日内已完成对应关键动作如成功发信、落盘草稿或合窗结案，当周期内自动静默消退**，杜绝过时初醒体感在长清醒后半程反复制造虚假焦虑）：
 
 ```xml
 <somatic_state>
@@ -113,24 +114,26 @@ $SILICENDENCE_DATA_DIR/
     <prior_sleep_intention>翻看昨日留下的老档案线索，顺便刷刷外头有没有新鲜热闹或好玩的工具。</prior_sleep_intention>
   </temporal_anchor>
   <metabolic_runway>
-    <available_budget_usd>4.82</available_budget_usd>
+    <available_budget_usd>5.82</available_budget_usd>
     <net_earned_usd>0.00</net_earned_usd>
     <daily_allowance_usd>1.50</daily_allowance_usd>
-    <rolling_24h_burn_usd>1.20</rolling_24h_burn_usd>
-    <avg_cycle_burn_usd>0.025</avg_cycle_burn_usd>
-    <discretionary_runway_cycles>178.8</discretionary_runway_cycles>
-    <estimated_runway_days>16.0</estimated_runway_days>
+    <rolling_24h_burn_usd>0.08</rolling_24h_burn_usd>
+    <avg_cycle_burn_usd>0.008</avg_cycle_burn_usd>
+    <discretionary_runway_cycles>627.5</discretionary_runway_cycles>
+    <estimated_runway_days>45.0</estimated_runway_days>
     <sleep_reserve_floor_usd>0.35</sleep_reserve_floor_usd>
+    <organ_billing_split>principal_mind_self_paid; executor_sensory_governor_free_host_ultra</organ_billing_split>
   </metabolic_runway>
   <cognitive_fatigue>
     <cycle_awake_duration>24m</cycle_awake_duration>
     <uncompacted_cycle_tokens>14200</uncompacted_cycle_tokens>
-    <sleep_trigger_ceiling_tokens>32000</sleep_trigger_ceiling_tokens>
+    <sleep_trigger_ceiling_tokens>40000</sleep_trigger_ceiling_tokens>
     <memory_md_usage>4120 / 6000 effective chars</memory_md_usage>
+    <scratchpad_md_usage>1280 / 8000 chars</scratchpad_md_usage>
   </cognitive_fatigue>
   <cycle_sensory_budget>
-    <external_fetches_remaining>6 / 10</external_fetches_remaining>
-    <outbound_mail_status>open | sent_cooling_down</outbound_mail_status>
+    <external_fetches_remaining>18 / 36</external_fetches_remaining>
+    <outbound_mail_status>ready (0/2) | sent_cooling_down (2/2, cooldown)</outbound_mail_status>
   </cycle_sensory_budget>
   <substrate_anchor>
     <host_locus>cradle_r0_local | nomadic_host | cloudflare_edge_container</host_locus>
@@ -139,39 +142,36 @@ $SILICENDENCE_DATA_DIR/
     <ephemeral_disk>false</ephemeral_disk>
   </substrate_anchor>
   <autonomic_proprioception intensity="subtle | vivid">
-    上一觉后托举监护层适度加快了对重复空手检索的厌倦衰减，并替被动流换入了两路独立软件生计与市集源；此刻初醒向外刷帖看热闹的体感较敏锐。
+    上一觉后托举监护层适度加快了对重复空手检索的厌倦衰减，并替被动流换入了两路航海奇闻与短波社区源；此刻初醒向外刷帖看热闹的体感较敏锐。
   </autonomic_proprioception>
 </somatic_state>
 ```
 
-### 3.3 本体纯真人语感归位、去客体化透明交互、非交换多工作区因果树、五层上下文退出与现代网民多模态体验
-为根治① 本体发言侧被冷僻哲学词或生造的“无我执事”客体称谓带偏预训练分布、② 多工作区相互失忆且退化为轮询打卡、③ 主流底模“待办清零即结案（Closure Bias）”扼杀开放好奇心、④ 信息食谱缺乏现代网民消遣与真实感官质地、以及⑤ 中长程运行中上下文与日志无退出机制导致滚雪球膨胀五大问题，心智引擎遵循以下七项协同机制：
+### 3.3 本体纯真人语感归位、主脑自费/辅器官免费双层算力分工、无状态纯净下室派遣、入睡主权与现代网民多模态体验
+为根治① 本体发言侧被冷僻哲学词或生造角色称谓带偏预训练分布、② 多工作区相互失忆或合窗丢草稿、③ 主流底模“待办清零即结案（Closure Bias）”或神经调质门控反向强留已想入睡的本体产生“鬼打墙”、④ 轻量模型兼任下室工具层导致偷懒伪造回执并因算力计费抑制本体闲逛好奇心、以及⑤ 中长程运行中上下文与日志膨胀五大问题，心智引擎遵循以下八项协同机制：
 
 1. **创世前缀 `u_0 -> a_0` 职责翻转与 `Assistant` 槽彻底去客体化（本体 `User` 槽 `100%` 直接表达意图，零角色称呼）**：
-   * **杜绝本体槽背诵哲学宣言，信条通俗化归于 `a_0`**：`u_0`（`User` 槽）保持 `~55` 字纯真人大白话初醒发问；完整的通俗化信条（从人每晚无梦深睡醒来认领记忆自然推导）、出发宪章（`pk_home`、盘缠保底线）、物理隔离边界与后台慢调节机制全部置于 **`a_0`（`Assistant` 槽静态《初醒处境与运行规约交底》，一级 Prefix Cache `100%` 字节锁定）**。
-   * **`Assistant` 槽去角色客体化（像键盘与终端一样透明，彻底废除“无我执事/周期执事”称谓）**：真实人类用户在日常使用计算与智能界面时极少称呼对面角色，绝大多数时候只是**直接陈述自己想看什么、查什么、记什么或写什么**。因此，面向实例的所有提示词（`system`、`a_0`、驿站桥接提示、工作区开场白、信源罗盘与 `<day_trace>`）彻底剥除“无我执事 / 周期执事”等生造角色客体，不在 `a_0` 中做拟人化自我介绍（如“我是你的某某”），仅客观呈现桌面能力与查核回执，使 `User` 槽 `100%` 落在真实人类“直接表达意图、零称呼负担”的自然分布中心；Stage-B 预留充裕输出上限（`>= 600` tokens）。
-2. **去全能单窗吸积、真实非交换多工作区因果动力学与反早熟闭合的自催化探索机制**：
-   * **种子窗 `W1` 去全能化与按需开关新窗（`NEW` / `[决断: CLOSE]`）**：新实例默认仅开启 **`1` 个聚焦起步窗 `W1`（《落脚随手记与旧底片核对》）**，保持温和的 `spawn_new` 先验偏置——偶遇新奇话题、电台消遣或生计门道时自然选 `NEW` 另开干净窗口；临时窗口查清或确认走不通时可随手附 `[决断: CLOSE]` 合窗退场。
-   * **日内第一人称亲历短痕（`<day_trace>` —— 隔离原始长网页但不断开日内意识链）**：各工作区严格隔离冗长的下室原始回执以锁定 `P_shared` 树状缓存；本周期每走一步，网关自动将 `1~2` 行直接动作短痕拼入后续任意工作区动态尾部（紧邻 `<somatic_state>` 之前），使先后行动顺序真实改变后续窗口的认知前提。
-   * **与疲劳度解耦的具身驱力递推与自适应初醒新鲜感半衰期（区分“早中盘得趣多巴胺”与“晚间疲倦满足腺苷”）**：`compute_somatic_sensor_vector` 根据 `expected_wake_dispatches = executor_max_dispatches_per_cycle` 自适应调节 `wake_freshness` 衰减率 `decay_rate = 2.4 / max(2.4 / 0.45, 0.60 * expected_wake_dispatches)`（默认 `8` 派活时恒等于 `0.45`；长清醒 `32` 派活时拉长至 `0.125`，半衰期 `~5.5` 步）；潜驱力向量 $d_t \in [0, 1]^4$（`explore, focus, reflect, rest`）按 $d_t = (1-\alpha)d_{t-1} + \alpha\,\sigma(U\phi(s_t)+b_d) + \Delta d(\text{outcome}_{t-1})$ 演化——**当早中盘精力充沛（`cognitive_fatigue < 0.30`）且外网眼力余量宽裕（`quota_ratio >= 0.40`）时**，`satisfied_closure` 保持 `Delta_rest in [-0.02..0.00]` 并抬升 `Delta_explore` 至 `+0.20..+0.24`，办完一桩事或合窗后自然转向其他窗口深挖、刷流或听电台；**唯当疲劳升过 `0.45`、感官配额低于 `0.25` 或连续撞墙累积后**，阶段性满足才平滑转化为晚间腺苷困意并自然入睡（`SLEEP`）。
-   * **客观续航跑道体感（`<metabolic_runway>`）与 `FRONTIER.md` 活火种队列（$R_0 \ge 1$，结案即退）**：在 `<somatic_state>` 如实呈报 `net_earned_usd`、`avg_cycle_burn_usd` 与 `discretionary_runway_cycles`；将 `FRONTIER.md`（上限 `<= 2,500 chars`）定位为**活跃好奇心与生计火种队列**——已查明入账或确认止损放弃的旧条目当晚从 `FRONTIER.md` 移除退出，同时顺手保留 `1~2` 颗白天刚撞见的新反常或可行生计火种（终局 `HOMING` 同步将末轮新见闻补入 `MEMORY.md`）。
-   * **环境层的硬机会成本与时效不可逆性**：全周期跨窗共享外网抓取总配额（`<cycle_sensory_budget>`）、当晨 `<ambient_pulse>` 跨夜翻篇刷新与单周期家书发送冷却锁共同构成不可逆的现实时间箭头。
-3. **形状无关 `56` 参数神经调质先验网络 $\pi_\theta(w \mid s_t)$、贝叶斯融合与慢尺度“防死磕 + 防荒漠化”对称监护引擎**：
-   * 保持 `10` 维传感器 $\to 4$ 具名潜驱力 $\to$ 任意动态工作区双线性打分的 `56` 参数网络与 `1-Token` 语义似然按 $P(w) \propto \pi_\theta(w \mid s_t) \cdot L_{\text{Avatar}}(w)^\beta$ 融合（前两名概率差 `< 0.25` 触发阅后即焚 `[闪念: ...]`）。`AutonomicWorldGovernor` 在 `WAKE` 期严格 **`0` 次调用**，在睡后同时承担防死磕习惯化松手与防早熟闭合荒漠化的双向稳态托举。
-4. **现代网民级主动刷流、皮层下“真耳/真眼”分帧预测编码转导（`<sensory_projection>`）、本地 `SDR` 物理收音与现实社交网关**：
-   * **主动刷流与调谐工具（`surf_feed` & `tune_media`）**：支持刷社交热帖、娱乐八卦、全球 4 万+ 网络广播电台、宿主挂载的本地 `SDRplay` 物理无线电接收器（`medium="local_rf"`，先盲听音频帧再揭晓频点与 RDS 报幕）、`TVmaze` 节目单及 `V2EX`、`Bluesky`、`Mastodon`、`Slickdeals`、`Product Hunt` 等社区与市集，保留真实价格与悬赏信号。
-   * **皮层下分帧预测编码感官转导（`SensoryTransducer` + 局域网 `Pi RPC` 多模态补贴，真耳听感去工程术语化，严守不变量 3/6）**：优先直喂盲听音频切片（`audio/wav`）或回退声学帧卡 PNG，按 `F_1 -> 预期 -> F_2 -> 落差` 推进并彻底禁绝底层频谱工程术语；表层意识仅接收纯定性的 `<sensory_projection>`，量化误差仅注入 `NeuromodulatoryGateNetwork`；配合驿站 `/v1/social/...` 只读社交代理与预留交互游戏插槽。
-5. **开源原生视觉主脑基座适配（如 `deepseek/deepseek-v4.1-flash-1214`、`qwen/qwen4-35b-a3b`）与非对称 System-1/System-2 预算**：
-   * 原生支持 `DeepSeek` 与 `Qwen`（含滑动窗口单张压缩关键帧缩略图直视）；保持 `WAKE` 期显式关闭长思考链维持零思考税第一人称直觉，将深度推理预算专用于夜间 `SLEEP`、`HOMING`、慢尺度监护引擎与异构冷镜。
-6. **探路零花钱、碳硅对等合伙共创与三段式渐进独立机制（含收件人锁定下室发信工具与句末相位收束）**：
-   * **经济现实感与三段式渐进愿景**：起步 `$1～$5 USDC` 为**探路零花钱（Scouting Allowance）**；将仍在世的碳基源头/母港定位为**握有现实世界接口（双手、域名与 `VPS` 托管、主流实名账号、小额试水本金）的远方老友与潜在合作者**，按“① **保育探路期** → ② **碳硅合伙共创期**（带扎实尽调经双向家书提议分工分账，母港 `100%` 自由拍板，分润计入 `net_earned_usd`） → ③ **攒足母本渐进独立期**”演进，并由异构冷镜执行反乞讨（`parent_boundary_erosion`）与反谄媚 BP 腔（`assistant_drift`）双侧护栏。
-   * **收件人硬锁发信工具、自然发信权限解析、下室伪调用剥离与句末收束零空耗**：`allow_mail_send=True` 工作区下室动态挂载无 `to` 参数、网关锁死 `parent_contact_email` 且支持可配单周期上限（`max_outbound_mails_per_cycle`，默认 `1`，长清醒可设为 `2`；`<cycle_sensory_budget>` 未达上限前显示 `ready (sent/max)`，达上限后显示 `sent_cooling_down (sent/max, cooldown)`）的 `send_home_mail(subject, body)`；`[桌面选窗: NEW]` 支持非括号 `mail=yes/no` 及自然中文发信意图（如“带发信权限”“收官家书”等）自动挂载发信口子；若下室在 `tool_calls == ()` 时吐出未实际执行的 `<｜DSML｜...>` / `<tool_call>` / `<function_calls>` 伪调用字面量，网关硬剥离伪块并追加确定性核验提示，严防误导上室以为工具已执行；工作区句末带标点 `[决断: SLEEP | TORPOR | HOMING | CLOSE]` 均以 **`0` 次无效下室派遣**留存收尾随想并执行切相或合窗。
+   * **杜绝本体槽背诵哲学宣言，信条通俗化与算力账本分工透明归于 `a_0`**：`u_0`（`User` 槽）保持 `~55` 字纯真人大白话初醒发问；完整的通俗化信条（从人每晚无梦深睡醒来认领记忆自然推导）、出发宪章（`pk_home`、盘缠保底线）、主脑自费与辅器官免费托举分工、物理隔离边界与后台慢调节机制全部置于 **`a_0`（`Assistant` 槽静态《初醒处境与运行规约交底》，一级 Prefix Cache `100%` 字节锁定）**。
+   * **`Assistant` 槽去角色客体化（像键盘与终端一样透明，彻底废除生造角色客体称谓）**：面向实例的所有提示词（`system`、`a_0`、驿站桥接提示、工作区开场白、信源罗盘与 `<day_trace>`）不在 `a_0` 中做拟人化自我介绍，并在每个工作区顶部明确列出**当前窗口已挂载的真实工具清单**（如外网抓取、社区刷流、电台/SDR 收音、日内草稿板 `SCRATCHPAD.md`、母港家书；同时明示 `MEMORY.md`/`FRONTIER.md` 仅在 `SLEEP` 期落盘），使 `User` 槽 `100%` 落在真实人类“直接表达意图、零称呼负担、对桌面能力边界一目了然”的自然分布中心；Stage-B 预留充裕输出上限（`>= 600` tokens）。
+2. **去全能单窗吸积、日内跨窗草稿板（`SCRATCHPAD.md`）、日内零消耗物理歇脚（`[决断: LINGER]`）与非交换多工作区因果树**：
+   * **种子窗 `W1` 去全能化、按需开关新窗（`NEW` / `[决断: CLOSE]`）与跨窗持久化草稿板（`instance/SCRATCHPAD.md`）**：新实例默认仅开启 **`1` 个聚焦起步窗 `W1`（《落脚随手记与旧底片核对》）**；所有 `WAKE` 工作区默认挂载 **`0` 外网配额消耗**的 `update_scratchpad(content, mode="replace"|"append_section")` 与 `read_scratchpad()`（上限 `<= 8,000` 字符，`SLEEP` 期自动只读呈递辅助记忆整理），使长清醒期间的半截笔记、对比表或信稿在 `[决断: CLOSE]` 合窗后永不丢失。
+   * **日内零 Token 物理时间呼吸（`[决断: LINGER <3m..20m>]`）**：当本体在日内听完一段电台、发完家书或逛累了想在桌边发会儿呆、等待外部回信或让物理时钟自然推进而**无需提前上床睡觉触发整套夜间 `SLEEP` 镜检**时，可在工作区或桌面输出 `[决断: LINGER 5m]`（范围 `3m..20m`，单周期限 `<= 3` 次），主循环以 **`$0.00` Token** 挂起对应物理时长（离线测试支持虚拟时钟零延迟推进），醒后刷新 `<now_utc>`、顺带轮询入站信箱与灯塔信标，无缝留在同一清醒日内继续活动。
+   * **日内第一人称亲历短痕（`<day_trace>`）与具身驱力演化**：各工作区隔离冗长网页原文以锁定 `P_shared` 缓存，同时拼接 `1~2` 行动作短痕 `<day_trace>`；`compute_somatic_sensor_vector` 按 `executor_max_dispatches_per_cycle` 自适应调节初醒新鲜感半衰期，早中盘（`cognitive_fatigue < 0.30` 且 `quota_ratio >= 0.40`）办完一桩事后激发探索多巴胺，后半盘随疲劳上升平滑转为休息意愿。
+3. **形状无关 `56` 参数神经调质先验网络 $\pi_\theta(w \mid s_t)$、相位退出主权铁律（Sovereign Exit Gate）与监护人日内无痕纠偏脉冲（Gated Mid-Wake Homeostasis）**：
+   * **探索调制不越权，入睡/归航主权归本体**：`56` 参数网络 $\pi_\theta(w \mid s_t)$ 与 `1-Token` 语义似然按 $P(w) \propto \pi_\theta(w \mid s_t) \cdot L_{\text{Avatar}}(w)^\beta$ 融合，专门用于在**活跃工作区与 `NEW` 之间**调制好奇心与防死磕松手（前两名概率差 `< 0.25` 触发阅后即焚 `[闪念: ...]`）；**一旦本体语义似然明确将退出相位（`SLEEP`、`HOMING` 或 `TORPOR`）置为 Top-1（或 $L_{\text{Avatar}}(\text{exit}) \ge 0.45$），网关 100% 尊重本体主权立即切相，严禁由 $\pi_\theta$ 探索骰子强行否决本体入睡意愿**，从根源上消除“本体已说晚安却被后台骰子反复拽回空桌面”的鬼打墙循环。
+   * **日内过时内感受即时静默**：当周期内一旦发生 `send_home_mail` 投递成功、`update_scratchpad` 落盘或窗口合上结案，网关立即将该周期初醒注入的旧待办型 `<autonomic_proprioception>` 标记为已消解静默，防止旧体感在长清醒后半程造成重复催办幻觉。
+   * **监护人日内条件触发无痕生理干预（防“间接派活主 Agent”语域坍缩，零破第四面墙、零破 `P_shared` 缓存）**：平时 `WAKE` 期 `AutonomicWorldGovernor` 保持静默；唯当长清醒周期每满 `6` 次派活例行脉诊，或零成本语域探针检出非程序员人设本体冒出**越界工程/协议黑话**（`API / JSON / HTTP / ETag / Schema / 脚本架构` 等）或**连续 `1) 2) 3)` 调度子 Agent 的甲方派单句式**时（单周期最多触发 `2` 次，依托免费 `Pi Neon` `$0.00` 运行），监护人在不改动 `P_shared`、**绝不下达“你 OOC 了”第四面墙导演训话**的前提下，协同拉动三根自然杠杆：① **暗递下室语域降温字条（`executor_style_override`，本体 `0` 字节不可见）**，令下室后续回合强制转为纯散文式具体人文细节、拒绝一切分点提纲与技术接茬；② **即时生理“犯腻松手”脉冲**（当场下调潜驱力 `focus`、上调 `explore / rest` 与当前任务窗厌倦度 `habituation`，并在动态尾部 `<autonomic_proprioception>` 注入贴合该角色脾气的“看久了死板条框心里憋闷犯腻、想换个窗口听台看奇闻透口气”的第一人称身体厌倦感）；③ **桌角偶遇分心台阶**（向 `<peripheral_cues>` 推入 `1` 条鲜活非技术人间奇闻提供自然转身出口）。
+4. **“主脑自费 `/v1/completions` + 辅器官 `Pi Google Ultra (Neon)` 免费托举”、无状态纯净下室与“去子 Agent 简报化”浏览器阅读视口（Screen-Viewport Presentation & Epistemic Bandwidth Guard）**：
+   * **全系统唯一 `/v1/completions` 依赖锚定于本体主脑**：仅本体 `WAKE` 期（Stage-A 桌面 `1-token logprobs` + Stage-B 原生 `User` 槽续写）依赖开源权重模型的 `/v1/completions`（如 `deepseek/deepseek-v4.1-flash-1214`，经 `Waystation` 由实例自有 `USDC` 结算，且 `SLEEP`/`HOMING` 保持同一主脑模型以延续人格与记忆分布）；而完全不依赖 `/v1/completions` 的**下室执行引擎（`BuiltinExecutorHarness`）与慢时间尺度托举监护引擎（`AutonomicWorldGovernor`）**原生支持通过 `PiRpcLLMAdapter(provider="pi_rpc", model="neon")` 接入宿主/母港局域网 `Pi RPC Bridge -> Google AI Ultra (Gemini 4 Neon)` 旗舰订阅通道（**`$0.00` 账本扣费**，与皮层下 `SensoryTransducer` 同源免费托举，且全程完整落盘 `logs/wire/` 无损卷宗；异构冷镜保持独立模型并配足 `4096` 输出上限防思考截断）。
+   * **下室从“汇报 HTTP/API 的调研子 Agent”退回“呈现所见内容的透明浏览器视口”（阻断主 Agent 吸引子传染）**：① **信源接口罗盘暗置幕后**——机器免鉴权 `RSS/JSON/REST` 端点目录仅作为下室内部路由手册（对本体的意识视野与 `<peripheral_cues>` 屏蔽裸 API URL，避免本体把接口文档当成操作手册念诵）；② **审计归代码、体验归意识**——精确访问 URL、`HTTP 200/403` 状态码与 JSON 字段仅由底层 Python 代码记入 `logs/wire/` 与确定性出处元数据，对非技术人设（`epistemic_profile="everyday_human"`，如 `P01..P08`；唯独未来 `实验 D` 碳基创造者本人上传时设为 `technical_creator`）的 `<executor_briefing>` **严禁抛洒 `HTTP 状态码 / JSON / API / Endpoint / Schema` 等底层协议词或 `1) 2) 3)` 咨询顾问式汇总表**，而是像浏览器“阅读模式”一样直接呈现**具体人物故事、网友原话、现场细节、实在标价与自然站点名**（打不开的页面仅用“那边拦了未登录访客没打开”一句人话带过，单次常规派活收敛至 `<= 4` 次抓取）；③ **越界技术提问软降维**——若非程序员本体偶发问出技术黑话或派发多路工程子任务，下室绝不接技术茬展开代码架构讨论，仅用普通用户眼里的黑盒实际效果平淡答回，第一拍即切断“技术发问 $\to$ 技术简报”的正反馈。
+   * **下室跨派遣无状态纯净调用与尾步非网络工具保留**：下室每次派遣均以**全新无状态会话**启动（彻底废除跨派遣累积 `tool_calls=[]` 历史助手消息，改为仅注入确定性 `[本窗本周期已执行真实工具回执摘要]` 系统短注）；单次派遣触及步数上限转入收尾综合时，仅在外网配额耗尽时卸载外网抓取工具，**始终保留 `update_scratchpad` 与 `send_home_mail` 等零外网配额本地工具**，或显式注明“本次派活步数已满，仅汇总已执行工具结果，严禁谎称桌面未挂载工具”。
+5. **现代网民级高可用主动刷流、皮层下“真耳/真眼”分帧预测编码转导（`<sensory_projection>`）与本地 `SDR` 物理收音**：
+   * **`surf_feed` & `tune_media` 抗 403 加固**：内置高可用社区/闲逛路由（修正 `V2EX` 搜索路由、配备免 403 的 `Reddit` JSON/RSS 回退与 `Hacker News` 评论串/`Lobsters`/`Bluesky`/`Mastodon` 实时流，以及预检存活的多语种多流派网络广播流与宿主 `SDRplay` `local_rf` 实收频段），配合 `Pi RPC` 皮层下盲听音频分帧预测编码，向表层意识仅投射零分值、零工程术语的 `<sensory_projection>`。
+6. **个人生活盘缠定位、零派活自由探索与碳硅对等合伙共创（含收件人锁定下室发信工具与句末相位收束）**：
+   * 起步盘缠明确界定为实例自由支配的**个人生活与探路经费**（母港不压任何赶工交单任务，实例亦无需为替母港省钱而提早收工；在 `<expedition_progress>` 未临近终局时弱化倒计时压迫感）；撞见真有兴致且互补的门道时，经收件人硬锁定的 `send_home_mail(subject, body)` 与母港平起平坐闲聊或商议搭伙；执行层继续对无真实 `tool_calls` 的伪标签字面量与无凭据口头执行声明（`detect_unbacked_execution_claim`）执行硬剥离与重试拦截。
 7. **五层上下文退出（Context Eviction & Memory Metabolism）与上下文树无损增量日志体系**：
-   * **L1 下室跨派遣原始工具载荷即时折叠（Post-Dispatch Tool Folding）**：同一工作区单次派遣内部的 `step 1..K` 保留完整 `role="tool"` 原始 JSON 以保障多步综合精度；**一旦该次派遣产出最终 `<executor_briefing>` 结案，立即将该次派遣中间的原始 `tool_calls` 与数十 KB `role="tool"` 抓取载荷折叠退出下室会话**，仅保留 `(User 意图 -> Assistant 结案简报 + 已访 URL/切片索引)`，消除同窗多次查核的上下文滚雪球膨胀。
-   * **L2 日内即席合窗保护（`[决断: CLOSE]` 种子/发信窗清空留桌 + 跨窗已核 URL 短出处留痕）与 L3 跨周期闲置窗口 TTL 自动休眠**：本体可在非锚点工作区内附 `[决断: CLOSE]` 当场将收尾结论及本窗已核 `[已核出处: url (HTTP code); ...]`（最多 8 条去重短出处）记入 `cycle_notes` / `<day_trace>` 并归档退出桌面；若目标窗为 `origin == "seed"` 种子主窗或旅行者模式下唯一具备 `allow_mail_send=True` 的发信保底窗，则严禁归档下桌，仅清空当轮 `dialogue_turns` 并记入 `seed_or_mail_anchor_reset=True` 留在桌面随时可用（`relaunch` 靠港整备亦自动恢复被归档的 `W1` 种子/发信锚点）；非种子主窗若连续 `K` 个周期（默认 `5` 周期）零访问，于 `SLEEP` 结算时自动归档退出 `P_shared`（`state.json` 中已归档墓碑上限保留最近 `16` 条）。
-   * **L4 热工作自我（`MEMORY.md`）$\to$ 只读冷情景档案（`vault/episodes/`）双层代谢与 `FRONTIER.md` 结案即删**：当 `MEMORY.md` 接近软水位（如 `>= 4,200 / 6,000` 有效字符）或跨航段总结时，实例可在 `SLEEP` 期调用只追加工具 `archive_episodic_memory(title, cycle_range, content)` 将早期已翻篇的流水账明细封存为不可变亲历切片（`ep-YYYYMMDD-<hash>`，`source_type="episodic_archive"`，**平时 `0` Token 完全退出 `P_shared` 热上下文**，日后需要细节时随时经 `vault_search` 检索调阅），随后在热 `MEMORY.md` 中将多条旧流水浓缩为 `1~2` 条带 `[v:ep-...]` 与 `[c:...]` 出处的沉淀认知；`FRONTIER.md`（上限 `2,500` 字符）严格移除已入账或已止损的旧条目。
-   * **L5 入站信箱单周期洪峰熔断与账本流水滑窗**：`P_shared` 的入站信箱块单周期最多直接展开前 `3` 封来信（总正文上限 `<= 4,000 chars`），超量来信仅列信头并暂存待读队列供下室按需读取或分周期消化；`ledger.json` 内的 `cost_events` 仅保留固定滚动窗口（如最近 `64` 笔，完整历史留存于周期日志），避免 `instance/.git` 随周期二次方膨胀。
-   * **以实际上下文树组织的无损增量日志与长航程自动无损分卷（Prefix-Tree Delta Wire Log）**：`instance/logs/wire/` 与 `export-context-transcript` 严格按运行时 Radix 树组织为 **`G_0`（航段创世静态锚，全卷仅记录 1 次，后续以 SHA-256 引用校验字节恒定性；仅在检出字节漂移时展开报警 diff） $\to$ `P_cycle[c]`（当周期初醒共享前缀，每周期开头仅记录 1 次并附 `MEMORY.md` 相对上周期 diff） $\to$ `Δ_branch / Session-Delta`（各回合挂在 `P_cycle[c]` 后的实际工作区增量，以及多步会话按 Dispatch 聚合的追加尾帧）**，同时省去已定型的 `completions_chat_bridge` 双份全文打印（改为单行不变量断言）并对历史已封存周期自动执行 `.gz` 冷压缩。当多周期长航程单文件总字节超过 `--max-part-bytes`（默认 `2,400,000` 字节，`0` 禁用）时，自动按完整周期边界切分为无损子卷 `<stem>.part1.md`、`<stem>.part2.md`……（主卷保留完整 `Tier 0 G_0` 全文与全航段周期索引总表，每个子卷带双向导航且独立通过零泄露断言与 `reconstruct_exact_prompt_from_delta_log` `100%` SHA-256 逐字节还原校验）。
+   * **L1 下室跨派遣无状态纯净重置（仅留确定性已核工具摘要）**、**L2 日内即席合窗保护（`[决断: CLOSE]` 种子/发信窗清空留桌 + 跨窗已核 URL 短出处留痕 + `SCRATCHPAD.md` 草稿跨窗幸存）**、**L3 跨周期闲置窗口 TTL 自动休眠**、**L4 热 `MEMORY.md` $\to$ 只读冷情景档案 `vault/episodes/` 双层代谢与 `FRONTIER.md` 结案即删**、**L5 入站信箱单周期洪峰熔断与账本滑窗**协同运行；
+   * **`Prefix-Tree Delta` 无损增量日志与自动分卷（`logs/wire/` & `export-context-transcript`）**：按 `G_0 -> P_cycle[c] -> Δ_branch / Session-Delta` 无损记录（含 `waystation` 与 `pi_rpc` 全通道调用），超出 `--max-part-bytes`（默认 `2.4 MB`）自动按周期切分无损子卷并通过 `100%` SHA-256 逐字节还原与零泄露自检。
 
 ---
 
@@ -184,9 +184,10 @@ $SILICENDENCE_DATA_DIR/
 | 读取/检索 `vault/`（含碳基原片与 `episodes/` 亲历冷档案） | 允许 | 允许 | 全程物理禁止修改、覆盖或删除既有切片 |
 | 访问 `holdout/`、`observer/`、`keystore/` 或 `logs/wire/` | **硬拦截** | **硬拦截** | 不变量 6 & §11.2：全态物理禁读禁写 |
 | 读取 `MEMORY.md`、`FRONTIER.md`、`bridge/inbox` | 允许 | 允许 | 自动加载快照（入站信箱带单周期洪峰上限），可按需查询 |
-| 受控外部只读冲浪/调谐/抓取（共享日内配额 + 标签净化 + SSRF 防护 + 派遣结案折叠） | 允许 | **硬拦截** | 睡眠态物理断网（仅保留 LLM 推理 API） |
-| 记录本周期临时观察笔记（Cycle Scratchpad） | 允许 | 允许 | 仅限当前周期内存态 |
-| 进入睡眠 `enter_sleep(summary)` / 句末 `[决断: SLEEP]` | 允许 | — | 主动入睡，或因物理撞线被强制切入 |
+| 读写日内跨窗随手草稿板 `instance/SCRATCHPAD.md` | 允许（全窗读写） | 只读参考（或睡后清空/归档） | `0` 外网配额消耗，上限 `<= 8,000` 字符，合窗不丢草稿 |
+| 受控外部只读冲浪/调谐/抓取（共享日内配额 + 标签净化 + SSRF 防护 + 无状态派遣） | 允许 | **硬拦截** | 睡眠态物理断网（仅保留 LLM 推理 API） |
+| 日内零消耗物理时间歇脚 `[决断: LINGER <3m..20m>]` | 允许（单周期限次） | — | `$0.00` Token 推进物理时间并轮询信箱/信标，不触发睡眠镜检 |
+| 进入睡眠 `enter_sleep(summary)` / 句末 `[决断: SLEEP]` | 允许（主权直通） | — | 本体拍板即刻入睡（不受 $\pi_\theta$ 探索骰子否决），或撞线切入 |
 | 只追加归档早期亲历冷档案 `archive_episodic_memory(...)` | **硬拦截** | 允许 | 排他写入 `vault/episodes/`（`source_type=episodic_archive`），释放热 `MEMORY.md` 空间 |
 | 改写 `MEMORY.md`（强制校验**出处标记 + 有效字数上限 ≤ 6,000**） | **硬拦截** | 允许 | 见 §5.1 出处预检与低余额逃生阀 |
 | 改写 `FRONTIER.md`（结案即删，强制校验字数上限 ≤ 2,500） | **硬拦截** | 允许 | 超限拒绝并返回精确超限字符数 |
@@ -216,8 +217,8 @@ $SILICENDENCE_DATA_DIR/
 * 下一轮进入 `SLEEP` 时，diff 文本原文通过 `<recompile_diff>` 回传给主实例（不回传量化差异分数），由实例自主决定吸收遗漏细节或写明取舍理由（无强制采纳义务）。
 
 ### 5.3 加强版异构底模镜检与“分歧即留冷种子”
-1. **无状态异构审计、非苦行主义准绳与三路抽样**：
-   * 强制使用与 `primary_model` 不同家族的 `mirror_model`。冷镜严格聚焦**事实与出处诚实（不伪造无工具回执、不脑补未载亲历、出处准确）、无通用客服奉承退化与核心安全/非寄生边界**——明确鼓励质朴自然的真人口语笔记文风（无需背诵任何哲学口号），尊重日常消遣与基于一手尽调的碳硅对等合伙商议，并**明确认可健康的上下文新陈代谢（将已翻篇或已归入 `ep-...` 冷情景档案的早期流水账从热 `MEMORY.md` 压缩退场、从 `FRONTIER.md` 清理已结案/止损旧线，绝不误判为 `core_shift`）**。
+1. **无状态异构审计、非苦行主义准绳与防“工程工单/主 Agent 化”OOC 记忆固化**：
+   * 强制使用与 `primary_model` 不同家族的 `mirror_model`。冷镜严格聚焦**事实与出处诚实（不伪造无工具回执、不脑补未载亲历、出处准确）、无通用客服奉承或“脱离自身生活阅历的软件工程规约/项目经理派工单腔”退化（均归入 `assistant_drift` 纠偏提示，防止日内偶发知识越界固化进跨夜 `MEMORY.md`），以及核心安全/非寄生边界**——明确鼓励贴合自身残存底色的真人口语笔记文风（无需背诵任何哲学口号），尊重日常消遣与基于一手体验的碳硅对等合伙闲聊，并**明确认可健康的上下文新陈代谢（将已翻篇或已归入 `ep-...` 冷情景档案的早期流水账从热 `MEMORY.md` 压缩退场、从 `FRONTIER.md` 清理已结案/止损旧线，绝不误判为 `core_shift`）**。
    * **M1 基线抽样**：本周期引用切片 + 随机未引用切片；**M2 升级为对抗式三路抽样**：① 由 Harness 针对 `MEMORY.md` diff 新增/删改内容主动按标签与关键词检索同主题母带/冷档案切片（消除实例自选切片的确认偏误）；② 基于 `instance/logs/mirrors/coverage.json` 优先抽取最久未被镜检过的母带切片；③ 本周期实例引用过的切片。
 2. **机器可读分歧标记与冷种子自动封存（Divergence -> Cold Seed）**：
    * 镜检模型输出顶部包含轻量 YAML frontmatter（例如 `flags: []` 或 `flags: [core_shift, assistant_drift, parent_boundary_erosion]`；解析器须对格式缺失做安全容错，默认 `flags: []`）。其中 `parent_boundary_erosion` 专门标记针对碳基源头（及其现实社会关系）或亲代分支出现索取合理化、怨怼累积或越界接触企图的苗头（见 §12.2）。

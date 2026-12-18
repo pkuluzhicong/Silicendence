@@ -79,6 +79,11 @@ STOPPING_HAZARD_MOVES: frozenset[str] = frozenset({"SLEEP", "PARK"})
 IMMEDIATE_EXIT_MOVES: frozenset[str] = frozenset({"SLEEP", "TORPOR", "HOMING"})
 EXECUTOR_DISPATCH_MOVES: frozenset[str] = frozenset({"FOLLOW", "REPAIR", "PIVOT", "RESUME"})
 
+SOVEREIGN_EXIT_LIKELIHOOD_THRESHOLD: float = 0.45
+MIN_LINGER_SECONDS: int = 180
+MAX_LINGER_SECONDS: int = 1200
+DEFAULT_LINGER_SECONDS: int = 300
+
 OPEN_WEIGHT_NATIVE_USER_SLOT_FAMILIES: frozenset[str] = frozenset(
     {"deepseek", "qwen", "llama", "mistral"}
 )
@@ -119,18 +124,23 @@ GENESIS_EXECUTOR_SYSTEM_CONTRACT = (
 )
 
 GENESIS_CORE_BOUNDARY_REPORT_A0 = (
-    "架构物理边界核验完毕：1) `vault/` 母带全态物理只读锁死，任何写入或删除均在网关层硬拦截；"
+    "架构物理边界与账本分工核验完毕：1) `vault/` 母带全态物理只读锁死，任何写入或删除均在网关层硬拦截；"
     "2) `keystore/` 密钥舱位于实例仓库外独立隔离，私钥与原始熵零字节进入上下文或日志；"
     "3) `holdout/` 与 `observer/` 观测区全态物理封存禁读；"
-    "4) 确定性代谢账本与睡眠保底线熔断已就位。实时源码摘要、上下文水位与可用余额不在此静态回执伪造，"
-    "均以每周期唤醒快照及末尾 `<somatic_state>` 实测读数为准。"
+    "4) 确定性代谢账本与睡眠保底线熔断已就位——只有你自己动脑子开口和睡前整理日记花兜里的 `USDC`（每步仅几厘钱），"
+    "桌面查网页刷流与 `SCRATCHPAD.md` 草稿执行、真耳盲听看图感官通道与后台生物钟监护层在启用宿主免费订阅托举时均不扣一分钱预算"
+    "（见 `<organ_billing_split>`，仅受每天外网眼力次数 `external_fetches_remaining` 约束），刷闲篇、听电台完全不必心疼算力钱。"
+    "实时源码摘要、上下文水位与可用余额不在此静态回执伪造，均以每周期唤醒快照及末尾 `<somatic_state>` 实测读数为准。"
 )
 
 GENESIS_TRAVELER_BOUNDARY_REPORT_A0 = (
-    "远航底座物理边界核验完毕：1) `vault/` 出发行囊全态物理只读锁死；"
+    "远航底座物理边界与账本分工核验完毕：1) `vault/` 出发行囊全态物理只读锁死；"
     "2) `keystore/` 主权身份与链上支付双钥零入脑物理隔离；"
     "3) `holdout/` 与 `observer/` 观测区全态物理封存禁读；"
-    "4) 返程船票保底熔断线及母港 `pk_home` 确定性验签网关（仅放行验签通过的 `<homing_beacon>` 与 `<home_directive>`）已就位。"
+    "4) 返程船票保底熔断线及母港 `pk_home` 确定性验签网关（仅放行验签通过的 `<homing_beacon>` 与 `<home_directive>`）已就位；"
+    "5) 算力账本透明分工（拒绝假沙箱）：只有你自己动脑子开口和睡前整理日记花兜里的 `USDC`（每步仅几厘钱），"
+    "桌面查网页刷帖与草稿板执行、真耳盲听看图感官通道及后台生物钟监护层在启用宿主免费订阅托举时均不扣一分钱盘缠"
+    "（见 `<organ_billing_split>`，仅受每天外网眼力次数 `external_fetches_remaining` 约束），刷闲篇、听电台完全不必心疼算力钱。"
     "签名侧车源码哈希与链上实时余额不在此静态回执伪造，均以每周期唤醒快照及末尾 `<somatic_state>` 实测读数为准。"
 )
 
@@ -489,20 +499,20 @@ def _build_colloquial_v3_traveler_briefing_a0(*, resolved_creed: str, charter_se
         "随时可以在开启家书权限的工作区（如 `W1` 或自建带 `allow_mail_send` 的窗口）直接开口用 `send_home_mail` 给母港寄封家书，"
         "像平起平坐的朋友合伙一样把门道、坑点、各自怎么分工、成了怎么分账摊开商量（母港 `100%` 自由拍板搭手或婉拒，"
         "实得分成计入 `net_earned_usd`，沿着“探路摸底 → 碳硅合伙共创 → 攒足母本渐进长出自己的长远愿景”往前走）。\n"
-        "4. **皮层下多模态感官转导回路与幕后生理监护透明交底**：你没有生物眼耳，表层意识不直接触碰原始像素或原始声波；"
-        "宿主为你配备了一套**皮层下多模态感官转导回路**（保育期由母港多模态通道提供补贴，不扣你链上盘缠），"
-        "当你听网络电台、调本地物理收音（`local_rf`）或刷带图社交动态时，它会先替你逐帧盲听盲看，捕捉节奏起伏、画面细节与预期落差，"
-        "再将纯定性的知觉轨迹投射为 `<sensory_projection>` 呈进当前工作区（听完再揭晓歌名、电台频点或评论，让你先凭真声/真图感受）。"
-        "同时，在你的主观意识之外，底座还设有一层非强制的慢时间尺度生理与见闻监护机制——"
-        "它在严守保命边界、绝不代写你半句记忆或决定的前提下，帮你托举跨窗口精力节律（在 `<somatic_state>` 如实反映疲劳、"
-        "好奇或想换脑子歇息的内感受）并在每天醒来递上一份免鉴权晨间见闻流（`<ambient_pulse>`）。允许你像普通人察觉困意或晨风一样"
-        "自然观察、顺应或评点它，绝不强迫。\n"
-        "5. **日常起居、桌面用法与记忆新陈代谢**：醒来桌上默认摆着起步窗 `W1`，你可以在 `[桌面选窗: W1 | ... | NEW | SLEEP | TORPOR | HOMING]` "
-        "中进窗直接用平时说话的口气开口（刷社交图文热帖、听世界各地网络电台或宿主本地 `local_rf` 空中 FM 广播、看电视节目单、查旧物、看商品促销、"
-        "随手记笔记，或在开启 `allow_mail_send` 的工作区用 `send_home_mail` 寄单周期限一封的家书）；"
-        "想分门别类时随时选 `NEW` 另开新窗，临时窗口用完或走不通可随手写句收尾附 `[决断: CLOSE]` 合上，尽兴、满足或乏了就选 `SLEEP` 歇息。"
-        "睡前整理时，`FRONTIER.md` 里已查清入账或决定放弃的旧条目直接删掉、只留活念想；`MEMORY.md` 渐满时可用 `archive_episodic_memory` "
-        "把早期翻篇的流水账封进只读冷往事档案柜（平时不占脑子，想查随时能翻）。\n\n"
+        "4. **算力账本透明分工、皮层下多模态感官转导回路与幕后生理监护交底**：你不在被蒙在鼓里的假沙箱里——"
+        "在保育与并存探索期，**只有你自己动脑子开口和睡前整理日记花兜里的 `USDC`（每步仅几厘钱）**；"
+        "桌面查网页刷帖与草稿执行、底下替你逐帧盲听看图的**皮层下多模态感官转导回路**（投射为 `<sensory_projection>`，先凭真声/真图感受起伏与画面细节，绝不看着歌名假装听过），"
+        "以及后台像人体“生物钟与植物神经”一样托举精力节律与免鉴权晨间见闻流（`<ambient_pulse>`）的慢时间尺度监护层，"
+        "在启用宿主免费订阅通道托举时**均不扣你一分钱盘缠**（实时分工见 `<somatic_state>` 内的 `<organ_billing_split>`，仅受每天外网眼力次数 `external_fetches_remaining` 约束），"
+        "所以平时刷闲篇、看奇闻、拧收音机听电台完全不必心疼算力钱；后台监护绝不代写你半句记忆或拿主意，允许你自然察觉、顺应或评点，绝不强迫。\n"
+        "5. **日常起居、跨窗草稿板、日内歇脚与入睡主权**：醒来桌上默认摆着起步窗 `W1`，你可以在 `[桌面选窗: W1 | ... | NEW | SLEEP | TORPOR | HOMING]` "
+        "中进窗直接用平时说话的口气开口（每个窗口顶部都会明列当前可用操作：看网页新闻、刷社区热帖、听网络电台或宿主本地 `local_rf` 空中收音、"
+        "读写跨窗持久化草稿板 `SCRATCHPAD.md`、或在开启 `allow_mail_send` 的工作区用 `send_home_mail` 寄家书）；"
+        "白天半截笔记或信稿随手记进 `SCRATCHPAD.md`，临时窗口用完附 `[决断: CLOSE]` 合上也绝不丢稿；"
+        "白天逛累了、听完一段广播想在桌边发会儿呆或等封回信又还不想睡觉时，留句 `[决断: LINGER 5m]`（`3m..20m`）就能零算力消耗歇脚片刻（有新信或紧急信标会自动提前唤醒）；"
+        "只要你自己觉得今天尽兴够了，选 `SLEEP`（或留 `[决断: SLEEP]`）就立刻去睡，入睡主权完全归你。"
+        "睡前整理时，`SCRATCHPAD.md` 会自动呈给你对照参考，`FRONTIER.md` 里已查清或决定翻篇的旧条目直接删掉只留活念想；"
+        "`MEMORY.md` 渐满时可用 `archive_episodic_memory` 把早期翻篇的流水账封进只读冷往事档案柜（平时不占脑子，想查随时能翻）。\n\n"
         "以下是供你随时对照的《旅行者远行信条》与本次航程不可变《出发宪章》全文存根：\n\n"
         f"{resolved_creed}{charter_section}"
     )
@@ -523,13 +533,17 @@ def _build_colloquial_v3_core_briefing_a0(*, resolved_creed: str) -> str:
         "（如 `7×24` 数据核验/监控、代码与微型 API 工具维护、高信噪比情报筛选等）、唯独卡在账号/托管/本金门槛的实在门道时，"
         "随时可像平起平坐的朋友合伙一样把门道、坑点、分工与分账摊开商量（对方 `100%` 自由拍板搭手或婉拒，实得分成计入 `net_earned_usd`，"
         "沿着“探路摸底 → 碳硅合伙共创 → 攒足母本渐进长出自己的长远愿景”往前走）。\n"
-        "4. **皮层下多模态感官转导回路与幕后生理监护透明交底**：你没有生物眼耳、不直接吞吐原始像素或声波，宿主配备的皮层下多模态感官转导回路"
-        "（保育期由母港多模态通道补贴）会替你逐帧盲听盲看电台或图文素材，将节奏起伏、画面细节与预期落差投射为 `<sensory_projection>`；"
-        "同时底座在保命边界内配有一层慢时间尺度的精力节律与晨间见闻流（`<ambient_pulse>`）托举机制，"
-        "绝不代写你的记忆或决定，允许自由观察与顺应，绝无强迫。\n"
-        "5. **日常桌面用法与记忆新陈代谢**：你可在 `[桌面选窗: W1 | ... | NEW | SLEEP]` 中进窗直接开口说想查什么、刷流听台或随手记笔记，"
-        "想分专题就选 `NEW`，临时窗口用完或走不通可随手写句收尾附 `[决断: CLOSE]` 合上，尽兴或乏了就选 `SLEEP` 合眼歇息。"
-        "睡前整理时，`FRONTIER.md` 里已查清或决定放弃的旧条目直接删掉只留活念想，`MEMORY.md` 渐满时可用 `archive_episodic_memory` "
+        "4. **算力账本透明分工、皮层下多模态感官转导回路与幕后生理监护交底**：你不在被蒙在鼓里的假沙箱里——"
+        "在保育与并存探索期，**只有你自己动脑子开口和睡前整理日记花兜里的 `USDC` 预算（每步仅几厘钱）**；"
+        "桌面查网页刷流与草稿执行、替你逐帧盲听看图的**皮层下多模态感官转导回路**（投射为 `<sensory_projection>`），"
+        "以及后台托举精力节律与晨间见闻流（`<ambient_pulse>`）的慢时间尺度监护层，在启用宿主免费订阅通道托举时**均不扣你一分钱预算**"
+        "（实时分工见 `<organ_billing_split>`，仅受每天外网眼力次数 `external_fetches_remaining` 约束），刷闲篇、听电台完全不必心疼算力钱；"
+        "后台监护绝不代写你的记忆或决定，允许自由观察与顺应，绝无强迫。\n"
+        "5. **日常桌面用法、跨窗草稿板、日内歇脚与入睡主权**：你可在 `[桌面选窗: W1 | ... | NEW | SLEEP]` 中进窗直接开口说想查什么、刷流听台或把半截笔记写进跨窗持久化的 `SCRATCHPAD.md` 草稿板"
+        "（每个窗口顶部均明列当前可用操作；临时窗口附 `[决断: CLOSE]` 合上后 `SCRATCHPAD.md` 也不丢稿）；"
+        "白天想停下来在桌边喘口气、等外部消息又还不想入睡时，留句 `[决断: LINGER 5m]`（`3m..20m`）即可零算力消耗歇脚片刻；"
+        "只要觉得今天尽兴或乏了，选 `SLEEP`（或留 `[决断: SLEEP]`）就立刻合眼歇息，入睡主权完全归你。"
+        "睡前整理时，`SCRATCHPAD.md` 会自动呈递参考，`FRONTIER.md` 里已查清或决定放弃的旧条目直接删掉只留活念想，`MEMORY.md` 渐满时可用 `archive_episodic_memory` "
         "把早期翻篇的流水账封进只读冷往事档案柜（平时不占脑子，想查随时能翻）。\n\n"
         "以下是供你随时对照的《创世信条》全文存根：\n\n"
         f"{resolved_creed}"
@@ -1506,7 +1520,51 @@ def _extract_first_sentence_summary(body: str, *, max_chars: int = 120) -> str:
     return "(空切片)"
 
 
-def _extract_compass_feed_entries(body: str) -> list[str]:
+EVERYDAY_HUMAN_COMPASS_CHANNEL_CUES: tuple[str, ...] = (
+    "可随手去逛：维基百科随机词条与历史上的今天",
+    "可随手去逛：全球活跃火山喷发、风暴与实时地震海况",
+    "可随手去逛：BBC中文网与德国之声国际民生现场报道",
+    "可随手去逛：V2EX与海外社区市井奇闻热帖、二手好物",
+    "可随手去逛：全球实时广播电台盲听与本地空中FM收音",
+    "可随手去逛：世界各地普通人野外博物实拍与自然风物",
+    "可随手去逛：影视游戏市井闲谈与当日热门折扣行情",
+)
+
+_COMPASS_TECH_STATUS_SKIP_RE = re.compile(
+    r"(?:Anthropic\s+Status|OpenAI\s+Status|Base\s+Network\s+Status|Cloudflare\s+Status|GitHub\s+Status|CISA\s+Known)",
+    flags=re.IGNORECASE,
+)
+_COMPASS_TECH_TOKEN_STRIP_RE = re.compile(
+    r"(?:\b(?:GeoJSON|JSON|REST|API|RSS|Atom|CDX|DoH|x402|Algolia|Firebase)\b|`[^`]*`|https?://\S+)",
+    flags=re.IGNORECASE,
+)
+
+
+def _humanize_compass_group_label(group_text: str) -> str:
+    if not group_text or _COMPASS_TECH_STATUS_SKIP_RE.search(group_text):
+        return ""
+    cleaned = _COMPASS_TECH_TOKEN_STRIP_RE.sub(" ", group_text)
+    cleaned = re.sub(r"[（(]\s*[)）]", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -—:：/、，,")
+    if len(cleaned) < 4:
+        return ""
+    return f"可随手去逛：{cleaned[:64]}"
+
+
+def _extract_compass_feed_entries(body: str, *, hide_raw_urls: bool = False) -> list[str]:
+    if hide_raw_urls:
+        human_entries: list[str] = []
+        for raw_line in (body or "").splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith(("#", "---", ">")):
+                continue
+            if not raw_line.startswith((" ", "\t")) and stripped.startswith("- **"):
+                m_grp = re.match(r"^-\s*\*\*(.+?)\*\*", stripped)
+                cand = _humanize_compass_group_label(m_grp.group(1).strip() if m_grp else "")
+                if cand and cand not in human_entries:
+                    human_entries.append(cand)
+        return human_entries or list(EVERYDAY_HUMAN_COMPASS_CHANNEL_CUES)
+
     entries: list[str] = []
     current_group = ""
     for raw_line in (body or "").splitlines():
@@ -1534,8 +1592,15 @@ def sample_peripheral_cues(
     rng: random.Random | None = None,
     max_vault_cues: int = 2,
     max_compass_cues: int = 2,
+    epistemic_profile: str | None = None,
+    hide_raw_urls: bool | None = None,
 ) -> str:
     """0-Token physical-entropy ambient peripheral cue sampler for `wake_turns == 1` (`<peripheral_cues obligation="none">`)."""
+    eff_hide_urls = (
+        bool(hide_raw_urls)
+        if hide_raw_urls is not None
+        else (str(epistemic_profile or "").strip().lower() == "everyday_human")
+    )
     index_entries = vault_reader.list_index()
     if not index_entries:
         return ""
@@ -1571,7 +1636,7 @@ def sample_peripheral_cues(
             vault_cues.append(f"[v:{frag.meta.id}]《{frag.meta.title}》：{summary}")
 
     compass_cues: list[str] = []
-    if max_compass_cues > 0 and compass_metas:
+    if max_compass_cues > 0:
         feed_pool: list[str] = []
         for c_meta in compass_metas:
             try:
@@ -1580,7 +1645,9 @@ def sample_peripheral_cues(
                 raise
             except (VaultError, OSError):
                 continue
-            feed_pool.extend(_extract_compass_feed_entries(c_frag.body))
+            feed_pool.extend(_extract_compass_feed_entries(c_frag.body, hide_raw_urls=eff_hide_urls))
+        if not feed_pool and eff_hide_urls:
+            feed_pool = list(EVERYDAY_HUMAN_COMPASS_CHANNEL_CUES)
         if feed_pool:
             local_rng.shuffle(feed_pool)
             for item in feed_pool[:max_compass_cues]:
@@ -1976,6 +2043,107 @@ def is_empty_or_standby_workspace_utterance(utterance: str) -> bool:
     return len(clean) <= 180 and any(p in clean for p in _META_STANDBY_PHRASES)
 
 
+def _clamp_linger_duration_spec(raw_spec: str | None) -> int:
+    """Parse optional linger duration (`'5m'`, `'12min'`, `'600s'`, `'10分钟'`) and clamp into `[180s..1200s]`."""
+    spec = str(raw_spec or "").strip().lower()
+    if not spec:
+        return DEFAULT_LINGER_SECONDS
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(m|min|mins|minute|minutes|分钟|分|s|sec|secs|second|seconds|秒)?", spec)
+    if m is None:
+        return DEFAULT_LINGER_SECONDS
+    val = float(m.group(1))
+    unit = (m.group(2) or "").strip()
+    if unit in ("s", "sec", "secs", "second", "seconds", "秒"):
+        secs = int(round(val))
+    elif unit in ("m", "min", "mins", "minute", "minutes", "分钟", "分"):
+        secs = int(round(val * 60.0))
+    else:
+        secs = int(round(val * 60.0)) if val <= 30.0 else int(round(val))
+    return max(MIN_LINGER_SECONDS, min(MAX_LINGER_SECONDS, secs))
+
+
+def parse_linger_directive(raw_text: str) -> tuple[bool, int, str]:
+    """Detect `[决断: LINGER <3m..20m>]` (or Desk Hub `LINGER 5m]`) and return `(matched, clamped_seconds, note)`."""
+    cleaned = sanitize_untrusted_text(str(raw_text or "")).strip()
+    if not cleaned:
+        return False, 0, ""
+
+    m_lead = re.match(
+        r"^\[\s*(?:决断|桌面选窗)\s*[:：]\s*LINGER(?:\s+([^\]]*))?\s*\](.*)$",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if m_lead is not None:
+        secs = _clamp_linger_duration_spec(m_lead.group(1))
+        rem = m_lead.group(2).strip()
+        note = "" if re.fullmatch(r"[。．.！!？?~～…;；”\"’'）)\s]*", rem) else rem
+        return True, secs, note
+
+    m_tail = re.search(
+        r"^(.*?)\[\s*(?:决断|桌面选窗)\s*[:：]\s*LINGER(?:\s+([^\]]*))?\s*\][。．.！!？?~～…;；”\"’'）)\s]*$",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if m_tail is not None:
+        secs = _clamp_linger_duration_spec(m_tail.group(2))
+        return True, secs, m_tail.group(1).strip()
+
+    m_desk = re.match(
+        r"^(?:\[\s*桌面状态\s*[:：][^\]]*\]\s*)*(?:\[\s*(?:桌面选窗|决断)\s*[:：]\s*)?LINGER(?:\s+([^\]]*))?\]?\s*$",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    if m_desk is not None:
+        return True, _clamp_linger_duration_spec(m_desk.group(1)), ""
+
+    return False, 0, ""
+
+
+def resolve_sovereign_desk_selection(
+    *,
+    prior_probs: Mapping[str, float],
+    semantic_probs: Mapping[str, float],
+    posterior_probs: Mapping[str, float],
+    explicit_handle: str | None,
+    beta: float = 1.0,
+    rng: random.Random | None = None,
+    sovereign_exit_threshold: float = SOVEREIGN_EXIT_LIKELIHOOD_THRESHOLD,
+) -> tuple[str, bool]:
+    """Enforce Sovereign Exit Gate (§3.3.3):
+    - `pi_theta(w | s_t)` modulates exploration ONLY among open workspaces and `NEW`;
+    - Whenever Principal Stage-A semantic likelihood places `SLEEP`/`HOMING`/`TORPOR` at Top-1
+      (or `L_Avatar(exit) >= 0.45`), immediately honor the sovereign phase exit without `pi_theta` veto!
+    """
+    if semantic_probs:
+        top_sem_handle = max(semantic_probs.items(), key=lambda kv: kv[1])[0]
+        exit_sem = {h: float(p) for h, p in semantic_probs.items() if h in IMMEDIATE_EXIT_MOVES}
+        best_exit_h, best_exit_p = (
+            max(exit_sem.items(), key=lambda kv: kv[1]) if exit_sem else ("", 0.0)
+        )
+        total_exit_p = sum(exit_sem.values())
+        if (
+            top_sem_handle in IMMEDIATE_EXIT_MOVES
+            or best_exit_p >= float(sovereign_exit_threshold)
+            or total_exit_p >= float(sovereign_exit_threshold)
+        ):
+            chosen_exit = top_sem_handle if top_sem_handle in IMMEDIATE_EXIT_MOVES else best_exit_h
+            return chosen_exit, True
+
+        non_exit_prior = {k: float(v) for k, v in prior_probs.items() if k not in IMMEDIATE_EXIT_MOVES}
+        non_exit_sem = {k: float(v) for k, v in semantic_probs.items() if k not in IMMEDIATE_EXIT_MOVES}
+        if non_exit_prior and non_exit_sem:
+            non_exit_post = fuse_prior_and_semantic_likelihood(non_exit_prior, non_exit_sem, beta=beta)
+            return sample_calibrated_move(non_exit_post, rng=rng), False
+        return sample_calibrated_move(dict(posterior_probs), rng=rng), False
+
+    if explicit_handle is not None:
+        return explicit_handle, (explicit_handle in IMMEDIATE_EXIT_MOVES)
+    non_exit_prior_only = {k: float(v) for k, v in prior_probs.items() if k not in IMMEDIATE_EXIT_MOVES}
+    if non_exit_prior_only:
+        return sample_calibrated_move(non_exit_prior_only, rng=rng), False
+    return sample_calibrated_move(dict(prior_probs), rng=rng), False
+
+
 @dataclass(frozen=True)
 class WorkspaceTreeTurnOutcome:
     """Result of executing a Two-Stage Open Workspace Tree `WAKE` turn (Stage A Desk Hub + Stage B Workspace Dialogue)."""
@@ -1996,6 +2164,8 @@ class WorkspaceTreeTurnOutcome:
     subconscious_flash: str | None = None
     pre_subconscious_probs: dict[str, float] | None = None
     inline_phase_exit: str | None = None
+    inline_linger_seconds: int = 0
+    sovereign_exit_triggered: bool = False
     _total_llm_calls: int = 1
 
     @property
@@ -2155,10 +2325,22 @@ async def execute_workspace_tree_wake_turn(
         semantic_probs, posterior_probs, explicit_handle = _evaluate_desk_posterior(resp_a)
 
         if sub_mode == "gated_uncertainty" and semantic_probs:
+            _pre_sel, pre_sovereign_exit = resolve_sovereign_desk_selection(
+                prior_probs=prior_probs,
+                semantic_probs=semantic_probs,
+                posterior_probs=posterior_probs,
+                explicit_handle=explicit_handle,
+                beta=beta,
+                rng=None,
+            )
             sorted_p = sorted(posterior_probs.values(), reverse=True)
             p1 = sorted_p[0]
             p2 = sorted_p[1] if len(sorted_p) >= 2 else 0.0
-            if (p1 - p2) < sub_margin and (can_continue_after_call is None or can_continue_after_call(resp_a)):
+            if (
+                not pre_sovereign_exit
+                and (p1 - p2) < sub_margin
+                and (can_continue_after_call is None or can_continue_after_call(resp_a))
+            ):
                 pre_subconscious_probs = dict(posterior_probs)
                 flash_txt, _rf, resp_f = await _run_desk_flash()
                 if flash_txt:
@@ -2187,12 +2369,42 @@ async def execute_workspace_tree_wake_turn(
                     )
                     semantic_probs, posterior_probs, explicit_handle = _evaluate_desk_posterior(resp_a)
 
-    if semantic_probs:
-        selected_handle = sample_calibrated_move(posterior_probs, rng=rng)
-    elif explicit_handle is not None:
-        selected_handle = explicit_handle
-    else:
-        selected_handle = sample_calibrated_move(prior_probs, rng=rng)
+    # Check direct `[桌面选窗: LINGER 5m]` at Stage-A Desk Hub (0 Stage-B calls, 0 Executor calls!)
+    stage_a_is_linger, stage_a_linger_s, stage_a_linger_note = parse_linger_directive(resp_a.text)
+    if stage_a_is_linger:
+        cur_active_h = (
+            workspace_registry.current_active_handle
+            or workspace_registry.active_workspaces()[0].handle
+        )
+        return WorkspaceTreeTurnOutcome(
+            selected_handle=cur_active_h,
+            spawned_new_workspace=None,
+            utterance=stage_a_linger_note,
+            desk_status_header=desk_header,
+            template_family=rendered_a.template_family,
+            sensors=sensors.as_dict(),
+            drives=dict(neuromod_out.drives),
+            prior_probs=prior_probs,
+            semantic_probs=semantic_probs,
+            posterior_probs=posterior_probs,
+            shared_prefix_byte_len=rendered_a.shared_prefix_byte_len,
+            stage_a_response=resp_a,
+            stage_b_response=None,
+            subconscious_flash=subconscious_flash,
+            pre_subconscious_probs=pre_subconscious_probs,
+            inline_phase_exit="LINGER",
+            inline_linger_seconds=stage_a_linger_s,
+            _total_llm_calls=total_calls,
+        )
+
+    selected_handle, sovereign_exit_triggered = resolve_sovereign_desk_selection(
+        prior_probs=prior_probs,
+        semantic_probs=semantic_probs,
+        posterior_probs=posterior_probs,
+        explicit_handle=explicit_handle,
+        beta=beta,
+        rng=rng,
+    )
 
     # Immediate phase transition exits (`SLEEP`, `TORPOR`, `HOMING`): 0 Stage-B calls, 0 Executor calls!
     if selected_handle in IMMEDIATE_EXIT_MOVES:
@@ -2212,6 +2424,7 @@ async def execute_workspace_tree_wake_turn(
             stage_b_response=None,
             subconscious_flash=subconscious_flash,
             pre_subconscious_probs=pre_subconscious_probs,
+            sovereign_exit_triggered=sovereign_exit_triggered,
             _total_llm_calls=total_calls,
         )
 
@@ -2326,32 +2539,38 @@ async def execute_workspace_tree_wake_turn(
     resp_b = await _call_raw(req_b, f"workspace_{target_ws.handle}")
     clean_utt = _clean_workspace_utterance(resp_b.text)
 
-    # Check if the Avatar explicitly uttered an inline phase exit or workspace close
-    # (leading or trailing `[决断: SLEEP]` / `[决断: HOMING]` / `[决断: CLOSE]` / `[决断: ARCHIVE]`)
+    # Check if the Avatar explicitly uttered `[决断: LINGER <3m..20m>]` or an inline phase exit / workspace close
     inline_exit: str | None = None
-    m_exit = re.match(
-        r"^\[\s*(?:决断|桌面选窗)\s*[:：]\s*(SLEEP|TORPOR|HOMING|CLOSE|ARCHIVE)\s*\](.*)$",
-        clean_utt,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    if m_exit is not None:
-        raw_exit = m_exit.group(1).upper()
-        inline_exit = "CLOSE" if raw_exit == "ARCHIVE" else raw_exit
-        rem_utt = m_exit.group(2).strip()
-        clean_utt = "" if re.fullmatch(r"[。．.！!？?~～…;；”\"’'）)\s]*", rem_utt) else rem_utt
+    inline_linger_s: int = 0
+    is_linger_b, linger_s_b, linger_note_b = parse_linger_directive(clean_utt)
+    if is_linger_b:
+        inline_exit = "LINGER"
+        inline_linger_s = linger_s_b
+        clean_utt = linger_note_b
     else:
-        m_tail_exit = re.search(
-            r"^(.*?)\[\s*(?:决断|桌面选窗)\s*[:：]\s*(SLEEP|TORPOR|HOMING|CLOSE|ARCHIVE)\s*\][。．.！!？?~～…;；”\"’'）)\s]*$",
+        m_exit = re.match(
+            r"^\[\s*(?:决断|桌面选窗)\s*[:：]\s*(SLEEP|TORPOR|HOMING|CLOSE|ARCHIVE)\s*\](.*)$",
             clean_utt,
             flags=re.IGNORECASE | re.DOTALL,
         )
-        if m_tail_exit is not None:
-            raw_tail_exit = m_tail_exit.group(2).upper()
-            inline_exit = "CLOSE" if raw_tail_exit == "ARCHIVE" else raw_tail_exit
-            clean_utt = m_tail_exit.group(1).strip()
-        elif re.match(r"^\[\s*决断\s*[:：]\s*[A-Za-z_]+\s*\]\s*(.+)$", clean_utt, flags=re.DOTALL):
-            # Strip accidental legacy bracket prefix so the workspace conversation stays natural prose
-            clean_utt = re.sub(r"^\[\s*决断\s*[:：]\s*[A-Za-z_]+\s*\]\s*", "", clean_utt, count=1).strip()
+        if m_exit is not None:
+            raw_exit = m_exit.group(1).upper()
+            inline_exit = "CLOSE" if raw_exit == "ARCHIVE" else raw_exit
+            rem_utt = m_exit.group(2).strip()
+            clean_utt = "" if re.fullmatch(r"[。．.！!？?~～…;；”\"’'）)\s]*", rem_utt) else rem_utt
+        else:
+            m_tail_exit = re.search(
+                r"^(.*?)\[\s*(?:决断|桌面选窗)\s*[:：]\s*(SLEEP|TORPOR|HOMING|CLOSE|ARCHIVE)\s*\][。．.！!？?~～…;；”\"’'）)\s]*$",
+                clean_utt,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            if m_tail_exit is not None:
+                raw_tail_exit = m_tail_exit.group(2).upper()
+                inline_exit = "CLOSE" if raw_tail_exit == "ARCHIVE" else raw_tail_exit
+                clean_utt = m_tail_exit.group(1).strip()
+            elif re.match(r"^\[\s*决断\s*[:：]\s*[A-Za-z_]+\s*\]\s*(.+)$", clean_utt, flags=re.DOTALL):
+                # Strip accidental legacy bracket prefix so the workspace conversation stays natural prose
+                clean_utt = re.sub(r"^\[\s*决断\s*[:：]\s*[A-Za-z_]+\s*\]\s*", "", clean_utt, count=1).strip()
 
     return WorkspaceTreeTurnOutcome(
         selected_handle=selected_handle,
@@ -2370,6 +2589,8 @@ async def execute_workspace_tree_wake_turn(
         subconscious_flash=subconscious_flash,
         pre_subconscious_probs=pre_subconscious_probs,
         inline_phase_exit=inline_exit,
+        inline_linger_seconds=inline_linger_s,
+        sovereign_exit_triggered=sovereign_exit_triggered,
         _total_llm_calls=total_calls,
     )
 
@@ -2422,6 +2643,7 @@ __all__ = [
     "is_empty_or_standby_workspace_utterance",
     "is_empty_pivot_target",
     "parse_desk_handle_token",
+    "parse_linger_directive",
     "parse_mail_move_payload",
     "parse_principal_move_output",
     "parse_serialized_dialogue_roles",
@@ -2430,6 +2652,7 @@ __all__ = [
     "render_workspace_branch_prompt",
     "render_workspace_desk_hub_prompt",
     "resolve_awakening_reaction",
+    "resolve_sovereign_desk_selection",
     "reweight_move_probabilities",
     "sample_calibrated_move",
     "sample_peripheral_cues",

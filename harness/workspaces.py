@@ -142,6 +142,25 @@ class WorkspaceCapabilityFlags:
             parts.append("纯内省随想札记")
         return "+".join(parts)
 
+    def available_operations_toolbar(self) -> str:
+        """Render explicit concise toolbar of mounted operations for the workspace dynamic header (§3.3.1)."""
+        if self.phase_transition:
+            return f"[当前窗口可用: 直通转入 {self.phase_transition}]"
+        ops: list[str] = []
+        if self.allow_external_fetch:
+            ops.extend(["看网页与新闻", "刷社区热帖", "拧电台/本地收音机"])
+        if self.allow_vault_read:
+            ops.append("翻阅随身旧物(vault/)")
+        if self.allow_notes:
+            ops.append("随手草稿板(SCRATCHPAD.md)")
+        if self.allow_mail_send:
+            ops.append("写信寄回母港(send_home_mail)")
+        if self.allow_interactive_media:
+            ops.append("交互媒体")
+        if not ops:
+            ops.append("随手札记")
+        return f"[当前窗口可用: {', '.join(ops)} | 注: 日记 MEMORY.md 仅在睡前整理]"
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "allow_external_fetch": bool(self.allow_external_fetch),
@@ -221,10 +240,11 @@ class OpenWorkspace:
             role="assistant",
             content=f"来，看看「{self.title}」这边。",
         )
+        toolbar_line = f"\n{self.capabilities.available_operations_toolbar()}"
         note_line = f"\n上次留话：{self.last_note}" if self.last_note else ""
         a_frame = TurnMessage(
             role="user",
-            content=f"[工作区 {self.handle} · {self.title}（{self.capabilities.badge()}）] 好，这边就绪。{self.opening_framing}{note_line}",
+            content=f"[工作区 {self.handle} · {self.title}（{self.capabilities.badge()}）] 好，这边就绪。{self.opening_framing}{toolbar_line}{note_line}",
         )
         return u_enter, a_frame
 

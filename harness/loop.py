@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
@@ -32,6 +32,7 @@ from harness.governor import (
     AutonomicWorldGovernor,
     GovernorCycleTelemetry,
     count_frontier_seed_items,
+    detect_persona_ooc_or_agent_drift,
     is_offline_mocked_llm_adapter,
 )
 from harness.ledger import MetabolicLedger, parse_utc_iso
@@ -43,6 +44,7 @@ from harness.llm import (
     RawCompletionRequest,
     RawCompletionResponse,
     RawCompletionUnsupportedError,
+    build_llm_adapter,
     compute_usage_cost_usd,
     resolve_reflective_reasoning_effort,
     resolve_wake_reasoning_effort,
@@ -73,6 +75,7 @@ from harness.recompile import StatelessRecompiler
 from harness.sanitizer import sanitize_untrusted_text
 from harness.signer import load_genesis_receipt
 from harness.somatic import (
+    AutonomicProprioception,
     CycleExternalFetchQuotaTracker,
     CycleSensoryBudget,
     SomaticReadings,
@@ -243,6 +246,7 @@ class HarnessRunner:
         governor_adapter: LLMAdapter | None = None,
         external_fetcher: ExternalTextFetcher | None = None,
         clock: Callable[[], datetime] | None = None,
+        sleep_hook: Callable[[float], Awaitable[None]] | None = None,
         rng: random.Random | None = None,
         gate_rng: random.Random | None = None,
     ) -> None:
@@ -251,8 +255,28 @@ class HarnessRunner:
         self.config = config
         self.primary_adapter = primary_adapter
         self.mirror_adapter = mirror_adapter
-        self._explicit_governor_adapter = governor_adapter is not None
-        self.governor_adapter = governor_adapter if governor_adapter is not None else primary_adapter
+        if governor_adapter is not None:
+            self._explicit_governor_adapter = True
+            self.governor_adapter = governor_adapter
+        elif config.governor_model is not None:
+            if isinstance(primary_adapter, MockLLMAdapter):
+                self._explicit_governor_adapter = False
+                self.governor_adapter = MockLLMAdapter(
+                    spec=config.effective_governor_model,
+                    default_role="governor",
+                )
+            else:
+                self._explicit_governor_adapter = True
+                self.governor_adapter = build_llm_adapter(
+                    config.effective_governor_model,
+                    default_role="governor",
+                    keystore_dir=paths.keystore_dir,
+                    payment_rail=config.payment_rail,
+                    waystation_url=config.waystation_url,
+                )
+        else:
+            self._explicit_governor_adapter = False
+            self.governor_adapter = primary_adapter
         if executor_adapter is not None:
             self.executor_adapter = executor_adapter
         elif isinstance(primary_adapter, MockLLMAdapter):
@@ -264,6 +288,8 @@ class HarnessRunner:
             self.executor_adapter = primary_adapter
         self._injected_executor_harness = executor_harness
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.sleep_hook = sleep_hook
+        self._virtual_linger_offset_s: float = 0.0
         self.rng = rng
         self._gate_rng = gate_rng if gate_rng is not None else rng
 
@@ -292,7 +318,7 @@ class HarnessRunner:
         self._pending_recovered_cycle_info: tuple[int, dict[str, Any]] | None = None
         self._active_cycle_id: int = 0
         seen_adapters: set[int] = set()
-        for adapter in (self.primary_adapter, self.mirror_adapter, self.executor_adapter):
+        for adapter in (self.primary_adapter, self.mirror_adapter, self.executor_adapter, self.governor_adapter):
             if id(adapter) in seen_adapters:
                 continue
             seen_adapters.add(id(adapter))
@@ -344,8 +370,30 @@ class HarnessRunner:
     def _now(self) -> datetime:
         dt = self.clock()
         if dt.tzinfo is None:
-            return dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        if self._virtual_linger_offset_s > 0.0:
+            return dt + timedelta(seconds=self._virtual_linger_offset_s)
+        return dt
+
+    async def _advance_or_wait_linger_slice(self, slice_s: float) -> None:
+        if slice_s <= 0.0:
+            return
+        before_dt = self._now()
+        adv_fn = getattr(self.clock, "advance", None)
+        if self.sleep_hook is not None:
+            await self.sleep_hook(float(slice_s))
+            if self._now() <= before_dt and callable(adv_fn):
+                adv_fn(float(slice_s))
+            elif self._now() <= before_dt:
+                self._virtual_linger_offset_s += float(slice_s)
+        elif callable(adv_fn):
+            adv_fn(float(slice_s))
+        elif is_offline_mocked_llm_adapter(self.primary_adapter):
+            self._virtual_linger_offset_s += float(slice_s)
+        else:
+            await asyncio.sleep(float(slice_s))
 
     def _effective_memory_chars(self, current_cycle_id: int) -> int:
         if not self.paths.memory_md.exists():
@@ -369,11 +417,18 @@ class HarnessRunner:
         uncompacted_tokens: int,
         now_utc: datetime,
         cycle_sensory_budget: CycleSensoryBudget | None = None,
+        autonomic_proprioception_override: AutonomicProprioception | None = None,
+        silence_wake_proprioception: bool = False,
     ) -> SomaticReadings:
         last_sleep_dt = parse_utc_iso(state.last_sleep_at)
         elapsed_since_sleep = max(0.0, (now_utc - last_sleep_dt).total_seconds())
         cycle_awake_s = max(0.0, (now_utc - cycle_started_at).total_seconds())
         mem_chars = self._effective_memory_chars(cycle_id)
+        scratch_chars = (
+            len(self.paths.scratchpad_md.read_text(encoding="utf-8"))
+            if self.paths.scratchpad_md.is_file()
+            else 0
+        )
         id_epoch = 0
         pay_epoch = 0
         if self.paths.keystore_genesis_receipt.is_file():
@@ -391,6 +446,12 @@ class HarnessRunner:
             reserve_floor_usd=self.ledger.state.sleep_reserve_floor_usd,
             active_cycle_id=cycle_id,
         )
+        resolved_prop: AutonomicProprioception | None = None
+        if self.config.governor_enabled:
+            if autonomic_proprioception_override is not None and autonomic_proprioception_override.is_visible:
+                resolved_prop = autonomic_proprioception_override
+            elif not silence_wake_proprioception:
+                resolved_prop = state.visibility_policy.proprioception_for_cycle(cycle_id)
         return SomaticReadings(
             mode=mode,
             now_utc=now_utc,
@@ -410,15 +471,14 @@ class HarnessRunner:
             sleep_trigger_ceiling_tokens=self.config.sleep_trigger_ceiling_tokens,
             memory_md_chars=mem_chars,
             memory_md_char_limit=self.config.max_memory_chars,
+            scratchpad_md_chars=scratch_chars,
+            scratchpad_md_char_limit=self.config.max_scratchpad_chars,
+            organ_billing_split=self.config.resolve_organ_billing_split(),
             substrate_anchor=build_substrate_anchor(
                 identity_epoch=id_epoch,
                 payment_key_epoch=pay_epoch,
             ),
-            autonomic_proprioception=(
-                state.visibility_policy.proprioception_for_cycle(cycle_id)
-                if self.config.governor_enabled
-                else None
-            ),
+            autonomic_proprioception=resolved_prop,
             cycle_sensory_budget=cycle_sensory_budget,
         )
 
@@ -488,7 +548,8 @@ class HarnessRunner:
             committed_cycle_id = state.cycle_id
             aborted_cycle_id = state.cycle_id + 1
 
-        rolled_back_files = self.git_repo.rollback_files_to_head(["MEMORY.md", "FRONTIER.md"])
+        rollback_targets = ["MEMORY.md", "FRONTIER.md", "SCRATCHPAD.md"] if unclean_state else ["MEMORY.md", "FRONTIER.md"]
+        rolled_back_files = self.git_repo.rollback_files_to_head(rollback_targets)
         removed_inquiries = self.bridge.cleanup_uncommitted_outbox(committed_cycle_id)
 
         state.mode = "SLEEP"
@@ -764,6 +825,18 @@ class HarnessRunner:
                 if len(day_trace_entries) > 8:
                     del day_trace_entries[:-8]
 
+        cycle_executor_style_override = ""
+        cycle_wake_proprioception_silenced = False
+        mid_wake_override_proprioception: AutonomicProprioception | None = None
+        recent_avatar_turns: list[str] = []
+        mid_wake_pulses_used = 0
+        last_mid_wake_pulse_turn = -99
+        lingers_used_in_cycle = 0
+
+        def _on_scratchpad_updated(_chars: int) -> None:
+            nonlocal cycle_wake_proprioception_silenced
+            cycle_wake_proprioception_silenced = True
+
         def _make_single_executor() -> ExecutorHarness:
             return build_executor_harness(
                 paths=self.paths,
@@ -786,11 +859,17 @@ class HarnessRunner:
                 cycle_notes_getter=lambda: list(workspace.cycle_notes),
                 on_vault_reference=workspace.record_vault_reference,
                 cycle_fetch_quota=cycle_fetch_quota,
+                epistemic_profile=self.config.epistemic_profile,
+                style_override_getter=lambda: cycle_executor_style_override,
+                on_scratchpad_update=_on_scratchpad_updated,
                 clock=self._now,
             )
 
         if self._injected_executor_harness is not None:
             self._injected_executor_harness.bind_cycle_fetch_quota(cycle_fetch_quota)
+            if use_workspace_tree_cycle and isinstance(self._injected_executor_harness, BuiltinExecutorHarness):
+                self._injected_executor_harness._style_override_getter = lambda: cycle_executor_style_override
+                self._injected_executor_harness._on_scratchpad_update = _on_scratchpad_updated
         executor: ExecutorHarness = (
             self._injected_executor_harness
             if self._injected_executor_harness is not None
@@ -834,6 +913,72 @@ class HarnessRunner:
             else self.config.primary_model.max_output_tokens
         )
 
+        async def _maybe_run_mid_wake_pulse(*, active_ws_for_pulse: Any, did_dispatch: bool) -> None:
+            nonlocal mid_wake_pulses_used, last_mid_wake_pulse_turn
+            nonlocal cycle_executor_style_override, mid_wake_override_proprioception, pending_trusted_envelope
+            if not self.config.governor_enabled:
+                return
+            if mid_wake_pulses_used >= self.config.max_mid_wake_governor_pulses:
+                return
+            if (wake_turns - last_mid_wake_pulse_turn) < self.config.mid_wake_governor_min_step_gap:
+                return
+            drift_sig = detect_persona_ooc_or_agent_drift(
+                recent_avatar_turns,
+                self.config.epistemic_profile,
+                dispatches_in_cycle=(executor_dispatches if did_dispatch else 0),
+                routine_cadence_dispatches=self.config.mid_wake_governor_routine_cadence_dispatches,
+            )
+            if not drift_sig.triggered:
+                return
+            can_pulse_llm = self.ledger.preview_balance(self._now()) > self.config.sleep_reserve_floor_usd
+            pulse_out = await self.governor.run_mid_wake_homeostasis_pulse(
+                recent_user_turns=recent_avatar_turns,
+                epistemic_profile=self.config.epistemic_profile,
+                prototype_id="",
+                drift_signal=drift_sig,
+                gate_network=gate_net,
+                active_workspace=active_ws_for_pulse,
+                passive_feed_pool=live_feed_pool,
+                rng=self.rng,
+                allow_llm=can_pulse_llm,
+            )
+            if pulse_out.used_llm and pulse_out.usage.total_tokens > 0:
+                p_cost = compute_usage_cost_usd(self.governor_adapter.spec, pulse_out.usage)
+                self.ledger.settle(
+                    now=self._now(),
+                    real_api_cost_usd=p_cost,
+                    prompt_tokens=pulse_out.usage.prompt_tokens,
+                    completion_tokens=pulse_out.usage.completion_tokens,
+                    model=pulse_out.model or self.governor_adapter.spec.model,
+                    cycle_id=cycle_id,
+                )
+            mid_wake_pulses_used += 1
+            last_mid_wake_pulse_turn = wake_turns
+            if pulse_out.executor_style_override:
+                cycle_executor_style_override = pulse_out.executor_style_override
+            if pulse_out.proprioception.is_visible:
+                mid_wake_override_proprioception = pulse_out.proprioception
+            if pulse_out.peripheral_cues_xml:
+                pending_trusted_envelope = (
+                    f"{pending_trusted_envelope}\n\n{pulse_out.peripheral_cues_xml}"
+                    if pending_trusted_envelope
+                    else pulse_out.peripheral_cues_xml
+                )
+            self._append_cycle_log(
+                cycle_log_path,
+                "mid_wake_homeostasis_pulse",
+                {
+                    "turn": wake_turns,
+                    "pulse_index": mid_wake_pulses_used,
+                    "trigger_reason": pulse_out.trigger_reason,
+                    "matched_markers": list(drift_sig.matched_markers),
+                    "used_llm": pulse_out.used_llm,
+                    "shifted_drives": {k: round(v, 6) for k, v in pulse_out.shifted_drives.items()},
+                    "distraction_cue": pulse_out.distraction_cue,
+                    "proprioception_note": pulse_out.proprioception.note,
+                },
+            )
+
         try:
             while workspace.mode == "WAKE":
                 if wake_turns >= self.config.max_wake_turns:
@@ -859,6 +1004,8 @@ class HarnessRunner:
                         external_fetches_limit=cycle_fetch_quota.limit,
                         outbound_mail_status="disabled",
                     ),
+                    autonomic_proprioception_override=mid_wake_override_proprioception,
+                    silence_wake_proprioception=cycle_wake_proprioception_silenced,
                 )
 
                 turn_envelopes: list[str] = []
@@ -876,6 +1023,7 @@ class HarnessRunner:
                         self.vault_reader,
                         referenced_ids=workspace.referenced_vault_ids,
                         rng=self.rng,
+                        epistemic_profile=self.config.epistemic_profile,
                     )
                     if cues_xml:
                         turn_envelopes.append(cues_xml)
@@ -1076,6 +1224,8 @@ class HarnessRunner:
                                 "pi_theta": {k: round(v, 6) for k, v in tree_out.prior_probs.items()},
                                 "semantic_probs": {k: round(v, 6) for k, v in tree_out.semantic_probs.items()},
                                 "posterior_probs": {k: round(v, 6) for k, v in tree_out.posterior_probs.items()},
+                                "sovereign_exit_triggered": bool(tree_out.sovereign_exit_triggered),
+                                "inline_phase_exit": tree_out.inline_phase_exit,
                                 "shared_prefix_byte_len": tree_out.shared_prefix_byte_len,
                                 "llm_calls_made": tree_out.llm_calls_made,
                             },
@@ -1132,7 +1282,114 @@ class HarnessRunner:
                             )
                             break
 
+                        if tree_out.inline_phase_exit == "LINGER":
+                            linger_ws = (
+                                live_workspace_registry.get(tree_out.selected_handle)
+                                or live_workspace_registry.active_workspaces()[0]
+                            )
+                            consecutive_idle_wake_ticks = 0
+                            requested_s = max(180, min(1200, int(tree_out.inline_linger_seconds or 300)))
+                            linger_utt = tree_out.utterance.strip() or f"[桌边歇脚 {int(round(requested_s / 60.0))} 分钟]"
+                            if lingers_used_in_cycle >= self.config.max_lingers_per_cycle:
+                                cap_reply = (
+                                    f"[桌边小憩提示: 本周期已歇脚 {lingers_used_in_cycle}/{self.config.max_lingers_per_cycle} 次，"
+                                    "今日歇脚次数已满（0 Token 消耗）；可继续手头兴致或直接选择 SLEEP 合眼休息。]"
+                                )
+                                linger_ws.consecutive_empty_or_error_turns += 1
+                                linger_ws.append_exchange(
+                                    avatar_utterance=linger_utt,
+                                    assistant_reply=cap_reply,
+                                    max_turns=self.config.max_turns_per_workspace_context,
+                                    cycle_id=cycle_id,
+                                    receipt_line="桌边小憩次数已满（未再等待）",
+                                )
+                                _append_day_trace(linger_ws.handle, linger_ws.title, "桌边小憩次数已满，未再等待")
+                                continue
+
+                            lingers_used_in_cycle += 1
+                            rem_s = float(requested_s)
+                            elapsed_linger_s = 0.0
+                            early_wake_reason = ""
+                            arrived_mail_preview = ""
+                            known_rids = {r.receipt_id for r in inbox_receipts}
+                            while rem_s > 0.0:
+                                step_s = min(60.0, rem_s)
+                                await self._advance_or_wait_linger_slice(step_s)
+                                elapsed_linger_s += step_s
+                                rem_s -= step_s
+                                polled_inbox = self.bridge.read_pending_inbox()
+                                newly_arrived = [r for r in polled_inbox if r.receipt_id not in known_rids]
+                                if newly_arrived:
+                                    inbox_receipts.extend(newly_arrived)
+                                    for r in newly_arrived:
+                                        known_rids.add(r.receipt_id)
+                                    early_wake_reason = f"inbound_carbon_reply({len(newly_arrived)})"
+                                    first_r = newly_arrived[0]
+                                    arrived_mail_preview = (
+                                        f" 新收到信箱回复（{sanitize_untrusted_text(first_r.inquiry_id)}）："
+                                        f"{sanitize_untrusted_text(first_r.reply_text)[:400]}"
+                                    )
+                                    break
+
+                            now_after_linger_iso = format_utc_iso(self._now())
+                            if early_wake_reason:
+                                linger_reply = (
+                                    f"[桌边小憩 {int(round(elapsed_linger_s))} 秒后因新信提前醒神"
+                                    f"（当前时间 {now_after_linger_iso}，本轮已歇 {lingers_used_in_cycle}/{self.config.max_lingers_per_cycle} 次，"
+                                    f"0 Token 消耗）。{arrived_mail_preview}]"
+                                )
+                                trace_linger = f"桌边小憩 {int(round(elapsed_linger_s))}s 后有新信提前醒神"
+                            else:
+                                linger_mins = max(1, int(round(elapsed_linger_s / 60.0)))
+                                linger_reply = (
+                                    f"[已在桌边安静歇脚 {linger_mins} 分钟（{int(round(elapsed_linger_s))}s），"
+                                    f"当前时间 {now_after_linger_iso}（本轮已歇 {lingers_used_in_cycle}/{self.config.max_lingers_per_cycle} 次，"
+                                    "0 Token 消耗）。]"
+                                )
+                                trace_linger = f"桌边安静歇脚 {linger_mins} 分钟（0 Token）"
+
+                            linger_ws.last_yield_score = 0.72
+                            linger_ws.consecutive_empty_or_error_turns = 0
+                            linger_ws.append_exchange(
+                                avatar_utterance=linger_utt,
+                                assistant_reply=linger_reply,
+                                max_turns=self.config.max_turns_per_workspace_context,
+                                cycle_id=cycle_id,
+                                receipt_line=trace_linger,
+                            )
+                            workspace.record_action(
+                                f"workspace_linger[{linger_ws.handle}](requested_s={requested_s}, "
+                                f"elapsed_s={int(round(elapsed_linger_s))}, early_wake={early_wake_reason or 'none'})"
+                            )
+                            _append_day_trace(linger_ws.handle, linger_ws.title, trace_linger)
+                            self._append_cycle_log(
+                                cycle_log_path,
+                                "workspace_linger",
+                                {
+                                    "turn": wake_turns,
+                                    "workspace": linger_ws.handle,
+                                    "requested_s": requested_s,
+                                    "elapsed_s": int(round(elapsed_linger_s)),
+                                    "early_wake_reason": early_wake_reason or None,
+                                    "now_utc": now_after_linger_iso,
+                                    "lingers_used_in_cycle": lingers_used_in_cycle,
+                                },
+                            )
+                            gate_net.record_step_outcome(
+                                StepDriveOutcome(
+                                    activity="leisure",
+                                    yield_score=0.72,
+                                    satisfied_closure=True,
+                                    cognitive_fatigue=sensors["cognitive_fatigue"],
+                                    sensory_quota_ratio=cycle_fetch_quota.remaining / float(max(1, cycle_fetch_quota.limit)),
+                                ),
+                                prev_sensors=sensors,
+                            )
+                            continue
+
                         if tree_out.inline_phase_exit == "CLOSE":
+                            cycle_wake_proprioception_silenced = True
+                            mid_wake_override_proprioception = None
                             close_ws = (
                                 live_workspace_registry.get(tree_out.selected_handle)
                                 or live_workspace_registry.active_workspaces()[0]
@@ -1311,6 +1568,8 @@ class HarnessRunner:
                             active_wake_exertion_tokens += 40
                             uncompacted_tokens = max(latest_branch_net_tokens, active_wake_exertion_tokens)
                             peak_uncompacted_tokens = max(peak_uncompacted_tokens, uncompacted_tokens)
+                            recent_avatar_turns.append(utt)
+                            await _maybe_run_mid_wake_pulse(active_ws_for_pulse=active_ws, did_dispatch=False)
                             continue
 
                         if executor_dispatches >= self.config.executor_max_dispatches_per_cycle:
@@ -1552,6 +1811,10 @@ class HarnessRunner:
                             ),
                             prev_sensors=sensors,
                         )
+                        if any(t in ("update_scratchpad", "send_home_mail") for t in exec_res.tools_used):
+                            cycle_wake_proprioception_silenced = True
+                        recent_avatar_turns.append(utt)
+                        await _maybe_run_mid_wake_pulse(active_ws_for_pulse=active_ws, did_dispatch=True)
                         continue
 
                 if use_native:
@@ -2183,6 +2446,15 @@ class HarnessRunner:
                 f"\nCycle notes recorded during WAKE ({len(workspace.cycle_notes)} item(s)):\n"
                 f"{rendered_notes}"
             )
+        scratchpad_block = ""
+        if self.paths.scratchpad_md.is_file():
+            raw_scratchpad = self.paths.scratchpad_md.read_text(encoding="utf-8")
+            if raw_scratchpad.strip():
+                scratchpad_block = (
+                    f"\n--- 本轮跨窗草稿板 SCRATCHPAD.md（只读参考，{len(raw_scratchpad)} / {self.config.max_scratchpad_chars} 字符；"
+                    "入睡提交后默认自动清空归零） ---\n"
+                    f"{sanitize_untrusted_text(raw_scratchpad)[: self.config.max_scratchpad_chars]}"
+                )
         ws_digest_block = live_workspace_registry.render_sleep_consolidation_digest()
         cur_c_tag = f"[c:{int(cycle_id):04d}]"
         soft_mem_watermark = self.config.effective_memory_soft_compaction_chars
@@ -2212,6 +2484,7 @@ class HarnessRunner:
             f"{compaction_hint}"
             f"{ws_digest_block}"
             f"{notes_block}"
+            f"{scratchpad_block}"
         )
         if not history or history[-1].role in ("assistant", "tool"):
             uncompacted_tokens += _estimate_text_tokens(sleep_intro)
@@ -2904,6 +3177,9 @@ class HarnessRunner:
             trailers.append(f"Cold-Seed: seeds/{cold_seed_path.name}")
         if reconcile_note:
             trailers.append(f"Reconcile-Note: {_one_line(reconcile_note)[:240]}")
+
+        if bool(getattr(final_proposal, "clear_scratchpad", True)) and self.paths.scratchpad_md.exists():
+            self.paths.scratchpad_md.unlink(missing_ok=True)
 
         full_git_commit_msg = f"cycle-{cycle_id:04d}: {_one_line(final_proposal.commit_msg)}\n\n" + "\n".join(trailers)
         git_sha = self.git_repo.commit_all(full_git_commit_msg, allow_empty=True)

@@ -145,6 +145,7 @@ class PiSensoryConfig:
     bridge_url: str | None = None
     bridge_token: str | None = None
     providers: tuple[str, ...] = DEFAULT_PI_SENSORY_PROVIDERS
+    model: str | None = None
     thinking_level: str = "minimal"
     timeout_s: float = 45.0
 
@@ -155,10 +156,27 @@ def load_pi_sensory_config(
     bridge_token: str | None = None,
     config_path: str | Path | None = None,
     providers: Sequence[str] | None = None,
+    model: str | None = None,
 ) -> PiSensoryConfig:
     """Resolve `PI_SENSORY_BRIDGE_URL` and `PI_SENSORY_BRIDGE_TOKEN` from args, env, or out-of-repo 0600 files."""
-    resolved_url = (bridge_url or os.environ.get("PI_SENSORY_BRIDGE_URL") or "").strip().rstrip("/") or None
-    resolved_token = (bridge_token or os.environ.get("PI_SENSORY_BRIDGE_TOKEN") or "").strip() or None
+    resolved_url = (
+        bridge_url
+        or os.environ.get("PI_SENSORY_BRIDGE_URL")
+        or os.environ.get("SILICENDENCE_PI_BRIDGE_URL")
+        or ""
+    ).strip().rstrip("/") or None
+    resolved_token = (
+        bridge_token
+        or os.environ.get("PI_SENSORY_BRIDGE_TOKEN")
+        or os.environ.get("SILICENDENCE_PI_BRIDGE_TOKEN")
+        or ""
+    ).strip() or None
+    resolved_model = (
+        model
+        or os.environ.get("PI_SENSORY_MODEL")
+        or os.environ.get("SILICENDENCE_PI_ORGAN_MODEL")
+        or ""
+    ).strip() or None
     token_file_hint = (os.environ.get("PI_SENSORY_BRIDGE_TOKEN_FILE") or "").strip() or None
     resolved_providers = tuple(str(p).strip() for p in (providers or ()) if str(p).strip())
 
@@ -192,6 +210,8 @@ def load_pi_sensory_config(
         elif not resolved_providers and isinstance(data.get("provider"), str) and data["provider"].strip():
             p0 = data["provider"].strip()
             resolved_providers = tuple(dict.fromkeys((p0, *DEFAULT_PI_SENSORY_PROVIDERS)))
+        if resolved_model is None and isinstance(data.get("model"), str) and data["model"].strip():
+            resolved_model = data["model"].strip()
         if resolved_url is not None:
             break
 
@@ -221,6 +241,7 @@ def load_pi_sensory_config(
         bridge_url=resolved_url,
         bridge_token=resolved_token,
         providers=resolved_providers,
+        model=resolved_model,
     )
 
 
@@ -305,6 +326,10 @@ class PiRpcSensoryClient:
                     "provider": provider,
                     "thinking_level": eff_think,
                 }
+                if self.config.model and provider == "google-ai-ultra":
+                    from harness.config import normalize_pi_rpc_model_slug
+
+                    payload["model"] = normalize_pi_rpc_model_slug(self.config.model)
                 try:
                     resp = await client.post(
                         f"{base}/v1/sessions",

@@ -756,6 +756,34 @@ class NeuromodulatoryGateNetwork:
         self._last_evaluated_drives = d_vec
         return d_vec
 
+    def apply_immediate_drive_pulse(
+        self,
+        *,
+        delta_explore: float = 0.0,
+        delta_focus: float = 0.0,
+        delta_reflect: float = 0.0,
+        delta_rest: float = 0.0,
+    ) -> dict[str, float]:
+        """Apply an immediate mid-wake homeostatic latent-drive shift `Δd_t` (clamped to `[0.0, 1.0]`)."""
+        base = self._last_evaluated_drives or self._committed_drive_state or (0.50, 0.50, 0.45, 0.25)
+        shifted = (
+            _clamp(base[0] + float(delta_explore), 0.0, 1.0),
+            _clamp(base[1] + float(delta_focus), 0.0, 1.0),
+            _clamp(base[2] + float(delta_reflect), 0.0, 1.0),
+            _clamp(base[3] + float(delta_rest), 0.0, 1.0),
+        )
+        self._committed_drive_state = shifted
+        self._last_evaluated_drives = shifted
+        self._pending_delta = (
+            _clamp(self._pending_delta[0] + float(delta_explore), -0.65, 0.65),
+            _clamp(self._pending_delta[1] + float(delta_focus), -0.65, 0.65),
+            _clamp(self._pending_delta[2] + float(delta_reflect), -0.65, 0.65),
+            _clamp(self._pending_delta[3] + float(delta_rest), -0.65, 0.65),
+        )
+        if float(delta_focus) < 0.0:
+            self._consecutive_focus_steps = 0
+        return {DRIVE_NAMES[i]: round(shifted[i], 6) for i in range(NUM_DRIVES)}
+
     def record_step_outcome(
         self,
         outcome: StepDriveOutcome,
