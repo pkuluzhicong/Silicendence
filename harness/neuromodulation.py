@@ -718,6 +718,7 @@ class NeuromodulatoryGateNetwork:
         self._pending_delta: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
         self._consecutive_focus_steps: int = 0
         self._consecutive_wall_hits: int = 0
+        self._consecutive_low_yield_steps: int = 0
 
     @property
     def current_drive_state(self) -> tuple[float, float, float, float] | None:
@@ -730,6 +731,7 @@ class NeuromodulatoryGateNetwork:
         self._pending_delta = (0.0, 0.0, 0.0, 0.0)
         self._consecutive_focus_steps = 0
         self._consecutive_wall_hits = 0
+        self._consecutive_low_yield_steps = 0
 
     def compute_instantaneous_drives(self, sensors: SomaticSensorVector) -> tuple[float, float, float, float]:
         """Stateless instantaneous projection `sigma(U phi(s_t) + b_d)`."""
@@ -789,8 +791,17 @@ class NeuromodulatoryGateNetwork:
         outcome: StepDriveOutcome,
         *,
         prev_sensors: SomaticSensorVector | None = None,
+        experiential_yield_norm: float | None = None,
+        thread_concluded_prob: float | None = None,
     ) -> tuple[float, float, float, float]:
-        """Commit `d_{t-1}` from the completed step and queue `Delta d(outcome_{t-1})` for turn `t`."""
+        """Commit `d_{t-1}` from the completed step and queue `Delta d(outcome_{t-1})` for turn `t`.
+
+        When `Gemini Decision 2` provides `experiential_yield_norm` (`0..1`, mapping rubric `0..4`) and/or
+        `thread_concluded_prob` (`0..1`), replaces crude string-length heuristics with calibrated semantic harvest:
+        - Consecutive `yield <= 1` (`experiential_yield_norm <= 0.25`) compounds habituation / novelty-hunger & fatigue;
+        - High harvest `yield >= 3` (`experiential_yield_norm >= 0.75`) replenishes exploratory & reflective satisfaction;
+        - `thread_concluded_prob >= 0.75` naturally elevates wrap-up / window-switch tendency.
+        """
         if self._last_evaluated_drives is not None:
             self._committed_drive_state = self._last_evaluated_drives
         elif self._committed_drive_state is None:
@@ -799,20 +810,85 @@ class NeuromodulatoryGateNetwork:
             else:
                 self._committed_drive_state = (0.50, 0.50, 0.35, 0.20)
 
-        if outcome.hit_hard_wall:
+        eff_outcome = outcome
+        if experiential_yield_norm is not None or thread_concluded_prob is not None:
+            norm_y = (
+                _clamp(float(experiential_yield_norm), 0.0, 1.0)
+                if experiential_yield_norm is not None
+                else float(outcome.yield_score)
+            )
+            concluded = (
+                float(thread_concluded_prob) >= 0.75
+                if thread_concluded_prob is not None
+                else bool(outcome.satisfied_closure)
+            )
+            eff_outcome = StepDriveOutcome(
+                activity=outcome.activity,
+                yield_score=norm_y,
+                satisfied_closure=bool(outcome.satisfied_closure or (concluded and norm_y >= 0.50)),
+                hit_hard_wall=bool(outcome.hit_hard_wall or (experiential_yield_norm is not None and norm_y <= 0.05)),
+                high_load_focus=outcome.high_load_focus,
+                cognitive_fatigue=outcome.cognitive_fatigue,
+                sensory_quota_ratio=outcome.sensory_quota_ratio,
+                sensory_surprise=outcome.sensory_surprise,
+                sensory_resolution=outcome.sensory_resolution,
+                sensory_regime=outcome.sensory_regime,
+            )
+
+        if eff_outcome.hit_hard_wall:
             self._consecutive_wall_hits += 1
         else:
             self._consecutive_wall_hits = 0
 
-        if outcome.high_load_focus and not outcome.hit_hard_wall:
+        if eff_outcome.high_load_focus and not eff_outcome.hit_hard_wall:
             self._consecutive_focus_steps += 1
         else:
             self._consecutive_focus_steps = 0
 
-        self._pending_delta = compute_drive_outcome_impulse(
-            outcome,
+        de, df, dref, dr = compute_drive_outcome_impulse(
+            eff_outcome,
             consecutive_focus_steps=self._consecutive_focus_steps,
             consecutive_wall_hits=self._consecutive_wall_hits,
+        )
+
+        if experiential_yield_norm is not None:
+            ny = _clamp(float(experiential_yield_norm), 0.0, 1.0)
+            fatigue = _clamp(float(eff_outcome.cognitive_fatigue), 0.0, 1.0)
+            if ny <= 0.25:
+                self._consecutive_low_yield_steps += 1
+                streak = min(3, self._consecutive_low_yield_steps)
+                # Habituation / table-switch impulse (`novelty_hunger` when fresh, rising fatigue/rest when tired)
+                df -= 0.12 + 0.06 * streak
+                if fatigue < 0.55:
+                    de += 0.12 + 0.05 * streak
+                    dr += 0.05 * streak
+                else:
+                    de -= 0.05 * streak
+                    dr += 0.10 + 0.06 * streak
+            elif ny >= 0.75:
+                self._consecutive_low_yield_steps = 0
+                richness = (ny - 0.50) * 2.0  # 0.5 .. 1.0
+                de += 0.10 * richness if fatigue < 0.55 else -0.04 * richness
+                df += 0.06 * richness
+                dref += 0.10 * richness
+                dr -= 0.06 * richness if fatigue < 0.45 else -0.04 * richness
+            else:
+                self._consecutive_low_yield_steps = 0
+
+        if thread_concluded_prob is not None and float(thread_concluded_prob) >= 0.75:
+            c_strength = _clamp((float(thread_concluded_prob) - 0.50) * 2.0, 0.5, 1.0)
+            df -= 0.16 * c_strength
+            dref += 0.08 * c_strength
+            if float(eff_outcome.cognitive_fatigue) < 0.45:
+                de += 0.08 * c_strength
+            else:
+                dr += 0.12 * c_strength
+
+        self._pending_delta = (
+            _clamp(de, -0.65, 0.65),
+            _clamp(df, -0.65, 0.65),
+            _clamp(dref, -0.65, 0.65),
+            _clamp(dr, -0.65, 0.65),
         )
         return self._pending_delta
 

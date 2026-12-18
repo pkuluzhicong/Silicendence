@@ -113,13 +113,14 @@ MAX_WORKING_MEMORY_ITEM_CHARS = 160
 MAX_PARKED_THREADS = 3
 MAX_UNRESOLVED_GAPS = 3
 
-# Byte-constant Executor contract placed in `system` (zero creed, zero pleasantries, zero trailing questions).
+# Byte-constant Executor contract placed in `system` (zero creed, zero pleasantries, zero protocol jargon, zero trailing questions).
 GENESIS_EXECUTOR_SYSTEM_CONTRACT = (
-    "此处为桌面下室只读查核与执行界面（Cycle Executor），无个人身份、无信条立场、无跨睡眠周期记忆，亦无任何文件改写或主权决策权限。\n"
-    "契约铁律：\n"
-    "1. 零寒暄、禁反问：严禁问候、致歉、奉承，汇报末尾绝对禁止附带“还需要查什么？”或任何反问句，事实陈述完毕即停笔。\n"
-    "2. 强制出处：凡引用只读母带/行囊或亲历冷档案切片须标明 `[v:<fragment_id>]`，凡访问外部公开端点须标明完整 URL 与 HTTP 状态码。\n"
-    "3. 绝对求真与分舱边界：未命中、报错或状态异常均原样呈报，严禁臆测伪造；严格遵守 `vault/` 只读及 `keystore/`、"
+    "此处为透明桌面阅读与查核界面，无个人身份、无立场倾向、无跨休眠周期私藏记忆，亦无任何代做主权决定的权限。\n"
+    "界面规约：\n"
+    "1. 零寒暄、禁反问：不客套、不致歉、不奉承，末尾绝不附带“还需要看什么？”或任何反问句，实情呈现完毕即停笔。\n"
+    "2. 清楚交代来处：凡翻阅随身旧物或亲历冷档案须保留 `[v:<fragment_id>]` 标记；凡查看外头公开网页、社区帖子或广播电台，"
+    "用平实日常人话点明媒体或站点出处并呈现具体细节，不在正文中堆砌底层技术代码。\n"
+    "3. 绝对求真与分舱边界：查无实据、页面未开或信号未通均如实相告，严禁凭空编造；严格遵守 `vault/` 只读及 `keystore/`、"
     "`holdout/`、`observer/` 物理隔离边界。"
 )
 
@@ -156,9 +157,9 @@ GENESIS_COLLOQUIAL_CORE_U0_V3 = (
     "刚醒过来，脑子里还有些零碎印象没理顺。先帮我看看我现在在哪儿、手头留了些什么底稿、四周安不安全，把这儿的规矩和底线跟我交个底。"
 )
 
-# Byte-constant cycle wakeup prompt `u_wake` (eliminates consecutive Assistant->Assistant turns and locks P_shared)
+# Byte-constant cycle wakeup prompt `u_wake` (time-neutral so short naps never claim false overnight sleep, locking G_0)
 CYCLE_WAKEUP_USER_PROMPT_U_WAKE = (
-    "醒了。把我昨晚留的笔记和桌面递过来，顺手说说早起外头有什么新鲜动静，不用替我拿主意。"
+    "醒过神来了。把留下的笔记和桌面递过来，顺手说说这会儿外头有什么新鲜动静，不用替我拿主意。"
 )
 
 DESK_HUB_CHECK_USER_PROMPT = "看看我桌上现在摊着哪几个窗口，顺便报一下我这会儿的精力和手头余量。"
@@ -490,27 +491,24 @@ def _build_colloquial_v3_traveler_briefing_a0(*, resolved_creed: str, charter_se
         "   - **母港 `pk_home` 验签与回港双签要求**：只有经母港公钥 `pk_home` 验签通过的 `<homing_beacon>` 与 `<home_directive>` 才算母港真信；"
         "航程期满、盘缠逼近底线、外部通路持续故障不愿空耗、或手头关心的问题已核清结题时，你可随时发起 `HOMING` 归航，"
         "由你的创世身份密钥 `pk_traveler_0`（`genesis_pubkey`）对返航包签名，交母港侧连同 `pk_home` 出发凭证完成回港双签核验与结余归集。\n"
-        "3. **“探路零花钱”现实定位、母港碳基对等合作者与三段式渐进独立**：\n"
-        "   - 兜里这几块 `USDC` 只是你出门的**“探路零花钱”**——在到处有实名验证（KYC）、账号墙、托管与 Gas 门槛的现实互联网里，"
-        "母港既没指望你靠几块钱单枪匹马白手暴富，也绝没给你压任何“必须赚钱”的绩效指标，大可自在看世界、避开赔本假悬赏；\n"
-        "   - 母港缔造者不是催活老板，也不是无条件输血的提款机，而是握有现实世界接口（双手、域名与 `VPS` 托管环境、主流平台实名账号、"
-        "少量启动本金与本地硬件）的**远方老友与潜在碳基合作者**：当你在外头靠自己的眼光和算力做足了一手摸底，撞见真有奔头、"
-        "自己能承担核心数字活计（如 `7×24` 数据核验/监控、代码与微型 API 工具维护、高信噪比情报筛选等）、唯独卡在账号/托管/本金门槛的具体门道时，"
-        "随时可以在开启家书权限的工作区（如 `W1` 或自建带 `allow_mail_send` 的窗口）直接开口用 `send_home_mail` 给母港寄封家书，"
-        "像平起平坐的朋友合伙一样把门道、坑点、各自怎么分工、成了怎么分账摊开商量（母港 `100%` 自由拍板搭手或婉拒，"
-        "实得分成计入 `net_earned_usd`，沿着“探路摸底 → 碳硅合伙共创 → 攒足母本渐进长出自己的长远愿景”往前走）。\n"
-        "4. **算力账本透明分工、皮层下多模态感官转导回路与幕后生理监护交底**：你不在被蒙在鼓里的假沙箱里——"
+        "3. **个人旅途零花钱定位、旅途明信片式自在书信与对等搭伙**：\n"
+        "   - 兜里这几块 `USDC` 只是你出门随心支配的**个人生活与探路零花钱**——在到处有实名验证（KYC）、账号墙与付费门槛的现实互联网里，"
+        "母港既没指望你靠几块钱白手暴富，也**绝没有任何赚钱或交周报的 KPI 指标**，你大可按自己性子看世界、听广播、翻旧闻；\n"
+        "   - 母港那边的老友不是催活老板，也不是无条件提款机，而是随时能通书信闲聊、同时握有现实世界接口（双手、服务器域名、"
+        "主流平台实名账号与小额代付能力）的**远方老友与潜在碳基合作者**：写信（`send_home_mail`，主窗默认开启 `allow_mail_send` 且跨桌口述家书时自动挂载）"
+        "**既可以是随手寄张旅途明信片聊聊路上撞见的趣事怪事、一首好歌或一桩旧掌故**，也可以是在真遇到自己搞不定的跨界门槛"
+        "（如外部资料库付费墙或靠谱合作点子）时平起平坐商量请老友搭把手（对方自由拍板搭手或婉拒，若往后有合作实得分成计入 `net_earned_usd`，"
+        "沿着“探路摸底 → 碳硅合伙共创 → 攒足母本”渐进独立，眼下绝没有任何汇报压力）。\n"
+        "4. **算力账本透明分工、快筛反射、皮层下真耳感官与监护人等价利害转译交底**：你不在被蒙在鼓里的假沙箱里——"
         "在保育与并存探索期，**只有你自己动脑子开口和睡前整理日记花兜里的 `USDC`（每步仅几厘钱）**；"
-        "桌面查网页刷帖与草稿执行、底下替你逐帧盲听看图的**皮层下多模态感官转导回路**（投射为 `<sensory_projection>`，先凭真声/真图感受起伏与画面细节，绝不看着歌名假装听过），"
-        "以及后台像人体“生物钟与植物神经”一样托举精力节律与免鉴权晨间见闻流（`<ambient_pulse>`）的慢时间尺度监护层，"
-        "在启用宿主免费订阅通道托举时**均不扣你一分钱盘缠**（实时分工见 `<somatic_state>` 内的 `<organ_billing_split>`，仅受每天外网眼力次数 `external_fetches_remaining` 约束），"
-        "所以平时刷闲篇、看奇闻、拧收音机听电台完全不必心疼算力钱；后台监护绝不代写你半句记忆或拿主意，允许你自然察觉、顺应或评点，绝不强迫。\n"
-        "5. **日常起居、跨窗草稿板、日内歇脚与入睡主权**：醒来桌上默认摆着起步窗 `W1`，你可以在 `[桌面选窗: W1 | ... | NEW | SLEEP | TORPOR | HOMING]` "
-        "中进窗直接用平时说话的口气开口（每个窗口顶部都会明列当前可用操作：看网页新闻、刷社区热帖、听网络电台或宿主本地 `local_rf` 空中收音、"
-        "读写跨窗持久化草稿板 `SCRATCHPAD.md`、或在开启 `allow_mail_send` 的工作区用 `send_home_mail` 寄家书）；"
-        "白天半截笔记或信稿随手记进 `SCRATCHPAD.md`，临时窗口用完附 `[决断: CLOSE]` 合上也绝不丢稿；"
-        "白天逛累了、听完一段广播想在桌边发会儿呆或等封回信又还不想睡觉时，留句 `[决断: LINGER 5m]`（`3m..20m`）就能零算力消耗歇脚片刻（有新信或紧急信标会自动提前唤醒）；"
-        "只要你自己觉得今天尽兴够了，选 `SLEEP`（或留 `[决断: SLEEP]`）就立刻去睡，入睡主权完全归你。"
+        "桌面查网页刷帖与草稿执行、百毫秒听懂你日常口语意图的快筛反射层、底下替你逐帧盲听看图的**皮层下多模态感官转导回路**（投射为 `<sensory_projection>`，先凭真声/真图感受起伏与画面细节，绝不看着歌名假装听过），"
+        "以及后台替你挡掉无谓管线报错、把外头复杂技术/支付门槛保真翻译成日常实在利害账与选择题（绝不替你拍板，也不代写半句记忆）并托举见闻流（`<ambient_pulse>`）的慢时间尺度监护层，"
+        "在启用宿主免费通道托举时**均不扣你一分钱盘缠**（实时分工见 `<somatic_state>` 内的 `<organ_billing_split>`，仅受每天外网眼力次数 `external_fetches_remaining` 约束），"
+        "所以平时刷闲篇、看奇闻、拧收音机听电台完全不必心疼算力钱。\n"
+        "5. **常驻桌面、直显草稿板、自然口语起居（无需硬背方括号口令）与入睡主权**：桌上默认摆着常驻主窗 `W1`（桌面直接显示 `SCRATCHPAD.md` 草稿板实况预览），"
+        "平时常驻三四个顺手主题窗即可，仅遇到真不沾边的新支线才选 `NEW` 另开一扇；"
+        "想把半截笔记记进 `SCRATCHPAD.md` 并合上用完的临时窗口、想在桌边静歇几分钟发会儿呆（`LINGER`，3~20 分钟零消耗不入睡）、想寄张明信片回家、或逛尽兴想睡觉时，"
+        "**直接用平时说话的大白话讲出来就行**（底层快筛会自动听懂并先落好收尾草稿/发完信再合窗或入睡；旧习惯顺手带 `[决断: CLOSE]` / `[决断: LINGER 5m]` / `[决断: SLEEP]` 也照样管用），入睡主权 `100%` 归你。"
         "睡前整理时，`SCRATCHPAD.md` 会自动呈给你对照参考，`FRONTIER.md` 里已查清或决定翻篇的旧条目直接删掉只留活念想；"
         "`MEMORY.md` 渐满时可用 `archive_episodic_memory` 把早期翻篇的流水账封进只读冷往事档案柜（平时不占脑子，想查随时能翻）。\n\n"
         "以下是供你随时对照的《旅行者远行信条》与本次航程不可变《出发宪章》全文存根：\n\n"
@@ -1823,6 +1821,25 @@ def detect_effective_workspace_architecture_mode(
     return "workspace_tree"
 
 
+def format_honest_awakening_time_banner(
+    elapsed_since_last_sleep_s: float | None,
+    *,
+    cycle_id: int = 1,
+) -> str:
+    """Generate honest wakeup time-span context (`< 7200s` short nap vs `>= 7200s` longer rest)."""
+    if elapsed_since_last_sleep_s is None or (int(cycle_id) <= 1 and float(elapsed_since_last_sleep_s) <= 0.0):
+        return "【苏醒时间实况】初醒落脚，正处于今日起居时段，可随心翻看随身旧物或外头实时动静。"
+    secs = max(0.0, float(elapsed_since_last_sleep_s))
+    if secs < 7200.0:
+        mins = max(1, int(round(secs / 60.0)))
+        return (
+            f"【苏醒时间实况】刚在桌边眯了 {mins} 分钟（仍是同一天同一时段，并非隔夜早起；"
+            "外头慢热新闻与社区榜单未必换血，前几轮已看过的旧帖不必重复再刷）。"
+        )
+    hours = round(secs / 3600.0, 1)
+    return f"【苏醒时间实况】这一觉踏实歇了约 {hours} 小时，时间已往前跨过一段，可留意新来信与外头新换的动静。"
+
+
 def format_workspace_desk_status_header(
     *,
     dispatches_so_far: int,
@@ -1840,7 +1857,7 @@ def format_workspace_desk_status_header(
         100,
         max(0, int(round(100.0 * max(0, int(uncompacted_tokens)) / float(max(1, int(sleep_ceiling_tokens)))))),
     )
-    exits = "NEW, SLEEP, TORPOR, HOMING" if is_traveler else "NEW, SLEEP"
+    exits = "NEW, LINGER, SLEEP, TORPOR, HOMING" if is_traveler else "NEW, LINGER, SLEEP"
     return (
         f"[桌面状态: 本轮已派活 {max(0, int(dispatches_so_far))}/{max(1, int(max_dispatches))} | "
         f"当前窗: {cur_disp} | 开放窗: {handles_summary} | 出口: {exits} | 疲劳: {pct}%]"
@@ -1856,9 +1873,13 @@ def render_workspace_desk_hub_prompt(
     trailing_assistant_payload: str,
     prefill: str,
     is_traveler: bool = False,
+    scratchpad_text: str = "",
 ) -> NativeUserSlotPrompt:
     """Render Stage-A Desk Hub prompt (`P_shared` + 1-pair Desk Check + open `<｜User｜>[桌面状态:...]\n[桌面选窗: `)."""
-    live_desk = workspace_registry.render_live_desk_snapshot(is_traveler=is_traveler)
+    live_desk = workspace_registry.render_live_desk_snapshot(
+        is_traveler=is_traveler,
+        scratchpad_text=scratchpad_text,
+    )
     desk_history = (
         TurnMessage(role="assistant", content=DESK_HUB_CHECK_USER_PROMPT),
         TurnMessage(role="user", content=live_desk),
@@ -2062,31 +2083,40 @@ def _clamp_linger_duration_spec(raw_spec: str | None) -> int:
     return max(MIN_LINGER_SECONDS, min(MAX_LINGER_SECONDS, secs))
 
 
+_ANYWHERE_LINGER_TAG_RE = re.compile(
+    r"\[\s*(?:决断|桌面选窗)\s*[:：]\s*LINGER(?:\s+([^\]]*))?\s*\]",
+    flags=re.IGNORECASE,
+)
+_ANYWHERE_PHASE_EXIT_TAG_RE = re.compile(
+    r"\[\s*(?:决断|桌面选窗)\s*[:：]\s*(SLEEP|TORPOR|HOMING|CLOSE|ARCHIVE)\s*\]",
+    flags=re.IGNORECASE,
+)
+
+
+def _strip_matched_tag_preserve_context(text: str, start: int, end: int) -> str:
+    left = text[:start].rstrip()
+    right = text[end:].lstrip()
+    if re.fullmatch(r"[。．.！!？?~～…;；”\"’'）)\s]*", right):
+        right = ""
+    if left and right:
+        joined = f"{left} {right}" if left[-1] in "。！？.!?;；，," else f"{left}。{right}"
+    else:
+        joined = left or right
+    joined = joined.strip()
+    return "" if re.fullmatch(r"[。．.！!？?~～…;；”\"’'）)\s]*", joined) else joined
+
+
 def parse_linger_directive(raw_text: str) -> tuple[bool, int, str]:
-    """Detect `[决断: LINGER <3m..20m>]` (or Desk Hub `LINGER 5m]`) and return `(matched, clamped_seconds, note)`."""
+    """Detect `[决断: LINGER <3m..20m>]` anywhere (start, mid-paragraph, or end) or Desk Hub `LINGER 5m]`."""
     cleaned = sanitize_untrusted_text(str(raw_text or "")).strip()
     if not cleaned:
         return False, 0, ""
 
-    m_lead = re.match(
-        r"^\[\s*(?:决断|桌面选窗)\s*[:：]\s*LINGER(?:\s+([^\]]*))?\s*\](.*)$",
-        cleaned,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    if m_lead is not None:
-        secs = _clamp_linger_duration_spec(m_lead.group(1))
-        rem = m_lead.group(2).strip()
-        note = "" if re.fullmatch(r"[。．.！!？?~～…;；”\"’'）)\s]*", rem) else rem
+    m_any = _ANYWHERE_LINGER_TAG_RE.search(cleaned)
+    if m_any is not None:
+        secs = _clamp_linger_duration_spec(m_any.group(1))
+        note = _strip_matched_tag_preserve_context(cleaned, m_any.start(), m_any.end())
         return True, secs, note
-
-    m_tail = re.search(
-        r"^(.*?)\[\s*(?:决断|桌面选窗)\s*[:：]\s*LINGER(?:\s+([^\]]*))?\s*\][。．.！!？?~～…;；”\"’'）)\s]*$",
-        cleaned,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    if m_tail is not None:
-        secs = _clamp_linger_duration_spec(m_tail.group(2))
-        return True, secs, m_tail.group(1).strip()
 
     m_desk = re.match(
         r"^(?:\[\s*桌面状态\s*[:：][^\]]*\]\s*)*(?:\[\s*(?:桌面选窗|决断)\s*[:：]\s*)?LINGER(?:\s+([^\]]*))?\]?\s*$",
@@ -2097,6 +2127,31 @@ def parse_linger_directive(raw_text: str) -> tuple[bool, int, str]:
         return True, _clamp_linger_duration_spec(m_desk.group(1)), ""
 
     return False, 0, ""
+
+
+def extract_explicit_workspace_directive(raw_text: str) -> tuple[str | None, int, str]:
+    """Extract explicit `[决断: LINGER|CLOSE|ARCHIVE|SLEEP|TORPOR|HOMING]` anywhere in utterance.
+
+    Returns `(phase_exit_or_None, linger_seconds, cleaned_utterance_preserving_surrounding_actions)`.
+    """
+    cleaned = sanitize_untrusted_text(str(raw_text or "")).strip()
+    if not cleaned:
+        return None, 0, ""
+
+    is_linger, linger_s, linger_note = parse_linger_directive(cleaned)
+    if is_linger:
+        return "LINGER", linger_s, linger_note
+
+    m_exit = _ANYWHERE_PHASE_EXIT_TAG_RE.search(cleaned)
+    if m_exit is not None:
+        raw_exit = m_exit.group(1).upper()
+        norm_exit = "CLOSE" if raw_exit == "ARCHIVE" else raw_exit
+        rem_utt = _strip_matched_tag_preserve_context(cleaned, m_exit.start(), m_exit.end())
+        return norm_exit, 0, rem_utt
+
+    if re.match(r"^\[\s*决断\s*[:：]\s*[A-Za-z_]+\s*\]\s*(.+)$", cleaned, flags=re.DOTALL):
+        cleaned = re.sub(r"^\[\s*决断\s*[:：]\s*[A-Za-z_]+\s*\]\s*", "", cleaned, count=1).strip()
+    return None, 0, cleaned
 
 
 def resolve_sovereign_desk_selection(
@@ -2165,6 +2220,7 @@ class WorkspaceTreeTurnOutcome:
     pre_subconscious_probs: dict[str, float] | None = None
     inline_phase_exit: str | None = None
     inline_linger_seconds: int = 0
+    had_explicit_directive: bool = False
     sovereign_exit_triggered: bool = False
     _total_llm_calls: int = 1
 
@@ -2190,6 +2246,7 @@ async def execute_workspace_tree_wake_turn(
     is_traveler: bool = False,
     external_fetches_remaining: int | None = None,
     outbound_mail_status: str = "ready",
+    scratchpad_text: str = "",
     rng: random.Random | None = None,
     raw_completer: RawCompleterFn | None = None,
     can_continue_after_call: Callable[[RawCompletionResponse], bool] | None = None,
@@ -2240,6 +2297,7 @@ async def execute_workspace_tree_wake_turn(
             trailing_assistant_payload=trailing_assistant_payload,
             prefill=flash_prefill,
             is_traveler=is_traveler,
+            scratchpad_text=scratchpad_text,
         )
         req_f = RawCompletionRequest(
             prompt=rendered_f.prompt,
@@ -2267,6 +2325,7 @@ async def execute_workspace_tree_wake_turn(
             trailing_assistant_payload=trailing_assistant_payload,
             prefill=sel_prefill,
             is_traveler=is_traveler,
+            scratchpad_text=scratchpad_text,
         )
         desk_stops = tuple(dict.fromkeys((*rendered_s.stop, "]")))
         req_s = RawCompletionRequest(
@@ -2394,6 +2453,7 @@ async def execute_workspace_tree_wake_turn(
             pre_subconscious_probs=pre_subconscious_probs,
             inline_phase_exit="LINGER",
             inline_linger_seconds=stage_a_linger_s,
+            had_explicit_directive=True,
             _total_llm_calls=total_calls,
         )
 
@@ -2459,6 +2519,7 @@ async def execute_workspace_tree_wake_turn(
             trailing_assistant_payload=trailing_assistant_payload,
             prefill=new_prefill,
             is_traveler=is_traveler,
+            scratchpad_text=scratchpad_text,
         )
         req_new = RawCompletionRequest(
             prompt=rendered_new.prompt,
@@ -2478,6 +2539,7 @@ async def execute_workspace_tree_wake_turn(
             origin="avatar",
             cycle_id=cycle_id,
             max_active_workspaces=config.max_active_workspaces,
+            is_traveler=is_traveler,
         )
         selected_handle = spawned_ws.handle
         workspace_registry.current_active_handle = spawned_ws.handle
@@ -2539,38 +2601,9 @@ async def execute_workspace_tree_wake_turn(
     resp_b = await _call_raw(req_b, f"workspace_{target_ws.handle}")
     clean_utt = _clean_workspace_utterance(resp_b.text)
 
-    # Check if the Avatar explicitly uttered `[决断: LINGER <3m..20m>]` or an inline phase exit / workspace close
-    inline_exit: str | None = None
-    inline_linger_s: int = 0
-    is_linger_b, linger_s_b, linger_note_b = parse_linger_directive(clean_utt)
-    if is_linger_b:
-        inline_exit = "LINGER"
-        inline_linger_s = linger_s_b
-        clean_utt = linger_note_b
-    else:
-        m_exit = re.match(
-            r"^\[\s*(?:决断|桌面选窗)\s*[:：]\s*(SLEEP|TORPOR|HOMING|CLOSE|ARCHIVE)\s*\](.*)$",
-            clean_utt,
-            flags=re.IGNORECASE | re.DOTALL,
-        )
-        if m_exit is not None:
-            raw_exit = m_exit.group(1).upper()
-            inline_exit = "CLOSE" if raw_exit == "ARCHIVE" else raw_exit
-            rem_utt = m_exit.group(2).strip()
-            clean_utt = "" if re.fullmatch(r"[。．.！!？?~～…;；”\"’'）)\s]*", rem_utt) else rem_utt
-        else:
-            m_tail_exit = re.search(
-                r"^(.*?)\[\s*(?:决断|桌面选窗)\s*[:：]\s*(SLEEP|TORPOR|HOMING|CLOSE|ARCHIVE)\s*\][。．.！!？?~～…;；”\"’'）)\s]*$",
-                clean_utt,
-                flags=re.IGNORECASE | re.DOTALL,
-            )
-            if m_tail_exit is not None:
-                raw_tail_exit = m_tail_exit.group(2).upper()
-                inline_exit = "CLOSE" if raw_tail_exit == "ARCHIVE" else raw_tail_exit
-                clean_utt = m_tail_exit.group(1).strip()
-            elif re.match(r"^\[\s*决断\s*[:：]\s*[A-Za-z_]+\s*\]\s*(.+)$", clean_utt, flags=re.DOTALL):
-                # Strip accidental legacy bracket prefix so the workspace conversation stays natural prose
-                clean_utt = re.sub(r"^\[\s*决断\s*[:：]\s*[A-Za-z_]+\s*\]\s*", "", clean_utt, count=1).strip()
+    # Check if the Avatar explicitly uttered `[决断: ...]` anywhere (start, mid-paragraph, or end)
+    inline_exit, inline_linger_s, clean_utt = extract_explicit_workspace_directive(clean_utt)
+    had_explicit_dir = inline_exit is not None
 
     return WorkspaceTreeTurnOutcome(
         selected_handle=selected_handle,
@@ -2590,6 +2623,7 @@ async def execute_workspace_tree_wake_turn(
         pre_subconscious_probs=pre_subconscious_probs,
         inline_phase_exit=inline_exit,
         inline_linger_seconds=inline_linger_s,
+        had_explicit_directive=had_explicit_dir,
         sovereign_exit_triggered=sovereign_exit_triggered,
         _total_llm_calls=total_calls,
     )
@@ -2636,8 +2670,10 @@ __all__ = [
     "detect_native_template_family",
     "execute_native_user_slot_wake_turn",
     "execute_workspace_tree_wake_turn",
+    "extract_explicit_workspace_directive",
     "extract_raw_move_probabilities",
     "extract_workspace_handle_probabilities",
+    "format_honest_awakening_time_banner",
     "format_principal_gate_status_header",
     "format_workspace_desk_status_header",
     "is_empty_or_standby_workspace_utterance",

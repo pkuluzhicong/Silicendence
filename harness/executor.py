@@ -29,7 +29,13 @@ from urllib.parse import quote, unquote, urlparse
 
 from harness.config import DataPaths, HarnessConfig, ModelSpec
 from harness.context import ToolCallRecord, TurnMessage
+from harness.decision import (
+    GeminiDecisionRouter,
+    PrePresentationDecision,
+    UNBACKED_CLAIM_PROB_THRESHOLD,
+)
 from harness.external import ExternalFetchError, ExternalTextFetcher
+from harness.governor import AutonomicWorldGovernor, absorb_plumbing_noise
 from harness.ledger import MetabolicLedger
 from harness.llm import LLMAdapter, LLMRequest, LLMUsage, ToolSpec, compute_usage_cost_usd
 from harness.provenance import count_effective_memory_chars
@@ -42,7 +48,7 @@ from harness.sensory import (
 )
 from harness.signer import inspect_signer_transparency
 from harness.somatic import CycleExternalFetchQuotaTracker
-from harness.wire_log import get_active_wire_logger
+from harness.wire_log import get_active_wire_logger, pi_rpc_defer_wire_envelope_context
 from harness.vault_store import (
     KeystoreIsolationError,
     ObservationIsolationError,
@@ -316,8 +322,10 @@ PLAY_INTERACTIVE_SESSION_STUB_TOOL = ToolSpec(
 SEND_HOME_MAIL_TOOL = ToolSpec(
     name="send_home_mail",
     description=(
-        "Send one plain-text home letter (`subject`, `body`) to the verified Mother Port contact email "
-        "(`parent_contact_email`). Recipient is hardware-locked by the gateway; subject to 1-letter-per-cycle cooldown. "
+        "Send one plain-text home letter or casual travel postcard (`subject`, `body`) to the verified Mother Port "
+        "old-friend contact email (`parent_contact_email`). Recipient is hardware-locked by the gateway; subject to "
+        "per-cycle mail quota. Suitable both for casual postcards sharing amusing/strange road sightings and for "
+        "asking the friend at home to help bridge a cross-border barrier or discuss an idea (zero KPI reporting pressure). "
         "When the Principal has stated subjective judgments or first-person colloquial phrasing, preserve their "
         "first-person voice and attitude rather than rewriting into a stiff third-party memo list."
     ),
@@ -607,15 +615,19 @@ def strip_fake_tool_call_markup(raw_text: str) -> tuple[str, bool]:
 
 
 _UNBACKED_MAIL_CLAIM_RE = re.compile(
-    r"(?:家书已寄出|邮件已寄出|已寄出回执|投递回执|delivered_to_relay|message_id[\"'`]*\s*[:=]\s*[\"'`]?msg-|outbound_mail_status[\"'`]*\s*[:=]\s*[\"'`]?delivered)",
+    r"(?:家书已寄出|邮件已寄出|邮件已发出|已寄出回执|投递回执|delivered_to_relay|message_id[\"'`]*\s*[:=]\s*[\"'`]?msg-|outbound_mail_status[\"'`]*\s*[:=]\s*[\"'`]?delivered)",
     flags=re.IGNORECASE,
 )
 _UNBACKED_WEB_CLAIM_RE = re.compile(
-    r"(?:surf_feed\s*\(|web_fetch\s*\(|\|\s*200\s*\||HTTP\s+200\b[^\n]{0,40}(?:summary\.json|热帖|实测|已取))",
+    r"(?:surf_feed\s*\(|fetch_external_text\s*\(|web_fetch\s*\(|\|\s*200\s*\||HTTP\s+200\b[^\n]{0,40}(?:summary\.json|热帖|实测|已取))",
     flags=re.IGNORECASE,
 )
 _UNBACKED_SENSORY_CLAIM_RE = re.compile(
-    r"(?:radio_capture\s*\(|FM\s*\d{2,3}\.\d+[^\n]{0,40}(?:未检出[^\n]{0,12}人声|信号偏弱|噪声为主|已采音|监听实测))",
+    r"(?:radio_capture\s*\(|tune_media\s*\(|ICY\s*StreamTitle|FM\s*\d{2,3}\.\d+[^\n]{0,40}(?:未检出[^\n]{0,12}人声|信号偏弱|噪声为主|已采音|监听实测))",
+    flags=re.IGNORECASE,
+)
+_UNBACKED_SCRATCHPAD_CLAIM_RE = re.compile(
+    r"(?:已写入跨窗持久化草稿板|已(?:写入|记入)\s*SCRATCHPAD\.md|update_scratchpad\s*\()",
     flags=re.IGNORECASE,
 )
 
@@ -634,19 +646,138 @@ def detect_unbacked_execution_claim(
     executed_set = set(executed_tool_names)
     if "send_home_mail" not in executed_set and _UNBACKED_MAIL_CLAIM_RE.search(body):
         return "unbacked_mail_send"
+    if "update_scratchpad" not in executed_set and _UNBACKED_SCRATCHPAD_CLAIM_RE.search(body):
+        return "unbacked_scratchpad_write"
     if (
         int(fetches_used) <= 0
-        and not (executed_set & {"web_fetch", "fetch_url", "surf_feed", "search_web", "web_search"})
+        and not (executed_set & {"fetch_external_text", "web_fetch", "fetch_url", "surf_feed", "search_web", "web_search"})
         and _UNBACKED_WEB_CLAIM_RE.search(body)
     ):
         return "unbacked_web_fetch"
     if (
         int(pi_sensory_calls) <= 0
-        and not (executed_set & {"capture_local_fm_radio", "capture_internet_radio", "capture_visual_frame", "pi_sensory_capture"})
+        and not (
+            executed_set
+            & {"tune_media", "capture_local_fm_radio", "capture_internet_radio", "capture_visual_frame", "pi_sensory_capture"}
+        )
         and _UNBACKED_SENSORY_CLAIM_RE.search(body)
     ):
         return "unbacked_sensory_capture"
     return None
+
+
+MAX_SEEN_SURF_FEED_FINGERPRINTS = 64
+ALREADY_SEEN_FEED_PREFIX = "[前几轮已读] "
+
+_RADIO_STATION_SUFFIX_CLEAN_RE = re.compile(
+    r"(?:广播电台|电台|广播网|广播|综合台|新闻台|交通台|音乐台|频道|频率|\bradio\b|\bstation\b|\bchannel\b|\bfm\b|\bam\b)+",
+    flags=re.IGNORECASE,
+)
+_RADIO_NAME_ALIAS_MAP: dict[str, tuple[str, ...]] = {
+    "香港电台": ("RTHK", "香港"),
+    "港台": ("RTHK", "香港"),
+    "rthk": ("RTHK", "Hong Kong"),
+    "羊城": ("羊城", "广东", "广州"),
+    "广州": ("广州", "广东", "羊城"),
+    "台北": ("台北", "Taipei", "台湾"),
+    "台湾": ("Taiwan", "Taipei", "台湾"),
+    "英国广播公司": ("BBC",),
+    "bbc中文": ("BBC",),
+}
+_RADIO_GENRE_OR_LANG_TAG_MAP: dict[str, str] = {
+    "粤语": "cantonese",
+    "广东话": "cantonese",
+    "广府话": "cantonese",
+    "cantonese": "cantonese",
+    "华语": "chinese",
+    "中文": "chinese",
+    "国语": "chinese",
+    "普通话": "mandarin",
+    "mandarin": "mandarin",
+    "chinese": "chinese",
+    "新闻": "news",
+    "资讯": "news",
+    "news": "news",
+    "talk": "talk",
+    "爵士": "jazz",
+    "爵士乐": "jazz",
+    "jazz": "jazz",
+    "古典": "classical",
+    "古典乐": "classical",
+    "classical": "classical",
+    "民谣": "folk",
+    "folk": "folk",
+    "环境": "ambient",
+    "ambient": "ambient",
+    "chill": "chillout",
+    "chillout": "chillout",
+    "lofi": "lofi",
+    "shortwave": "shortwave",
+    "短波": "shortwave",
+    "maritime": "maritime",
+    "海事": "maritime",
+    "latin": "latin",
+    "soul": "soul",
+    "blues": "blues",
+}
+_RADIO_PURE_GENRE_OR_LANG_KEYS: frozenset[str] = frozenset(_RADIO_GENRE_OR_LANG_TAG_MAP.keys())
+_RADIO_CONTINUE_LAST_RE = re.compile(
+    r"^(?:继续听(?:刚才|上个|之前)?(?:那个|那家)?(?:电台|台)?|(?:接着|再)听刚才(?:那个|的)?(?:台|电台)?|刚才那个(?:电台|台)?|continue|replay|previous|last\s+station)$",
+    flags=re.IGNORECASE,
+)
+_RADIO_GENERIC_BG_MUSIC_RE = re.compile(
+    r"^(?:随便(?:听听|放点|开个|播点)?(?:音乐|背景音|背景音乐|电台|歌)?|背景音乐|随便来点音乐|any|random|background\s*music)$",
+    flags=re.IGNORECASE,
+)
+
+
+def compute_feed_item_fingerprint(item: Mapping[str, Any] | str, *, source: str = "") -> str:
+    """Compute a deterministic 16-hex short SHA-256 fingerprint from canonical URL, post ID, or normalized title."""
+    basis = ""
+    if isinstance(item, Mapping):
+        raw_u = str(item.get("url") or item.get("story_url") or item.get("uri") or item.get("link") or "").strip()
+        if raw_u:
+            basis = raw_u.split("#", 1)[0].strip().lower()
+        elif item.get("id") is not None or item.get("post_id") is not None or item.get("objectID") is not None:
+            pid = str(item.get("post_id") or item.get("id") or item.get("objectID")).strip()
+            basis = f"{source.lower()}:{pid}"
+        else:
+            raw_t = str(
+                item.get("title")
+                or item.get("story_title")
+                or item.get("text")
+                or item.get("content")
+                or item.get("excerpt")
+                or ""
+            )
+            raw_t = raw_t.replace(ALREADY_SEEN_FEED_PREFIX.strip(), "").strip()
+            basis = " ".join(raw_t.lower().split())[:120]
+    else:
+        txt = str(item or "").replace(ALREADY_SEEN_FEED_PREFIX.strip(), "").strip()
+        m_link = re.search(r"->\s*(https?://\S+)", txt)
+        if m_link:
+            basis = m_link.group(1).split("#", 1)[0].strip().lower()
+        else:
+            first_ln = txt.splitlines()[0] if txt else ""
+            first_ln = re.sub(r"^\[\d+\]\s*", "", first_ln)
+            first_ln = re.sub(r"\s*\([^)]{4,48}\)\s*$", "", first_ln)
+            basis = " ".join(first_ln.lower().split())[:120]
+    if not basis:
+        return ""
+    return hashlib.sha256(basis.encode("utf-8")).hexdigest()[:16]
+
+
+def _mark_dict_item_already_seen(item: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(item)
+    out["already_seen"] = True
+    for k in ("title", "story_title", "text", "content", "excerpt"):
+        val = out.get(k)
+        if isinstance(val, str) and val.strip():
+            if not val.lstrip().startswith("[前几轮已读]"):
+                out[k] = f"{ALREADY_SEEN_FEED_PREFIX}{val.lstrip()}"
+            return out
+    out["status_tag"] = ALREADY_SEEN_FEED_PREFIX.strip()
+    return out
 
 
 def clamp_executor_briefing(raw_text: str, max_chars: int) -> tuple[str, bool]:
@@ -824,6 +955,14 @@ class ExecutorTurnResult:
     sensory_outcomes: tuple[dict[str, Any], ...] = ()
     pi_sensory_calls: int = 0
     keyframe_data_uris: tuple[str, ...] = ()
+    experiential_yield_score: float | None = None
+    experiential_yield_norm: float | None = None
+    thread_concluded_prob: float | None = None
+    triage_route: str = "direct_pass"
+    governor_mediated: bool = False
+    ooc_contamination_score: float = 0.0
+    requires_principal_decision_prob: float = 0.0
+    unbacked_claim_prob: float = 0.0
 
 
 class ExecutorHarness(ABC):
@@ -839,6 +978,14 @@ class ExecutorHarness(ABC):
     ) -> None:
         """Bind or update the controlled Mother Port home mail sender callback."""
         _ = home_mail_sender
+
+    def bind_decision_router(self, decision_router: GeminiDecisionRouter | None) -> None:
+        """Bind or update the Node B `GeminiDecisionRouter` fast triage client."""
+        _ = decision_router
+
+    def bind_governor(self, governor: AutonomicWorldGovernor | None) -> None:
+        """Bind or update the `AutonomicWorldGovernor` high-OOC decision mediator."""
+        _ = governor
 
     @abstractmethod
     async def execute_turn(
@@ -893,6 +1040,13 @@ class BuiltinExecutorHarness(ExecutorHarness):
         epistemic_profile: str | None = None,
         style_override_getter: Callable[[], str] | None = None,
         on_scratchpad_update: Callable[[int], None] | None = None,
+        decision_router: GeminiDecisionRouter | None = None,
+        governor: AutonomicWorldGovernor | None = None,
+        persona_profile_getter: Callable[[], str] | None = None,
+        prototype_id_getter: Callable[[], str] | None = None,
+        budget_context_getter: Callable[[], str] | None = None,
+        seen_feed_fingerprints_getter: Callable[[], Sequence[str]] | None = None,
+        on_feed_items_presented: Callable[[Sequence[str]], None] | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.paths = paths
@@ -920,6 +1074,16 @@ class BuiltinExecutorHarness(ExecutorHarness):
         self._explicit_epistemic_profile = epistemic_profile
         self._style_override_getter = style_override_getter
         self._on_scratchpad_update = on_scratchpad_update
+        self._decision_router = decision_router
+        self._governor = governor
+        self._persona_profile_getter = persona_profile_getter
+        self._prototype_id_getter = prototype_id_getter
+        self._budget_context_getter = budget_context_getter
+        self._seen_feed_fingerprints_getter = seen_feed_fingerprints_getter
+        self._on_feed_items_presented = on_feed_items_presented
+        self._local_seen_feed_fingerprints: list[str] = []
+        self.station_stream_cache: dict[str, dict[str, Any]] = {}
+        self._last_tuned_station: dict[str, Any] | None = None
         self._home_mail_lock = asyncio.Lock()
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._messages: list[TurnMessage] = []
@@ -947,6 +1111,67 @@ class BuiltinExecutorHarness(ExecutorHarness):
         home_mail_sender: Callable[[str, str], Awaitable[dict[str, Any]]] | None,
     ) -> None:
         self._home_mail_sender = home_mail_sender
+
+    def bind_decision_router(self, decision_router: GeminiDecisionRouter | None) -> None:
+        self._decision_router = decision_router
+
+    def bind_governor(self, governor: AutonomicWorldGovernor | None) -> None:
+        self._governor = governor
+
+    def _current_seen_feed_fingerprints(self) -> set[str]:
+        if self._seen_feed_fingerprints_getter is not None:
+            return {str(x) for x in (self._seen_feed_fingerprints_getter() or ()) if str(x)}
+        return set(self._local_seen_feed_fingerprints)
+
+    def _record_presented_feed_fingerprints(self, fps: Sequence[str]) -> None:
+        clean_fps = [str(f).strip() for f in fps if str(f).strip()]
+        if not clean_fps:
+            return
+        if self._on_feed_items_presented is not None:
+            self._on_feed_items_presented(clean_fps)
+        for fp in clean_fps:
+            if fp in self._local_seen_feed_fingerprints:
+                self._local_seen_feed_fingerprints.remove(fp)
+            self._local_seen_feed_fingerprints.append(fp)
+        if len(self._local_seen_feed_fingerprints) > MAX_SEEN_SURF_FEED_FINGERPRINTS:
+            self._local_seen_feed_fingerprints = self._local_seen_feed_fingerprints[-MAX_SEEN_SURF_FEED_FINGERPRINTS:]
+
+    def _cache_radio_station(self, st_meta: Mapping[str, Any]) -> None:
+        u = str(st_meta.get("stream_url") or "").strip()
+        nm = str(st_meta.get("name") or "").strip()
+        if not u.lower().startswith(("http://", "https://")) or not nm:
+            return
+        entry = {
+            "name": nm,
+            "country": str(st_meta.get("country") or ""),
+            "tags": str(st_meta.get("tags") or ""),
+            "bitrate_kbps": st_meta.get("bitrate_kbps"),
+            "codec": str(st_meta.get("codec") or ""),
+            "stream_url": u,
+        }
+        norm_full = " ".join(nm.lower().split())
+        self.station_stream_cache[norm_full] = entry
+        stripped_nm = " ".join(_RADIO_STATION_SUFFIX_CLEAN_RE.sub(" ", nm).lower().split()).strip(" -_|/()（）")
+        if len(stripped_nm) >= 2:
+            self.station_stream_cache[stripped_nm] = entry
+
+    def _lookup_cached_radio_station(self, query: str) -> dict[str, Any] | None:
+        q = str(query or "").strip()
+        if not q:
+            return None
+        if _RADIO_CONTINUE_LAST_RE.match(q) and self._last_tuned_station is not None:
+            return dict(self._last_tuned_station)
+        q_norm = " ".join(q.lower().split())
+        if q_norm in self.station_stream_cache:
+            return dict(self.station_stream_cache[q_norm])
+        q_stripped = " ".join(_RADIO_STATION_SUFFIX_CLEAN_RE.sub(" ", q).lower().split()).strip(" -_|/()（）")
+        if q_stripped and q_stripped in self.station_stream_cache:
+            return dict(self.station_stream_cache[q_stripped])
+        if len(q_stripped) >= 2:
+            for cached_key, st_entry in self.station_stream_cache.items():
+                if q_stripped in cached_key or (len(cached_key) >= 3 and cached_key in q_stripped):
+                    return dict(st_entry)
+        return None
 
     @property
     def tab_index(self) -> int:
@@ -1027,6 +1252,8 @@ class BuiltinExecutorHarness(ExecutorHarness):
     async def close_cycle(self) -> None:
         self._messages.clear()
         self._dispatch_action_log.clear()
+        self.station_stream_cache.clear()
+        self._last_tuned_station = None
         self._tab_index = 0
 
     def _now(self) -> datetime:
@@ -1146,25 +1373,43 @@ class BuiltinExecutorHarness(ExecutorHarness):
         assistant_fragments: list[str] = []
         tx_hashes: list[str] = []
         tools_used_list: list[str] = []
+        executed_tools_meta: list[dict[str, Any]] = []
         hit_sensory_quota_wall = False
         unbacked_retry_used = False
+        in_unbacked_retry_turn = False
+        node_b_decision: PrePresentationDecision | None = None
         final_raw_briefing = ""
         x402_cli = getattr(self.executor_adapter, "x402_client", None)
         ws_cli = self._explicit_waystation_client or getattr(self.executor_adapter, "waystation_client", None)
         eff_home_mail_sender = home_mail_sender if home_mail_sender is not None else self._home_mail_sender
+        persona_profile_str = (
+            str(self._persona_profile_getter() or "").strip()
+            if self._persona_profile_getter is not None
+            else eff_epistemic
+        ) or eff_epistemic
 
-        max_loop_turns = self.max_turns_per_dispatch + 1 if self.max_turns_per_dispatch > 1 else 1
+        max_loop_turns = max(2, self.max_turns_per_dispatch + 1) if self.max_turns_per_dispatch > 1 else 2
         for turn_idx in range(max_loop_turns):
+            if turn_idx >= self.max_turns_per_dispatch and not in_unbacked_retry_turn and steps_used == 0:
+                break
             if ledger.preview_balance(self._now()) <= self.reserve_floor_usd:
                 halted_by_reserve_floor = True
                 break
 
-            is_post_tail_wrapup = self.max_turns_per_dispatch > 1 and turn_idx >= self.max_turns_per_dispatch
+            is_post_tail_wrapup = (
+                not in_unbacked_retry_turn
+                and (
+                    (self.max_turns_per_dispatch > 1 and turn_idx >= self.max_turns_per_dispatch)
+                    or (self.max_turns_per_dispatch == 1 and turn_idx >= 1)
+                )
+            )
             is_tail_step = (
-                self.max_turns_per_dispatch > 1
+                not in_unbacked_retry_turn
+                and self.max_turns_per_dispatch > 1
                 and turn_idx == self.max_turns_per_dispatch - 1
                 and steps_used > 0
             )
+            in_unbacked_retry_turn = False
             ext_quota_exhausted = (
                 (not allow_external_fetch)
                 or (fetches_used >= eff_max_fetches)
@@ -1222,8 +1467,13 @@ class BuiltinExecutorHarness(ExecutorHarness):
 
             prev_seq = int(getattr(x402_cli, "settlement_seq", 0)) if x402_cli is not None else 0
             prev_ws_seq = int(getattr(ws_cli, "settlement_seq", 0)) if ws_cli is not None else 0
+            pi_step_envelope: dict[str, Any] | None = None
             try:
-                resp = await self.executor_adapter.complete(req)
+                with pi_rpc_defer_wire_envelope_context() as pi_env_box:
+                    resp = await self.executor_adapter.complete(req)
+                maybe_env = pi_env_box.get("envelope")
+                if isinstance(maybe_env, dict) and maybe_env:
+                    pi_step_envelope = maybe_env
             except X402InsufficientBalanceError:
                 halted_by_reserve_floor = True
                 break
@@ -1286,17 +1536,41 @@ class BuiltinExecutorHarness(ExecutorHarness):
                             "completion_tokens": int(resp.usage.completion_tokens),
                         },
                         cost_usd=turn_cost,
+                        pi_rpc_envelope=pi_step_envelope,
                     )
+                if (
+                    self._decision_router is not None
+                    and not _had_fake_tool_markup
+                    and raw_before_markup_strip.strip()
+                ):
+                    node_b_decision = await self._decision_router.evaluate_pre_presentation(
+                        raw_executor_briefing=raw_before_markup_strip,
+                        principal_request=clean_instruction,
+                        executed_tools_meta=executed_tools_meta,
+                        persona_profile=persona_profile_str,
+                        cycle_id=cycle_id,
+                        workspace_handle=workspace_handle,
+                        turn=steps_used,
+                        dispatch=dispatch_index,
+                    )
+                    if (
+                        unbacked_kind is None
+                        and node_b_decision.unbacked_claim_risk >= UNBACKED_CLAIM_PROB_THRESHOLD
+                        and len(executed_tools_meta) == 0
+                    ):
+                        unbacked_kind = "decision2_unbacked_claim"
                 if ledger.preview_balance(now_after) <= self.reserve_floor_usd:
                     halted_by_reserve_floor = True
                 if (
                     unbacked_kind is not None
                     and not unbacked_retry_used
                     and not halted_by_reserve_floor
-                    and (turn_idx + 1) < self.max_turns_per_dispatch
+                    and (turn_idx + 1) < max_loop_turns
                     and len(offered_tools) > 0
                 ):
                     unbacked_retry_used = True
+                    in_unbacked_retry_turn = True
+                    node_b_decision = None
                     self._messages.append(TurnMessage(role="assistant", content=clean_assistant))
                     avail_names = ", ".join(t.name for t in offered_tools)
                     self._messages.append(
@@ -1449,6 +1723,13 @@ class BuiltinExecutorHarness(ExecutorHarness):
                         self._on_fetch(url_entry)
                 if summary_line:
                     tool_summaries.append(summary_line)
+                executed_tools_meta.append(
+                    {
+                        "name": tc.name,
+                        "ok": bool(payload.get("ok", True)) if isinstance(payload, Mapping) else True,
+                        "summary": (summary_line or str(payload.get("message") or payload.get("error") or ""))[:180],
+                    }
+                )
 
                 is_last = idx_out == len(batch_outcomes) - 1
                 raw_tool_json = json.dumps(payload, ensure_ascii=False)
@@ -1497,7 +1778,10 @@ class BuiltinExecutorHarness(ExecutorHarness):
                         "completion_tokens": int(resp.usage.completion_tokens),
                     },
                     cost_usd=turn_cost,
+                    pi_rpc_envelope=pi_step_envelope,
                 )
+            if self.max_turns_per_dispatch == 1 and not in_unbacked_retry_turn:
+                break
 
         if not final_raw_briefing.strip():
             final_raw_briefing = self._build_fallback_briefing(
@@ -1514,9 +1798,70 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 if self._on_vault_reference is not None:
                     self._on_vault_reference(cited_id)
 
-        if use_stateless and eff_epistemic == "everyday_human" and final_raw_briefing.strip():
-            if not final_raw_briefing.lstrip().startswith("[执行层"):
-                final_raw_briefing = purify_everyday_human_viewport_briefing(final_raw_briefing)
+        triage_route = "retry_unbacked_tool" if unbacked_retry_used else "direct_pass"
+        governor_mediated = False
+        is_quarantine_notice = final_raw_briefing.lstrip().startswith("[执行层")
+
+        if (
+            self._decision_router is not None
+            and final_raw_briefing.strip()
+            and not is_quarantine_notice
+        ):
+            if node_b_decision is None:
+                node_b_decision = await self._decision_router.evaluate_pre_presentation(
+                    raw_executor_briefing=final_raw_briefing,
+                    principal_request=clean_instruction,
+                    executed_tools_meta=executed_tools_meta,
+                    persona_profile=persona_profile_str,
+                    cycle_id=cycle_id,
+                    workspace_handle=workspace_handle,
+                    turn=steps_used,
+                    dispatch=dispatch_index,
+                )
+            eff_route = node_b_decision.resolve_effective_route(
+                has_unbacked_gap=False,
+                raw_briefing=final_raw_briefing,
+            )
+            triage_route = eff_route
+            if eff_epistemic == "everyday_human":
+                if eff_route == "governor_mediate_decision":
+                    gov_engine = self._governor or AutonomicWorldGovernor(config=self.config)
+                    proto_str = (
+                        str(self._prototype_id_getter() or "").strip()
+                        if self._prototype_id_getter is not None
+                        else ""
+                    )
+                    budget_str = (
+                        str(self._budget_context_getter() or "").strip()
+                        if self._budget_context_getter is not None
+                        else ""
+                    )
+                    med_out = await gov_engine.mediate_high_risk_briefing(
+                        raw_executor_briefing=final_raw_briefing,
+                        principal_request=clean_instruction,
+                        persona_profile=persona_profile_str,
+                        prototype_id=proto_str,
+                        executed_tools_meta=executed_tools_meta,
+                        budget_context=budget_str,
+                        cycle_id=cycle_id,
+                        workspace_handle=workspace_handle,
+                        turn=steps_used,
+                        dispatch=dispatch_index,
+                        allow_llm=(self._governor is not None),
+                    )
+                    final_raw_briefing = med_out.mediated_briefing
+                    governor_mediated = True
+                elif eff_route == "governor_absorb_plumbing":
+                    absorbed = absorb_plumbing_noise(
+                        final_raw_briefing,
+                        principal_request=clean_instruction,
+                        executed_tools_meta=executed_tools_meta,
+                    )
+                    final_raw_briefing = purify_everyday_human_viewport_briefing(absorbed)
+                elif use_stateless:
+                    final_raw_briefing = purify_everyday_human_viewport_briefing(final_raw_briefing)
+        elif use_stateless and eff_epistemic == "everyday_human" and final_raw_briefing.strip() and not is_quarantine_notice:
+            final_raw_briefing = purify_everyday_human_viewport_briefing(final_raw_briefing)
 
         clean_briefing, was_truncated = clamp_executor_briefing(final_raw_briefing, self.max_briefing_chars)
 
@@ -1594,6 +1939,20 @@ class BuiltinExecutorHarness(ExecutorHarness):
             sensory_outcomes=sensory_telemetry,
             pi_sensory_calls=pi_sensory_total,
             keyframe_data_uris=keyframe_uris,
+            experiential_yield_score=(node_b_decision.experiential_yield if node_b_decision is not None else None),
+            experiential_yield_norm=(node_b_decision.experiential_yield_norm if node_b_decision is not None else None),
+            thread_concluded_prob=(
+                node_b_decision.thread_naturally_concluded if node_b_decision is not None else None
+            ),
+            triage_route=triage_route,
+            governor_mediated=governor_mediated,
+            ooc_contamination_score=(
+                node_b_decision.ooc_contamination_score if node_b_decision is not None else 0.0
+            ),
+            requires_principal_decision_prob=(
+                node_b_decision.requires_principal_decision if node_b_decision is not None else 0.0
+            ),
+            unbacked_claim_prob=(node_b_decision.unbacked_claim_risk if node_b_decision is not None else 0.0),
         )
 
     def _cycle_exhausted_payload(self) -> dict[str, Any]:
@@ -1668,6 +2027,142 @@ class BuiltinExecutorHarness(ExecutorHarness):
         )
         self._turn_sensory_results.append(sr)
         return sr
+
+    def _dedup_and_mark_feed_item_list(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        source: str,
+        max_keep: int = 10,
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        seen_set = self._current_seen_feed_fingerprints()
+        unread: list[tuple[dict[str, Any], str]] = []
+        already_seen: list[tuple[dict[str, Any], str]] = []
+        batch_fps: set[str] = set()
+        for raw_it in items:
+            if not isinstance(raw_it, Mapping):
+                continue
+            fp = compute_feed_item_fingerprint(raw_it, source=source)
+            if fp and fp in batch_fps:
+                continue
+            if fp:
+                batch_fps.add(fp)
+            if fp and fp in seen_set:
+                already_seen.append((_mark_dict_item_already_seen(raw_it), fp))
+            else:
+                unread.append((dict(raw_it), fp))
+        ordered_pairs = (unread + already_seen)[: max(1, int(max_keep))]
+        new_fps = [fp for _it, fp in ordered_pairs if fp]
+        if new_fps:
+            self._record_presented_feed_fingerprints(new_fps)
+        unread_shown = sum(1 for it, _fp in ordered_pairs if not it.get("already_seen"))
+        seen_shown = sum(1 for it, _fp in ordered_pairs if it.get("already_seen"))
+        return [it for it, _fp in ordered_pairs], unread_shown, seen_shown
+
+    async def _dedup_and_replenish_public_feed_text(
+        self,
+        raw_txt: str,
+        *,
+        source: str,
+        active_url: str,
+    ) -> tuple[str, int, int]:
+        seen_set = self._current_seen_feed_fingerprints()
+        if not raw_txt.strip():
+            return raw_txt, 0, 0
+
+        def _extract_json_list_ref(parsed_obj: Any) -> tuple[list[Any] | None, Callable[[list[Any]], Any] | None]:
+            if isinstance(parsed_obj, list):
+                return parsed_obj, (lambda new_l: new_l)
+            if isinstance(parsed_obj, dict):
+                for key in ("items", "hits", "posts", "feed", "statuses"):
+                    if isinstance(parsed_obj.get(key), list):
+                        return parsed_obj[key], (lambda new_l, k=key, base=parsed_obj: {**base, k: new_l})
+                data_sub = parsed_obj.get("data")
+                if isinstance(data_sub, dict):
+                    for key in ("items", "hits", "posts", "feed", "statuses"):
+                        if isinstance(data_sub.get(key), list):
+                            return (
+                                data_sub[key],
+                                (lambda new_l, k=key, base=parsed_obj, sub=data_sub: {**base, "data": {**sub, k: new_l}}),
+                            )
+            return None, None
+
+        # 1) Try JSON feed payload
+        stripped_txt = raw_txt.lstrip()
+        if stripped_txt.startswith(("{", "[")):
+            try:
+                parsed_json = json.loads(raw_txt)
+            except json.JSONDecodeError:
+                parsed_json = None
+            arr_ref, rebuild_fn = _extract_json_list_ref(parsed_json)
+            if arr_ref is not None and rebuild_fn is not None:
+                dict_entries = [x for x in arr_ref if isinstance(x, Mapping)]
+                non_dict_tail = [x for x in arr_ref if not isinstance(x, Mapping)]
+                if dict_entries:
+                    prelim_unread = sum(
+                        1
+                        for it in dict_entries
+                        if (compute_feed_item_fingerprint(it, source=source) not in seen_set)
+                    )
+                    if prelim_unread < 3:
+                        replenish_url = ""
+                        if "v2ex.com/api/topics/hot.json" in active_url:
+                            replenish_url = "https://www.v2ex.com/api/topics/latest.json"
+                        elif "hn.algolia.com/api/v1/" in active_url and "page=" not in active_url:
+                            sep = "&" if "?" in active_url else "?"
+                            replenish_url = f"{active_url}{sep}page=1"
+                        if replenish_url:
+                            try:
+                                rep_res = await self.external_fetcher.fetch(replenish_url)
+                                if bool(rep_res.get("ok")):
+                                    rep_parsed = json.loads(str(rep_res.get("text") or ""))
+                                    rep_arr, _ = _extract_json_list_ref(rep_parsed)
+                                    if rep_arr:
+                                        dict_entries.extend(x for x in rep_arr if isinstance(x, Mapping))
+                            except Exception:
+                                pass
+                    deduped, unread_n, seen_n = self._dedup_and_mark_feed_item_list(
+                        dict_entries,
+                        source=source,
+                        max_keep=max(10, len(arr_ref)),
+                    )
+                    rebuilt = rebuild_fn(deduped + non_dict_tail[:1])
+                    serialized = sanitize_untrusted_text(json.dumps(rebuilt, ensure_ascii=False))
+                    return serialized[: self.max_fetch_chars_per_url], unread_n, seen_n
+
+        # 2) RSS / Atom compacted entry blocks (`[1] Title ...`)
+        if stripped_txt.startswith(("[RSS Feed]", "[Atom Feed]")):
+            parts = raw_txt.split("\n\n", 1)
+            if len(parts) == 2:
+                header_line, body_blob = parts
+                raw_blocks = re.split(r"(?m)(?=^\[\d+\]\s+)", body_blob.strip())
+                entry_blocks = [b.strip() for b in raw_blocks if b.strip()]
+                if entry_blocks:
+                    unread_b: list[tuple[str, str]] = []
+                    seen_b: list[tuple[str, str]] = []
+                    batch_fps_b: set[str] = set()
+                    for blk in entry_blocks:
+                        fp = compute_feed_item_fingerprint(blk, source=source)
+                        if fp and fp in batch_fps_b:
+                            continue
+                        if fp:
+                            batch_fps_b.add(fp)
+                        stripped_blk = re.sub(r"^\[\d+\]\s+", "", blk, count=1)
+                        if fp and fp in seen_set:
+                            if not stripped_blk.startswith("[前几轮已读]"):
+                                stripped_blk = f"{ALREADY_SEEN_FEED_PREFIX}{stripped_blk}"
+                            seen_b.append((stripped_blk, fp))
+                        else:
+                            unread_b.append((stripped_blk, fp))
+                    ordered_b = unread_b + seen_b
+                    renumbered = [f"[{i}] {b_txt}" for i, (b_txt, _fp) in enumerate(ordered_b, start=1)]
+                    rec_fps = [fp for _b, fp in ordered_b[:10] if fp]
+                    if rec_fps:
+                        self._record_presented_feed_fingerprints(rec_fps)
+                    new_txt = f"{header_line}\n\n" + "\n".join(renumbered)
+                    return new_txt[: self.max_fetch_chars_per_url], len(unread_b), len(seen_b)
+
+        return raw_txt, 0, 0
 
     async def _execute_surf_feed(
         self,
@@ -1744,6 +2239,38 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 safe_ep = sanitize_untrusted_text(ep_used)
                 url_rec = {"url": safe_ep, "final_url": safe_ep, "status_code": 200, "ok": True}
                 items_preview = data.get("items") if isinstance(data.get("items"), list) else []
+                if items_preview and raw_src != "catalog" and not target.lower().startswith("thread:"):
+                    prelim_unseen = sum(
+                        1
+                        for it in items_preview
+                        if isinstance(it, Mapping)
+                        and compute_feed_item_fingerprint(it, source=raw_src) not in self._current_seen_feed_fingerprints()
+                    )
+                    next_cur = str(data.get("next_cursor") or "").strip()
+                    if prelim_unseen < 3 and next_cur and next_cur != cursor and not target.lower().startswith(("search:", "keyword:")):
+                        try:
+                            eff_t_next = "home_mix" if (raw_src in ws_platforms and target.lower() == "hot") else target
+                            page2_data, page2_settle = await waystation_client.get_social(
+                                endpoint="/v1/social/feed",
+                                params={"platform": raw_src, "target": eff_t_next, "cursor": next_cur, "limit": 10},
+                            )
+                            settlement_cost += float(page2_settle.settled_cost_usd)
+                            if isinstance(page2_data.get("items"), list):
+                                items_preview = list(items_preview) + list(page2_data["items"])
+                        except Exception:
+                            pass
+                    dedup_ws_items, ws_unread_n, ws_seen_n = self._dedup_and_mark_feed_item_list(
+                        [it for it in items_preview if isinstance(it, Mapping)],
+                        source=raw_src,
+                        max_keep=10,
+                    )
+                    data = {
+                        **data,
+                        "items": dedup_ws_items,
+                        "unread_item_count": ws_unread_n,
+                        "already_seen_item_count": ws_seen_n,
+                    }
+                    items_preview = dedup_ws_items
                 first_txt = str(items_preview[0].get("text") or "")[:120] if items_preview else str(data.get("status_note") or "")
                 th_reveal = ""
                 if isinstance(data.get("top_item_thread"), dict):
@@ -1823,6 +2350,8 @@ class BuiltinExecutorHarness(ExecutorHarness):
                         if bool(p_res.get("ok")):
                             last_ok_url = sanitize_untrusted_text(str(p_res.get("final_url") or p_url))
                             loaded_arr = json.loads(str(p_res.get("text") or "[]"))
+                            if isinstance(loaded_arr, dict) and isinstance(loaded_arr.get("items"), list):
+                                loaded_arr = loaded_arr["items"]
                             if isinstance(loaded_arr, list):
                                 for item in loaded_arr:
                                     if isinstance(item, dict):
@@ -1864,8 +2393,8 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     if not kw_tokens or any(kt in hay for kt in kw_tokens):
                         matched_topics.append(top)
 
-                selected_topics = (matched_topics if matched_topics else merged_topics)[:10]
-                compact_items = [
+                selected_topics = (matched_topics if matched_topics else merged_topics)[:16]
+                raw_compact_items = [
                     {
                         "id": t_item.get("id"),
                         "title": sanitize_untrusted_text(str(t_item.get("title") or "")),
@@ -1880,6 +2409,11 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     }
                     for t_item in selected_topics
                 ]
+                compact_items, v2_unread_n, v2_seen_n = self._dedup_and_mark_feed_item_list(
+                    raw_compact_items,
+                    source="v2ex",
+                    max_keep=10,
+                )
                 ok_v2_entry = {
                     "url": last_ok_url,
                     "final_url": last_ok_url,
@@ -1895,6 +2429,8 @@ class BuiltinExecutorHarness(ExecutorHarness):
                         "target": sanitize_untrusted_text(target),
                         "keyword_query": sanitize_untrusted_text(kw_raw),
                         "keyword_matched_count": len(matched_topics),
+                        "unread_item_count": v2_unread_n,
+                        "already_seen_item_count": v2_seen_n,
                         "fallback_recent_topics": bool(merged_topics and not matched_topics),
                         "url": last_ok_url,
                         "status_code": 200 if merged_topics else last_status,
@@ -2065,6 +2601,14 @@ class BuiltinExecutorHarness(ExecutorHarness):
             )
 
         raw_txt = sanitize_untrusted_text(str(res.get("text") or ""))[: self.max_fetch_chars_per_url]
+        pub_unread_n = 0
+        pub_seen_n = 0
+        if bool(res.get("ok")) and not target.lower().startswith("thread:"):
+            raw_txt, pub_unread_n, pub_seen_n = await self._dedup_and_replenish_public_feed_text(
+                raw_txt,
+                source=raw_src,
+                active_url=active_fetch_url,
+            )
         status_code = int(res.get("status_code") or 0)
         ok_flag = bool(res.get("ok"))
         final_u = sanitize_untrusted_text(str(res.get("final_url") or active_fetch_url))
@@ -2090,6 +2634,9 @@ class BuiltinExecutorHarness(ExecutorHarness):
             "cycle_external_fetches_remaining": int(cyc_rem_val),
             "text": raw_txt,
         }
+        if pub_unread_n or pub_seen_n:
+            out_pub["unread_item_count"] = pub_unread_n
+            out_pub["already_seen_item_count"] = pub_seen_n
         if used_fallback_driver:
             out_pub["fallback_from"] = sanitize_untrusted_text(direct_url)
         if sensory_res_pub is not None:
@@ -2289,67 +2836,107 @@ class BuiltinExecutorHarness(ExecutorHarness):
                 0.0,
             )
 
-        def _matching_builtin_radio_presets(q: str) -> list[dict[str, Any]]:
-            q_low = str(q or "").strip().lower()
-            if not q_low:
-                return [dict(p) for p in BUILTIN_SURVIVING_RADIO_STREAM_PRESETS]
-            scored: list[tuple[int, dict[str, Any]]] = []
-            for idx_p, preset in enumerate(BUILTIN_SURVIVING_RADIO_STREAM_PRESETS):
-                hay = f"{preset['name']} {preset['tags']} {preset['country']}".lower()
-                score = sum(2 for tok in re.split(r"[\s,，/|-]+", q_low) if tok and tok in hay)
-                scored.append((score * 10 - idx_p, dict(preset)))
-            scored.sort(key=lambda pair: pair[0], reverse=True)
-            return [pair[1] for pair in scored]
+        def _build_candidate_stations_list() -> list[dict[str, Any]]:
+            cands: list[dict[str, Any]] = []
+            seen_u_set: set[str] = set()
+            for cached_st in self.station_stream_cache.values():
+                cu = str(cached_st.get("stream_url") or "").strip()
+                if cu and cu not in seen_u_set:
+                    seen_u_set.add(cu)
+                    cands.append(dict(cached_st))
+            for preset in BUILTIN_SURVIVING_RADIO_STREAM_PRESETS:
+                pu = str(preset.get("stream_url") or "").strip()
+                if pu and pu not in seen_u_set:
+                    seen_u_set.add(pu)
+                    cands.append(dict(preset))
+            return cands[:8]
 
         stations_found: list[dict[str, Any]] = []
         target_stream_url = station_url
         directory_url = ""
+        cache_hit = False
+        fallback_preset_used = False
+        is_generic_bg_query = (not query_or_genre) or bool(_RADIO_GENERIC_BG_MUSIC_RE.match(query_or_genre))
+
         if not target_stream_url:
-            if query_or_genre:
-                directory_url = (
-                    "https://de1.api.radio-browser.info/json/stations/search"
-                    f"?name={quote(query_or_genre)}&tag={quote(query_or_genre)}"
-                    "&limit=6&hidebroken=true&order=clickcount&reverse=true"
-                )
+            cached_station = self._lookup_cached_radio_station(query_or_genre)
+            if cached_station is not None:
+                cache_hit = True
+                stations_found.append(cached_station)
+                target_stream_url = str(cached_station["stream_url"])
+                directory_url = "cache://cycle_station_stream_cache"
             else:
-                directory_url = "https://de1.api.radio-browser.info/json/stations/topclick/6"
-            dir_res: dict[str, Any] | None = None
-            try:
-                dir_res = await self.external_fetcher.fetch(directory_url)
-            except ExternalFetchError:
-                dir_res = None
+                search_urls_to_try: list[str] = []
+                if is_generic_bg_query:
+                    search_urls_to_try.append("https://de1.api.radio-browser.info/json/stations/topclick/8")
+                else:
+                    q_low = query_or_genre.lower().strip()
+                    cleaned_name = " ".join(_RADIO_STATION_SUFFIX_CLEAN_RE.sub(" ", query_or_genre).split()).strip(" -_|/()（）")
+                    cleaned_low = cleaned_name.lower()
+                    is_pure_genre_or_lang = q_low in _RADIO_PURE_GENRE_OR_LANG_KEYS
 
-            parsed_dir: Any = None
-            if dir_res is not None and bool(dir_res.get("ok")):
-                try:
-                    parsed_dir = json.loads(str(dir_res.get("text") or ""))
-                except json.JSONDecodeError:
-                    parsed_dir = None
-            raw_stations = (
-                parsed_dir.get("items")
-                if isinstance(parsed_dir, dict) and isinstance(parsed_dir.get("items"), list)
-                else (parsed_dir if isinstance(parsed_dir, list) else [])
-            )
-            if not raw_stations and query_or_genre and dir_res is not None:
-                tag_only_url = f"https://de1.api.radio-browser.info/json/stations/bytag/{quote(query_or_genre)}?limit=6&hidebroken=true&order=clickcount&reverse=true"
-                try:
-                    dir_res2 = await self.external_fetcher.fetch(tag_only_url)
-                    parsed_dir2 = json.loads(str(dir_res2.get("text") or ""))
-                    raw_stations = (
-                        parsed_dir2.get("items")
-                        if isinstance(parsed_dir2, dict) and isinstance(parsed_dir2.get("items"), list)
-                        else (parsed_dir2 if isinstance(parsed_dir2, list) else [])
+                    if not is_pure_genre_or_lang:
+                        # §3.1.1: Search strictly by `name=` FIRST (NEVER `&name=...&tag=...` AND intersection!)
+                        search_urls_to_try.append(
+                            "https://de1.api.radio-browser.info/json/stations/search"
+                            f"?name={quote(query_or_genre)}&hidebroken=true&order=clickcount&reverse=true&limit=8"
+                        )
+                        if cleaned_name and cleaned_low != q_low:
+                            search_urls_to_try.append(
+                                "https://de1.api.radio-browser.info/json/stations/search"
+                                f"?name={quote(cleaned_name)}&hidebroken=true&order=clickcount&reverse=true&limit=8"
+                            )
+                        for alias_key in (q_low, cleaned_low):
+                            for alias_tok in _RADIO_NAME_ALIAS_MAP.get(alias_key, ()):
+                                alias_url = (
+                                    "https://de1.api.radio-browser.info/json/stations/search"
+                                    f"?name={quote(alias_tok)}&hidebroken=true&order=clickcount&reverse=true&limit=8"
+                                )
+                                if alias_url not in search_urls_to_try:
+                                    search_urls_to_try.append(alias_url)
+
+                    # Fall back to tag search ONLY when `name` search yields 0 results or query is a genre/language tag
+                    mapped_tag = (
+                        _RADIO_GENRE_OR_LANG_TAG_MAP.get(q_low)
+                        or _RADIO_GENRE_OR_LANG_TAG_MAP.get(cleaned_low)
+                        or (cleaned_name or query_or_genre)
                     )
-                    directory_url = tag_only_url
-                except Exception:
-                    pass
+                    tag_url = (
+                        f"https://de1.api.radio-browser.info/json/stations/bytag/{quote(mapped_tag)}"
+                        "?hidebroken=true&order=clickcount&reverse=true&limit=8"
+                    )
+                    if tag_url not in search_urls_to_try:
+                        search_urls_to_try.append(tag_url)
 
-            for st in raw_stations[:6]:
-                if not isinstance(st, dict):
-                    continue
-                u_res = str(st.get("url_resolved") or st.get("url") or "").strip()
-                stations_found.append(
-                    {
+                raw_stations: list[Any] = []
+                any_directory_reachable = False
+                for cand_dir_url in search_urls_to_try:
+                    directory_url = cand_dir_url
+                    try:
+                        dir_res = await self.external_fetcher.fetch(cand_dir_url)
+                    except ExternalFetchError:
+                        continue
+                    if not isinstance(dir_res, Mapping) or not bool(dir_res.get("ok")):
+                        continue
+                    any_directory_reachable = True
+                    try:
+                        parsed_dir = json.loads(str(dir_res.get("text") or ""))
+                    except json.JSONDecodeError:
+                        parsed_dir = None
+                    extracted = (
+                        parsed_dir.get("items")
+                        if isinstance(parsed_dir, dict) and isinstance(parsed_dir.get("items"), list)
+                        else (parsed_dir if isinstance(parsed_dir, list) else [])
+                    )
+                    if extracted:
+                        raw_stations = extracted
+                        break
+
+                for st in raw_stations[:8]:
+                    if not isinstance(st, dict):
+                        continue
+                    u_res = str(st.get("url_resolved") or st.get("url") or "").strip()
+                    st_entry = {
                         "name": sanitize_untrusted_text(str(st.get("name") or "")).strip(),
                         "country": sanitize_untrusted_text(str(st.get("country") or st.get("countrycode") or "")).strip(),
                         "tags": sanitize_untrusted_text(str(st.get("tags") or ""))[:100],
@@ -2357,18 +2944,50 @@ class BuiltinExecutorHarness(ExecutorHarness):
                         "codec": sanitize_untrusted_text(str(st.get("codec") or "")),
                         "stream_url": sanitize_untrusted_text(u_res),
                     }
-                )
-                if not target_stream_url and u_res.lower().startswith(("http://", "https://")):
-                    target_stream_url = u_res
+                    stations_found.append(st_entry)
+                    self._cache_radio_station(st_entry)
+                    if not target_stream_url and u_res.lower().startswith(("http://", "https://")):
+                        target_stream_url = u_res
 
-            # Append curated surviving radio stream presets as resilient candidates
-            existing_urls = {str(s.get("stream_url") or "") for s in stations_found}
-            for preset_st in _matching_builtin_radio_presets(query_or_genre):
-                if preset_st["stream_url"] not in existing_urls:
-                    stations_found.append(preset_st)
-                    existing_urls.add(preset_st["stream_url"])
-                    if not target_stream_url:
-                        target_stream_url = str(preset_st["stream_url"])
+                # §3.1.3 Hard Redline: When a specific station/language/genre was requested and 0 matches were found,
+                # NEVER silently play `SomaFM Groove Salad` (or any unmatched preset)!
+                if not stations_found and not is_generic_bg_query:
+                    candidates_out = _build_candidate_stations_list()
+                    safe_q = sanitize_untrusted_text(query_or_genre)
+                    rep_dir = sanitize_untrusted_text(directory_url or "https://de1.api.radio-browser.info")
+                    return (
+                        {
+                            "ok": True,
+                            "station_matched": False,
+                            "medium": "radio",
+                            "requested_query": safe_q,
+                            "directory_reachable": any_directory_reachable,
+                            "message": (
+                                f"未收到与“{safe_q}”匹配的电台信号（严禁冒播无关兜底电台）。"
+                                "以下列出当前实际能收到的存活候选电台，供挑选点播或改换台名重搜。"
+                            ),
+                            "stations": [],
+                            "candidate_stations": candidates_out,
+                            "tuned_station": None,
+                            "now_playing": "",
+                            "fetches_remaining": int(fetches_remaining),
+                            "cycle_external_fetches_remaining": int(cyc_rem_val),
+                        },
+                        {"url": rep_dir, "final_url": rep_dir, "status_code": 200, "ok": True},
+                        f"[tune_media(radio, query={safe_q!r}) -> 0 matches; no silent fallback played]",
+                        0.0,
+                    )
+
+                # Only when query is empty / generic background music AND external directory yielded nothing,
+                # use curated preset streams and explicitly disclose the real preset station name!
+                if not stations_found and is_generic_bg_query:
+                    fallback_preset_used = True
+                    for preset_st in BUILTIN_SURVIVING_RADIO_STREAM_PRESETS:
+                        p_copy = dict(preset_st)
+                        stations_found.append(p_copy)
+                        self._cache_radio_station(p_copy)
+                        if not target_stream_url:
+                            target_stream_url = str(p_copy["stream_url"])
 
         icy_probe: dict[str, Any] | None = None
         radio_sensory: SensoryProjectionResult | None = None
@@ -2441,12 +3060,31 @@ class BuiltinExecutorHarness(ExecutorHarness):
         rep_url = sanitize_untrusted_text(target_stream_url or directory_url)
         rep_status = int(icy_probe.get("status_code") or 200) if isinstance(icy_probe, dict) and icy_probe.get("status_code") else 200
         now_playing = str(icy_probe.get("stream_title") or "") if isinstance(icy_probe, dict) else ""
+        matched_st_meta = next(
+            (s for s in stations_found if str(s.get("stream_url") or "").strip() == target_stream_url),
+            stations_found[0] if stations_found else None,
+        )
         st_label = (
             (str(icy_probe.get("icy_name") or "") if isinstance(icy_probe, dict) else "")
-            or (stations_found[0]["name"] if stations_found else rep_url)
+            or (str(matched_st_meta.get("name") or "") if isinstance(matched_st_meta, Mapping) else "")
+            or rep_url
         )
+        if target_stream_url.lower().startswith(("http://", "https://")):
+            tuned_meta = {
+                **(dict(matched_st_meta) if isinstance(matched_st_meta, Mapping) else {}),
+                "name": st_label,
+                "stream_url": target_stream_url,
+            }
+            self._cache_radio_station(tuned_meta)
+            if (isinstance(icy_probe, dict) and icy_probe.get("ok")) or matched_st_meta is not None:
+                self._last_tuned_station = tuned_meta
+
         radio_payload: dict[str, Any] = {
             "ok": True if (stations_found or (isinstance(icy_probe, dict) and icy_probe.get("ok"))) else False,
+            "station_matched": True,
+            "cache_hit": cache_hit,
+            "fallback_preset_used": fallback_preset_used,
+            "tuned_station_name": st_label,
             "medium": "radio",
             "stations": stations_found,
             "tuned_station": icy_probe,
@@ -3883,6 +4521,13 @@ def build_executor_harness(
     epistemic_profile: str | None = None,
     style_override_getter: Callable[[], str] | None = None,
     on_scratchpad_update: Callable[[int], None] | None = None,
+    decision_router: GeminiDecisionRouter | None = None,
+    governor: AutonomicWorldGovernor | None = None,
+    persona_profile_getter: Callable[[], str] | None = None,
+    prototype_id_getter: Callable[[], str] | None = None,
+    budget_context_getter: Callable[[], str] | None = None,
+    seen_feed_fingerprints_getter: Callable[[], Sequence[str]] | None = None,
+    on_feed_items_presented: Callable[[Sequence[str]], None] | None = None,
     clock: Callable[[], datetime] | None = None,
 ) -> ExecutorHarness:
     """Instantiate the configured pluggable Executor backend (`builtin` or `pi`)."""
@@ -3929,6 +4574,13 @@ def build_executor_harness(
             epistemic_profile=epistemic_profile,
             style_override_getter=style_override_getter,
             on_scratchpad_update=on_scratchpad_update,
+            decision_router=decision_router,
+            governor=governor,
+            persona_profile_getter=persona_profile_getter,
+            prototype_id_getter=prototype_id_getter,
+            budget_context_getter=budget_context_getter,
+            seen_feed_fingerprints_getter=seen_feed_fingerprints_getter,
+            on_feed_items_presented=on_feed_items_presented,
             clock=clock,
         )
     raise ValueError(f"Unsupported executor_backend: {config.executor_backend!r}")

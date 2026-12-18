@@ -12,11 +12,14 @@ import concurrent.futures
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import hashlib
+import hmac
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 from typing import Any
 
@@ -181,6 +184,7 @@ class TravelerAccountRecord:
     openrouter_child_api_key: str = field(default="", repr=False)
     openrouter_key_label: str = ""
     openrouter_limit_usd: float = 0.0
+    waystation_token_sha256: str = field(default="", repr=False)
 
     @property
     def balance_usd(self) -> float:
@@ -276,6 +280,34 @@ class UsageEventRecord:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class OrganSubsidizedEventRecord:
+    """Mother-port organ-subsidized accounting event (`$0.000000` charged to Traveler personal balance)."""
+
+    id: int
+    traveler_id: str
+    endpoint: str
+    requested_model: str
+    response_model: str
+    organ_input_tokens: int
+    organ_cost_nano_usd: int
+    balance_after_nano_usd: int
+    created_at_utc: str
+    traveler_billed_cost_nano_usd: int = 0
+
+    @property
+    def organ_cost_usd(self) -> float:
+        return round(nano_usd_to_usd_float(self.organ_cost_nano_usd), 9)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **asdict(self),
+            "organ_subsidized": True,
+            "organ_cost_usd": self.organ_cost_usd,
+            "traveler_billed_cost_usd": 0.0,
+        }
 
 
 class WaystationLedger:
@@ -375,6 +407,30 @@ class WaystationLedger:
 
                 CREATE INDEX IF NOT EXISTS idx_usage_events_traveler
                     ON usage_events (traveler_id, id);
+
+                CREATE TABLE IF NOT EXISTS organ_subsidized_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    traveler_id TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    requested_model TEXT NOT NULL,
+                    response_model TEXT NOT NULL,
+                    organ_input_tokens INTEGER NOT NULL DEFAULT 0,
+                    organ_cost_nano_usd INTEGER NOT NULL DEFAULT 0,
+                    balance_after_nano_usd INTEGER NOT NULL DEFAULT 0,
+                    created_at_utc TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_organ_subsidized_events_traveler
+                    ON organ_subsidized_events (traveler_id, id);
+
+                CREATE TABLE IF NOT EXISTS organ_credentials (
+                    organ_id TEXT PRIMARY KEY,
+                    openrouter_key_hash TEXT NOT NULL DEFAULT '',
+                    openrouter_child_api_key TEXT NOT NULL DEFAULT '',
+                    openrouter_key_label TEXT NOT NULL DEFAULT '',
+                    openrouter_limit_usd REAL NOT NULL DEFAULT 0.0,
+                    updated_at_utc TEXT NOT NULL
+                );
                 """
             )
             traveler_cols = {
@@ -387,6 +443,7 @@ class WaystationLedger:
                 ("openrouter_child_api_key", "TEXT NOT NULL DEFAULT ''"),
                 ("openrouter_key_label", "TEXT NOT NULL DEFAULT ''"),
                 ("openrouter_limit_usd", "REAL NOT NULL DEFAULT 0.0"),
+                ("waystation_token_sha256", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in traveler_cols:
                     conn.execute(f"ALTER TABLE travelers ADD COLUMN {col_name} {col_ddl};")
@@ -441,6 +498,9 @@ class WaystationLedger:
             ),
             openrouter_key_label=str(row["openrouter_key_label"] or "") if "openrouter_key_label" in keys else "",
             openrouter_limit_usd=float(row["openrouter_limit_usd"] or 0.0) if "openrouter_limit_usd" in keys else 0.0,
+            waystation_token_sha256=(
+                str(row["waystation_token_sha256"] or "") if "waystation_token_sha256" in keys else ""
+            ),
         )
 
     def register_traveler(
@@ -693,6 +753,205 @@ class WaystationLedger:
         try:
             row = conn.execute("SELECT * FROM travelers WHERE traveler_id = ?", (clean_id,)).fetchone()
             return self._row_to_traveler(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def issue_traveler_bearer_token(
+        self,
+        traveler_id: str,
+        *,
+        token: str | None = None,
+        now: datetime | None = None,
+    ) -> str:
+        """Mint or bind a `sk-way-...` Bearer token for a whitelisted Traveler, persisting ONLY its SHA-256 digest."""
+        clean_id = str(traveler_id or "").strip()
+        if not clean_id:
+            raise ValueError("traveler_id cannot be empty")
+        if token is not None and str(token).strip():
+            raw_tok = str(token).strip()
+            if not raw_tok.startswith("sk-way-") or len(raw_tok) < 12:
+                raise ValueError("Waystation Bearer token must start with 'sk-way-' and be >= 12 chars.")
+        else:
+            raw_tok = f"sk-way-{secrets.token_hex(24)}"
+        tok_sha = hashlib.sha256(raw_tok.encode("utf-8")).hexdigest()
+        now_iso = format_utc_iso(now or datetime.now(timezone.utc))
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute("SELECT * FROM travelers WHERE traveler_id = ?", (clean_id,)).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK;")
+                raise WaystationLedgerError(f"Unknown traveler_id: {clean_id!r}")
+            conflict = conn.execute(
+                "SELECT traveler_id FROM travelers WHERE waystation_token_sha256 = ? AND traveler_id != ?",
+                (tok_sha, clean_id),
+            ).fetchone()
+            if conflict is not None:
+                conn.execute("ROLLBACK;")
+                raise WaystationLedgerError("Waystation Bearer token digest collision with another traveler.")
+            conn.execute(
+                "UPDATE travelers SET waystation_token_sha256 = ?, updated_at_utc = ? WHERE traveler_id = ?",
+                (tok_sha, now_iso, clean_id),
+            )
+            conn.execute("COMMIT;")
+            return raw_tok
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+    def get_traveler_by_bearer_token(self, raw_token: str) -> TravelerAccountRecord | None:
+        """Look up a whitelisted Traveler by `sk-way-...` Bearer token using SHA-256 + constant-time verification."""
+        clean_tok = str(raw_token or "").strip()
+        if not clean_tok.startswith("sk-way-") or len(clean_tok) < 12:
+            return None
+        tok_sha = hashlib.sha256(clean_tok.encode("utf-8")).hexdigest()
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM travelers WHERE waystation_token_sha256 = ?",
+                (tok_sha,),
+            ).fetchone()
+            if row is None:
+                return None
+            rec = self._row_to_traveler(row)
+            if not rec.waystation_token_sha256 or not hmac.compare_digest(rec.waystation_token_sha256, tok_sha):
+                return None
+            return rec
+        finally:
+            conn.close()
+
+    def get_organ_credential(self, organ_id: str) -> dict[str, Any] | None:
+        clean_oid = str(organ_id or "").strip()
+        if not clean_oid:
+            return None
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM organ_credentials WHERE organ_id = ?", (clean_oid,)).fetchone()
+            if row is None:
+                return None
+            return {
+                "organ_id": str(row["organ_id"]),
+                "openrouter_key_hash": str(row["openrouter_key_hash"] or ""),
+                "openrouter_child_api_key": str(row["openrouter_child_api_key"] or ""),
+                "openrouter_key_label": str(row["openrouter_key_label"] or ""),
+                "openrouter_limit_usd": float(row["openrouter_limit_usd"] or 0.0),
+                "updated_at_utc": str(row["updated_at_utc"] or ""),
+            }
+        finally:
+            conn.close()
+
+    def save_organ_credential(
+        self,
+        *,
+        organ_id: str,
+        openrouter_key_hash: str,
+        openrouter_child_api_key: str,
+        openrouter_key_label: str,
+        openrouter_limit_usd: float,
+        now: datetime | None = None,
+    ) -> None:
+        clean_oid = str(organ_id or "").strip()
+        if not clean_oid:
+            raise ValueError("organ_id cannot be empty")
+        now_iso = format_utc_iso(now or datetime.now(timezone.utc))
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                INSERT INTO organ_credentials (
+                    organ_id, openrouter_key_hash, openrouter_child_api_key,
+                    openrouter_key_label, openrouter_limit_usd, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(organ_id) DO UPDATE SET
+                    openrouter_key_hash = excluded.openrouter_key_hash,
+                    openrouter_child_api_key = excluded.openrouter_child_api_key,
+                    openrouter_key_label = excluded.openrouter_key_label,
+                    openrouter_limit_usd = excluded.openrouter_limit_usd,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (
+                    clean_oid,
+                    str(openrouter_key_hash or ""),
+                    str(openrouter_child_api_key or ""),
+                    str(openrouter_key_label or ""),
+                    max(0.0, float(openrouter_limit_usd)),
+                    now_iso,
+                ),
+            )
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+    def record_organ_subsidized_usage(
+        self,
+        *,
+        traveler_id: str,
+        endpoint: str,
+        requested_model: str,
+        response_model: str,
+        organ_input_tokens: int,
+        organ_cost_nano_usd: int,
+        now: datetime | None = None,
+    ) -> OrganSubsidizedEventRecord:
+        """Record a Mother-Port organ-subsidized call (`/v1/decisions`) with STRICTLY `$0.000000` personal deduction."""
+        clean_in_tok = max(0, int(organ_input_tokens))
+        clean_organ_cost = max(0, int(organ_cost_nano_usd))
+        now_iso = format_utc_iso(now or datetime.now(timezone.utc))
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            t_row = conn.execute("SELECT * FROM travelers WHERE traveler_id = ?", (traveler_id,)).fetchone()
+            if t_row is None:
+                conn.execute("ROLLBACK;")
+                raise WaystationLedgerError(f"Unknown traveler_id: {traveler_id!r}")
+            traveler = self._row_to_traveler(t_row)
+
+            # Strictly ZERO mutation of `balance_nano_usd` or `total_spent_nano_usd`!
+            cur = conn.execute(
+                """
+                INSERT INTO organ_subsidized_events (
+                    traveler_id, endpoint, requested_model, response_model,
+                    organ_input_tokens, organ_cost_nano_usd, balance_after_nano_usd, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    traveler_id,
+                    str(endpoint),
+                    str(requested_model),
+                    str(response_model),
+                    clean_in_tok,
+                    clean_organ_cost,
+                    int(traveler.balance_nano_usd),
+                    now_iso,
+                ),
+            )
+            ev_id = int(cur.lastrowid or 0)
+            conn.execute("COMMIT;")
+            return OrganSubsidizedEventRecord(
+                id=ev_id,
+                traveler_id=traveler_id,
+                endpoint=str(endpoint),
+                requested_model=str(requested_model),
+                response_model=str(response_model),
+                organ_input_tokens=clean_in_tok,
+                organ_cost_nano_usd=clean_organ_cost,
+                balance_after_nano_usd=int(traveler.balance_nano_usd),
+                created_at_utc=now_iso,
+                traveler_billed_cost_nano_usd=0,
+            )
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
         finally:
             conn.close()
 
@@ -1114,6 +1373,16 @@ class WaystationLedger:
                 """,
                 (traveler_id,),
             ).fetchall()[0]
+            organ_agg = conn.execute(
+                """
+                SELECT COUNT(*) AS organ_call_count,
+                       COALESCE(SUM(organ_input_tokens), 0) AS sum_organ_in,
+                       COALESCE(SUM(organ_cost_nano_usd), 0) AS sum_organ_cost
+                  FROM organ_subsidized_events
+                 WHERE traveler_id = ?
+                """,
+                (traveler_id,),
+            ).fetchall()[0]
         finally:
             conn.close()
 
@@ -1124,6 +1393,9 @@ class WaystationLedger:
         sum_comp = int(usage_agg["sum_comp"]) if usage_agg is not None else 0
         sum_cached = int(usage_agg["sum_cached"]) if usage_agg is not None else 0
         sum_upstream = int(usage_agg["sum_upstream_cost"]) if usage_agg is not None else 0
+        organ_calls = int(organ_agg["organ_call_count"]) if organ_agg is not None else 0
+        organ_in_tok = int(organ_agg["sum_organ_in"]) if organ_agg is not None else 0
+        organ_cost_nano = int(organ_agg["sum_organ_cost"]) if organ_agg is not None else 0
 
         summary: dict[str, Any] = {
             "traveler_id": traveler.traveler_id,
@@ -1149,6 +1421,14 @@ class WaystationLedger:
             "total_prompt_tokens": sum_prompt,
             "total_completion_tokens": sum_comp,
             "total_cached_tokens": sum_cached,
+            "organ_subsidized_decisions": {
+                "organ_subsidized": True,
+                "call_count": organ_calls,
+                "organ_input_tokens": organ_in_tok,
+                "organ_cost_nano_usd": organ_cost_nano,
+                "organ_cost_usd": round(nano_usd_to_usd_float(organ_cost_nano), 9),
+                "traveler_billed_cost_usd": 0.0,
+            },
             "recent_topup_tx_hashes": recent_tx,
             "closed_at_utc": traveler.closed_at_utc,
         }

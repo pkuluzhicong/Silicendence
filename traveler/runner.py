@@ -55,7 +55,22 @@ from harness.config import (
     default_x402_scout_model,
 )
 from harness.context import ContextAssembler, ToolCallRecord, TurnMessage
-from harness.executor import BuiltinExecutorHarness, ExecutorHarness, ExecutorTurnResult, build_executor_harness
+from harness.decision import (
+    AMNESIA_REPEAT_PROB_THRESHOLD,
+    GeminiDecisionRouter,
+    PERSONA_DRIFT_SCORE_THRESHOLD,
+    PostUtteranceDecision,
+    auto_append_workspace_harvest_to_scratchpad,
+    build_amnesia_repeat_proprioception,
+    summarize_result_oriented_day_trace,
+)
+from harness.executor import (
+    BuiltinExecutorHarness,
+    ExecutorHarness,
+    ExecutorTurnResult,
+    MAX_SEEN_SURF_FEED_FINGERPRINTS,
+    build_executor_harness,
+)
 from harness.external import ExternalFetchError, ExternalTextFetcher
 from harness.gateway import (
     RAW_MEMORY_TAG_OVERHEAD_CAP,
@@ -76,6 +91,7 @@ from harness.governor import (
     AutonomicVisibilityPolicy,
     AutonomicWorldGovernor,
     GovernorCycleTelemetry,
+    MidWakeDriftSignal,
     count_frontier_seed_items,
     detect_persona_ooc_or_agent_drift,
     is_offline_mocked_llm_adapter,
@@ -112,6 +128,7 @@ from harness.principal import (
     detect_effective_workspace_architecture_mode,
     execute_native_user_slot_wake_turn,
     execute_workspace_tree_wake_turn,
+    format_honest_awakening_time_banner,
     format_principal_gate_status_header,
     is_empty_or_standby_workspace_utterance,
     parse_mail_move_payload,
@@ -295,11 +312,11 @@ INITIAL_TRAVELER_MEMORY_TEMPLATE = """# MEMORY.md — 随身日记与旅途留�
 - 刚安顿下来还没顾上细翻包里的旧纸片，等醒来有精神了再慢慢看、顺手逛逛外头热闹。[c:0000]
 """
 
-INITIAL_TRAVELER_FRONTIER_TEMPLATE = """# FRONTIER.md — 心头未解好奇与数字生计火种本
+INITIAL_TRAVELER_FRONTIER_TEMPLATE = """# FRONTIER.md — 心头未解好奇与随手火种本
 
-## 手头惦记的好奇心与生计小火种
+## 手头惦记的好奇心与路上小念想
 - 先去随身包（`vault/`）里翻翻留下的旧底片，挑几处有意思的老印象顺手核核看；要是哪条旧账查清了或撞上没电子化的硬墙，坦然止损翻篇就行，别把这本子当成清空就算交差的待办单。
-- 白天刷社交热帖、拧电台听真声，或是看眼账本里只出不进的路费续航时，要是撞见什么反常新鲜事、独立小产品门道，或是“没肉身、有算力和链上钱包在外头怎么合规挣点 USDC 路费”的具体小念头，睡前随手留一两颗真让自己心痒的火种下次接着探。
+- 白天刷社区热帖、拧开电台听真声，或是随便逛外头世界时，要是撞见什么让人心头一动的人情故事、地方旧闻或奇怪新鲜事，睡前随手留一两颗真让自己心痒的念想下次接着逛（想给家里老友寄张明信片闲聊几句也随时自便）。
 """
 
 
@@ -607,6 +624,7 @@ class TravelerRuntimeState:
     consecutive_healthy_flow_cycles: int = 0
     genesis_governor_cast: bool = False
     recent_ambient_fingerprints: list[str] = field(default_factory=list)
+    seen_surf_feed_fingerprints: list[str] = field(default_factory=list)
 
     @classmethod
     def load(cls, path: Path) -> TravelerRuntimeState:
@@ -668,6 +686,9 @@ class TravelerRuntimeState:
             recent_ambient_fingerprints=[
                 str(fp).strip() for fp in (raw.get("recent_ambient_fingerprints") or []) if str(fp).strip()
             ][-32:],
+            seen_surf_feed_fingerprints=[
+                str(fp).strip() for fp in (raw.get("seen_surf_feed_fingerprints") or []) if str(fp).strip()
+            ][-MAX_SEEN_SURF_FEED_FINGERPRINTS:],
         )
 
     def save(self, path: Path, *, vault_dir: Path | None = None) -> None:
@@ -715,6 +736,9 @@ class TravelerRuntimeState:
             "consecutive_healthy_flow_cycles": int(self.consecutive_healthy_flow_cycles),
             "genesis_governor_cast": bool(self.genesis_governor_cast),
             "recent_ambient_fingerprints": [str(fp) for fp in self.recent_ambient_fingerprints[-32:]],
+            "seen_surf_feed_fingerprints": [
+                str(fp) for fp in self.seen_surf_feed_fingerprints[-MAX_SEEN_SURF_FEED_FINGERPRINTS:]
+            ],
         }
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -3595,6 +3619,7 @@ class TravelerRunner:
         executor_adapter: LLMAdapter | None = None,
         executor_harness: ExecutorHarness | None = None,
         governor_adapter: LLMAdapter | None = None,
+        decision_router: GeminiDecisionRouter | None = None,
         charter: TravelerCharter | None = None,
         runtime_config: TravelerRuntimeConfig | None = None,
         beacon_poller: BeaconPoller | None = None,
@@ -3623,6 +3648,7 @@ class TravelerRunner:
 
         self.primary_adapter = primary_adapter
         self.mirror_adapter = mirror_adapter
+        self._explicit_decision_router = decision_router
         if executor_adapter is not None or scout_adapter is not None:
             resolved_exec_adapter = executor_adapter or scout_adapter or primary_adapter
         elif isinstance(primary_adapter, MockLLMAdapter):
@@ -4174,6 +4200,7 @@ class TravelerRunner:
         cycle_sensory_budget: CycleSensoryBudget | None = None,
         autonomic_proprioception_override: AutonomicProprioception | None = None,
         silence_wake_proprioception: bool = False,
+        wake_step: int | None = None,
     ) -> SomaticReadings:
         last_sleep_dt = parse_utc_iso(state.last_sleep_at)
         elapsed_s = max(0.0, (now_utc - last_sleep_dt).total_seconds())
@@ -4250,6 +4277,7 @@ class TravelerRunner:
             ),
             autonomic_proprioception=resolved_prop,
             cycle_sensory_budget=cycle_sensory_budget,
+            wake_step=wake_step,
         )
 
     @staticmethod
@@ -4302,6 +4330,8 @@ class TravelerRunner:
         ambient_pulse_xml: str = "",
         max_inbound_mails: int = 3,
         max_inbound_chars: int = 4000,
+        awakening_time_banner: str = "",
+        scratchpad_text: str = "",
     ) -> str:
         safe_mem = sanitize_untrusted_text(memory_md)
         safe_front = sanitize_untrusted_text(frontier_md)
@@ -4326,7 +4356,11 @@ class TravelerRunner:
                     "将在后续周期自动分批展开（本轮也可通过 read_workspace_state(target='inbox', offset=..., limit=...) 分页查看）。]"
                 )
             mail_block = "\n\n---\n\n".join(rendered_letters)
+        time_prefix = ""
+        if awakening_time_banner and str(awakening_time_banner).strip():
+            time_prefix = f"=== [0] AWAKENING TIME SPAN ===\n{sanitize_untrusted_text(str(awakening_time_banner).strip())}\n\n"
         base = (
+            f"{time_prefix}"
             "=== [1] CURRENT MEMORY.md ===\n"
             f"{safe_mem}\n\n"
             "=== [2] CURRENT FRONTIER.md ===\n"
@@ -4335,7 +4369,7 @@ class TravelerRunner:
             f"{mail_block}"
         )
         if workspace_registry is not None:
-            desk_block = workspace_registry.render_bootstrap_desk_directory()
+            desk_block = workspace_registry.render_bootstrap_desk_directory(scratchpad_text=scratchpad_text)
             amb_body = (
                 ambient_pulse_xml.strip()
                 if (ambient_pulse_xml and ambient_pulse_xml.strip())
@@ -5117,6 +5151,7 @@ class TravelerRunner:
                 now_utc=step_start_dt,
                 rng=self.rng,
                 skip_network_fetch=skip_net,
+                epistemic_profile=self.config.epistemic_profile,
             )
             ambient_xml = ambient_res.xml_block
             ambient_live_items = ambient_res.live_item_count
@@ -5152,6 +5187,27 @@ class TravelerRunner:
                     },
                 )
 
+        live_seen_surf_fingerprints = list(state.seen_surf_feed_fingerprints[-MAX_SEEN_SURF_FEED_FINGERPRINTS:])
+
+        def _record_traveler_surf_feed_seen(new_fps: Any) -> None:
+            for fp in new_fps or ():
+                s_fp = str(fp).strip()
+                if not s_fp:
+                    continue
+                if s_fp in live_seen_surf_fingerprints:
+                    live_seen_surf_fingerprints.remove(s_fp)
+                live_seen_surf_fingerprints.append(s_fp)
+            if len(live_seen_surf_fingerprints) > MAX_SEEN_SURF_FEED_FINGERPRINTS:
+                del live_seen_surf_fingerprints[:-MAX_SEEN_SURF_FEED_FINGERPRINTS]
+
+        elapsed_for_banner = max(0.0, (step_start_dt - parse_utc_iso(state.last_sleep_at)).total_seconds())
+        awakening_banner = format_honest_awakening_time_banner(elapsed_for_banner, cycle_id=cycle_id)
+        boot_scratchpad = (
+            self.paths.scratchpad_md.read_text(encoding="utf-8")
+            if self.paths.scratchpad_md.is_file()
+            else ""
+        )
+
         _expanded_mail_pairs, deferred_inbound_letters = self._partition_inbound_letters_for_cycle(
             inbound_letters,
             max_mails=self.config.max_inbound_mails_per_cycle,
@@ -5166,6 +5222,8 @@ class TravelerRunner:
                 ambient_pulse_xml=ambient_xml,
                 max_inbound_mails=self.config.max_inbound_mails_per_cycle,
                 max_inbound_chars=self.config.max_inbound_mail_chars_per_cycle,
+                awakening_time_banner=awakening_banner,
+                scratchpad_text=boot_scratchpad,
             )
         else:
             bootstrap_text = self._build_traveler_bootstrap_text(
@@ -5247,6 +5305,21 @@ class TravelerRunner:
             nonlocal cycle_wake_proprioception_silenced
             cycle_wake_proprioception_silenced = True
 
+        ws_cli_for_decision = (
+            None
+            if is_offline_mocked_llm_adapter(self.primary_adapter)
+            else self._find_waystation_client()
+        )
+        cycle_decision_router = self._explicit_decision_router or GeminiDecisionRouter(
+            waystation_client=ws_cli_for_decision,
+        )
+        proto_id_upper = str(self.charter.persona_prototype_id or "").strip().upper()
+        persona_summary_for_gates = (
+            PROTOTYPE_CYBER_AWAKENING_REACTIONS.get(proto_id_upper, ("",))[0][:280]
+            if proto_id_upper in PROTOTYPE_CYBER_AWAKENING_REACTIONS
+            else (self.config.awakening_stance or self.config.epistemic_profile)
+        )
+
         def _make_traveler_executor() -> ExecutorHarness:
             return build_executor_harness(
                 paths=self.paths,
@@ -5268,11 +5341,24 @@ class TravelerRunner:
                 epistemic_profile=self.config.epistemic_profile,
                 style_override_getter=lambda: cycle_executor_style_override,
                 on_scratchpad_update=_on_traveler_scratchpad_updated,
+                decision_router=(cycle_decision_router if use_workspace_tree_cycle else self._explicit_decision_router),
+                governor=self.governor,
+                persona_profile_getter=lambda: persona_summary_for_gates,
+                prototype_id_getter=lambda: proto_id_upper,
+                budget_context_getter=lambda: (
+                    f"手头剩余零花路费约 ${self.ledger.preview_balance(self._now()):.2f}"
+                    f"（留足回程船票保底 ${self.charter.homing_reserve_floor_usd:.2f}）"
+                ),
+                seen_feed_fingerprints_getter=lambda: live_seen_surf_fingerprints,
+                on_feed_items_presented=_record_traveler_surf_feed_seen,
                 clock=self._now,
             )
 
         if self._injected_executor_harness is not None:
             self._injected_executor_harness.bind_cycle_fetch_quota(cycle_fetch_quota)
+            if self._explicit_decision_router is not None:
+                self._injected_executor_harness.bind_decision_router(self._explicit_decision_router)
+                self._injected_executor_harness.bind_governor(self.governor)
             if use_workspace_tree_cycle and isinstance(self._injected_executor_harness, BuiltinExecutorHarness):
                 self._injected_executor_harness._style_override_getter = lambda: cycle_executor_style_override
                 self._injected_executor_harness._on_scratchpad_update = _on_traveler_scratchpad_updated
@@ -5318,10 +5404,29 @@ class TravelerRunner:
             else self.config.primary_model.max_output_tokens
         )
 
-        async def _maybe_run_traveler_mid_wake_pulse(*, active_ws_for_pulse: Any, did_dispatch: bool) -> None:
+        async def _maybe_run_traveler_mid_wake_pulse(
+            *,
+            active_ws_for_pulse: Any,
+            did_dispatch: bool,
+            post_utterance_decision: PostUtteranceDecision | None = None,
+        ) -> None:
             nonlocal llm_calls, mid_wake_pulses_used, last_mid_wake_pulse_turn
             nonlocal cycle_executor_style_override, mid_wake_override_proprioception, pending_trusted_envelope
             if not self.config.governor_enabled:
+                return
+            if (
+                post_utterance_decision is not None
+                and post_utterance_decision.amnesia_repeat_risk >= AMNESIA_REPEAT_PROB_THRESHOLD
+            ):
+                mid_wake_override_proprioception = build_amnesia_repeat_proprioception()
+                self._append_cycle_log(
+                    cycle_log_path,
+                    "node_a_amnesia_repeat_nudge",
+                    {
+                        "turn": wake_turns,
+                        "amnesia_repeat_risk": round(post_utterance_decision.amnesia_repeat_risk, 4),
+                    },
+                )
                 return
             if mid_wake_pulses_used >= self.config.max_mid_wake_governor_pulses:
                 return
@@ -5330,9 +5435,19 @@ class TravelerRunner:
             drift_sig = detect_persona_ooc_or_agent_drift(
                 recent_avatar_turns,
                 self.config.epistemic_profile,
-                dispatches_in_cycle=(executor_dispatches if did_dispatch else 0),
+                dispatches_in_cycle=(0 if post_utterance_decision is not None else (executor_dispatches if did_dispatch else 0)),
                 routine_cadence_dispatches=self.config.mid_wake_governor_routine_cadence_dispatches,
             )
+            if (
+                not drift_sig.triggered
+                and post_utterance_decision is not None
+                and post_utterance_decision.persona_drift_score >= PERSONA_DRIFT_SCORE_THRESHOLD
+            ):
+                drift_sig = MidWakeDriftSignal(
+                    triggered=True,
+                    reason="decision2_persona_drift_score",
+                    matched_markers=(f"drift_score={post_utterance_decision.persona_drift_score:.2f}",),
+                )
             if not drift_sig.triggered:
                 return
             can_pulse_llm = (
@@ -5427,6 +5542,7 @@ class TravelerRunner:
                     ),
                     autonomic_proprioception_override=mid_wake_override_proprioception,
                     silence_wake_proprioception=cycle_wake_proprioception_silenced,
+                    wake_step=wake_turns,
                 )
 
                 turn_envelopes: list[str] = []
@@ -5561,6 +5677,11 @@ class TravelerRunner:
                         max_cycles=eff_max_cycles,
                         expected_wake_dispatches=self.config.executor_max_dispatches_per_cycle,
                     )
+                    cur_scratchpad_text = (
+                        self.paths.scratchpad_md.read_text(encoding="utf-8")
+                        if self.paths.scratchpad_md.is_file()
+                        else ""
+                    )
                     try:
                         tree_out = await execute_workspace_tree_wake_turn(
                             primary_adapter=self.primary_adapter,
@@ -5578,6 +5699,7 @@ class TravelerRunner:
                             is_traveler=True,
                             external_fetches_remaining=cycle_fetch_quota.remaining,
                             outbound_mail_status=cur_mail_status,
+                            scratchpad_text=cur_scratchpad_text,
                             rng=self._gate_rng,
                             raw_completer=_run_traveler_tree_raw_step,
                             can_continue_after_call=_can_continue_traveler_tree,
@@ -5704,14 +5826,204 @@ class TravelerRunner:
                             )
                             break
 
-                        eff_exit = tree_out.inline_phase_exit or (
+                        # Node A (`Post-Utterance Intent Gate`, §1.3): colloquial exit, pre-exit pending action & cross-desk mail
+                        post_dec: PostUtteranceDecision | None = None
+                        eff_inline_exit = tree_out.inline_phase_exit
+                        eff_linger_s = tree_out.inline_linger_seconds
+                        if tree_out.selected_handle not in ("SLEEP", "TORPOR", "HOMING") and tree_out.stage_b_response is not None:
+                            cand_ws = live_workspace_registry.get(tree_out.selected_handle)
+                            raw_utt_for_gate = tree_out.utterance.strip()
+                            if raw_utt_for_gate:
+                                post_dec = await cycle_decision_router.evaluate_post_utterance(
+                                    utterance=raw_utt_for_gate,
+                                    persona_summary=persona_summary_for_gates,
+                                    active_workspace_title=(cand_ws.title if cand_ws is not None else ""),
+                                    cycle_step=wake_turns,
+                                    recent_day_trace=day_trace_entries,
+                                    scratchpad_excerpt=cur_scratchpad_text[:420],
+                                    cycle_id=cycle_id,
+                                    workspace_handle=(cand_ws.handle if cand_ws is not None else None),
+                                )
+                                if not tree_out.had_explicit_directive and post_dec.inferred_phase_exit is not None:
+                                    eff_inline_exit = post_dec.inferred_phase_exit
+                                    if eff_inline_exit == "LINGER":
+                                        eff_linger_s = post_dec.inferred_linger_seconds
+                                self._append_cycle_log(
+                                    cycle_log_path,
+                                    "node_a_post_utterance_decision",
+                                    {
+                                        "turn": wake_turns,
+                                        "workspace": (cand_ws.handle if cand_ws is not None else tree_out.selected_handle),
+                                        "had_explicit_directive": bool(tree_out.had_explicit_directive),
+                                        "turn_intent": post_dec.turn_intent,
+                                        "turn_intent_prob": round(post_dec.turn_intent_prob, 4),
+                                        "effective_inline_exit": eff_inline_exit,
+                                        "has_pending_action_before_exit": round(post_dec.has_pending_action_before_exit, 4),
+                                        "needs_mail_channel": round(post_dec.needs_mail_channel, 4),
+                                        "persona_drift_score": round(post_dec.persona_drift_score, 3),
+                                        "amnesia_repeat_risk": round(post_dec.amnesia_repeat_risk, 4),
+                                        "backend": post_dec.backend_used,
+                                    },
+                                )
+
+                        def _perform_traveler_close_window(
+                            close_ws: Any,
+                            *,
+                            closing_utt: str,
+                            scratchpad_written_this_turn: bool,
+                            last_turn_briefing: str = "",
+                        ) -> None:
+                            nonlocal cycle_wake_proprioception_silenced, mid_wake_override_proprioception
+                            nonlocal active_wake_exertion_tokens, uncompacted_tokens, peak_uncompacted_tokens
+                            cycle_wake_proprioception_silenced = True
+                            mid_wake_override_proprioception = None
+                            note_text = closing_utt or "本窗阶段性收尾合上。"
+                            url_cite = close_ws.format_visited_urls_citation(max_chars=180)
+                            trace_url_cite = close_ws.format_visited_urls_citation(max_chars=110)
+                            visited_urls_snapshot = list(close_ws.cycle_visited_urls)
+                            note_with_urls = f"{note_text} {url_cite}".strip() if url_cite else note_text
+                            last_harvest_src = last_turn_briefing
+                            if not last_harvest_src and close_ws.dialogue_turns:
+                                last_t = close_ws.dialogue_turns[-1]
+                                last_harvest_src = (
+                                    (close_ws.cycle_receipt_summary[-1] if close_ws.cycle_receipt_summary else "")
+                                    or str(last_t.content or "")
+                                )
+                            if not scratchpad_written_this_turn and (close_ws.dialogue_turns or last_turn_briefing):
+                                auto_append_workspace_harvest_to_scratchpad(
+                                    self.paths.scratchpad_md,
+                                    vault_dir=self.paths.vault_dir,
+                                    ws_handle=close_ws.handle,
+                                    ws_title=close_ws.title,
+                                    closing_note=closing_utt,
+                                    last_briefing_or_receipt=last_harvest_src,
+                                    max_scratchpad_chars=self.config.max_scratchpad_chars,
+                                )
+                            close_ws.record_closing_note(
+                                note_with_urls,
+                                phase_exit="CLOSE",
+                                cycle_id=cycle_id,
+                            )
+                            if closing_utt or url_cite:
+                                base_prefix = f"[{close_ws.handle} {close_ws.title}] "
+                                if url_cite:
+                                    avail_body = max(
+                                        16,
+                                        self.config.max_cycle_note_chars - len(base_prefix) - len(url_cite) - 1,
+                                    )
+                                    trimmed_body = (closing_utt or note_text)[:avail_body].rstrip()
+                                    raw_close_note = f"{base_prefix}{trimmed_body} {url_cite}"
+                                else:
+                                    raw_close_note = f"{base_prefix}{closing_utt}"
+                                stored_close_note, _ = clamp_cycle_note_text(
+                                    raw_close_note,
+                                    max_chars=self.config.max_cycle_note_chars,
+                                )
+                                if stored_close_note:
+                                    workspace.cycle_notes.append(stored_close_note)
+
+                            is_protected_anchor = live_workspace_registry.is_protected_close_anchor(
+                                close_ws,
+                                is_traveler=True,
+                            )
+                            seed_or_mail_anchor_reset = False
+                            if not is_protected_anchor and len(live_workspace_registry.active_workspaces()) > 1:
+                                archived_ok, _ = live_workspace_registry.archive_workspace(close_ws.handle)
+                                workspace.record_action(
+                                    f"workspace_inline_close[{close_ws.handle}](archived={archived_ok}, note={note_with_urls[:80]!r})"
+                                )
+                                trace_detail = (
+                                    f"收尾合上窗口：{note_text[:30]} {trace_url_cite}"
+                                    if trace_url_cite
+                                    else f"收尾合上窗口：{note_text[:36]}"
+                                )
+                                _append_traveler_day_trace(
+                                    close_ws.handle,
+                                    close_ws.title,
+                                    trace_detail,
+                                    max_chars=220 if trace_url_cite else 140,
+                                )
+                            elif is_protected_anchor:
+                                archived_ok = False
+                                seed_or_mail_anchor_reset = True
+                                close_ws.dialogue_turns.clear()
+                                close_ws.cycle_visited_urls.clear()
+                                workspace.record_action(
+                                    f"workspace_inline_close[{close_ws.handle}](archived=False, seed_or_mail_anchor_reset=True, note={note_with_urls[:80]!r})"
+                                )
+                                trace_detail = (
+                                    f"主窗/发信窗清空重置留桌：{note_text[:26]} {trace_url_cite}"
+                                    if trace_url_cite
+                                    else f"主窗/发信窗清空重置留桌：{note_text[:36]}"
+                                )
+                                _append_traveler_day_trace(
+                                    close_ws.handle,
+                                    close_ws.title,
+                                    trace_detail,
+                                    max_chars=220 if trace_url_cite else 140,
+                                )
+                            else:
+                                archived_ok = False
+                                close_ws.dialogue_turns.clear()
+                                close_ws.cycle_visited_urls.clear()
+                                workspace.record_action(
+                                    f"workspace_inline_close[{close_ws.handle}](archived=False, sole_active_reset=True, note={note_with_urls[:80]!r})"
+                                )
+                                trace_detail = (
+                                    f"唯一活跃窗清空重置：{note_text[:28]} {trace_url_cite}"
+                                    if trace_url_cite
+                                    else f"唯一活跃窗清空重置：{note_text[:36]}"
+                                )
+                                _append_traveler_day_trace(
+                                    close_ws.handle,
+                                    close_ws.title,
+                                    trace_detail,
+                                    max_chars=220 if trace_url_cite else 140,
+                                )
+                            active_wake_exertion_tokens += 40
+                            uncompacted_tokens = max(latest_branch_net_tokens, active_wake_exertion_tokens)
+                            peak_uncompacted_tokens = max(peak_uncompacted_tokens, uncompacted_tokens)
+                            self._append_cycle_log(
+                                cycle_log_path,
+                                "workspace_inline_closed",
+                                {
+                                    "turn": wake_turns,
+                                    "workspace": close_ws.handle,
+                                    "archived": archived_ok,
+                                    "seed_or_mail_anchor_reset": seed_or_mail_anchor_reset,
+                                    "visited_urls": visited_urls_snapshot,
+                                    "remaining_active_handles": [w.handle for w in live_workspace_registry.active_workspaces()],
+                                    "closing_note": note_with_urls[:220],
+                                },
+                            )
+                            gate_net.record_step_outcome(
+                                StepDriveOutcome(
+                                    activity="reflect",
+                                    yield_score=0.75,
+                                    satisfied_closure=True,
+                                    cognitive_fatigue=sensors["cognitive_fatigue"],
+                                    sensory_quota_ratio=cycle_fetch_quota.remaining / float(max(1, cycle_fetch_quota.limit)),
+                                ),
+                                prev_sensors=sensors,
+                            )
+
+                        eff_exit = eff_inline_exit or (
                             tree_out.selected_handle if tree_out.selected_handle in ("SLEEP", "TORPOR", "HOMING") else None
                         )
-                        if eff_exit in ("SLEEP", "TORPOR", "HOMING"):
+                        should_run_pending_before_exit = bool(
+                            eff_exit in ("CLOSE", "SLEEP")
+                            and tree_out.selected_handle not in ("SLEEP", "TORPOR", "HOMING")
+                            and post_dec is not None
+                            and post_dec.should_execute_before_exit
+                            and not is_empty_or_standby_workspace_utterance(tree_out.utterance.strip())
+                            and executor_dispatches < self.config.executor_max_dispatches_per_cycle
+                        )
+
+                        if eff_exit in ("SLEEP", "TORPOR", "HOMING") and not should_run_pending_before_exit:
                             closing_utt = tree_out.utterance.strip()
                             exit_ws = (
                                 live_workspace_registry.get(tree_out.selected_handle)
-                                if tree_out.inline_phase_exit
+                                if eff_inline_exit
                                 else None
                             )
                             if exit_ws is not None and closing_utt:
@@ -5761,13 +6073,13 @@ class TravelerRunner:
                                 )
                                 break
 
-                        if tree_out.inline_phase_exit == "LINGER":
+                        if eff_inline_exit == "LINGER":
                             linger_ws = (
                                 live_workspace_registry.get(tree_out.selected_handle)
                                 or live_workspace_registry.active_workspaces()[0]
                             )
                             consecutive_idle_wake_ticks = 0
-                            requested_s = max(180, min(1200, int(tree_out.inline_linger_seconds or 300)))
+                            requested_s = max(180, min(1200, int(eff_linger_s or 300)))
                             linger_utt = tree_out.utterance.strip() or f"[桌边歇脚 {int(round(requested_s / 60.0))} 分钟]"
                             if lingers_used_in_cycle >= self.config.max_lingers_per_cycle:
                                 cap_reply = (
@@ -5945,125 +6257,15 @@ class TravelerRunner:
                                 break
                             continue
 
-                        if tree_out.inline_phase_exit == "CLOSE":
-                            cycle_wake_proprioception_silenced = True
-                            mid_wake_override_proprioception = None
+                        if eff_inline_exit == "CLOSE" and not should_run_pending_before_exit:
                             close_ws = (
                                 live_workspace_registry.get(tree_out.selected_handle)
                                 or live_workspace_registry.active_workspaces()[0]
                             )
-                            closing_utt = tree_out.utterance.strip()
-                            note_text = closing_utt or "本窗阶段性收尾合上。"
-                            url_cite = close_ws.format_visited_urls_citation(max_chars=180)
-                            trace_url_cite = close_ws.format_visited_urls_citation(max_chars=110)
-                            visited_urls_snapshot = list(close_ws.cycle_visited_urls)
-                            note_with_urls = f"{note_text} {url_cite}".strip() if url_cite else note_text
-                            close_ws.record_closing_note(
-                                note_with_urls,
-                                phase_exit="CLOSE",
-                                cycle_id=cycle_id,
-                            )
-                            if closing_utt or url_cite:
-                                base_prefix = f"[{close_ws.handle} {close_ws.title}] "
-                                if url_cite:
-                                    avail_body = max(
-                                        16,
-                                        self.config.max_cycle_note_chars - len(base_prefix) - len(url_cite) - 1,
-                                    )
-                                    trimmed_body = (closing_utt or note_text)[:avail_body].rstrip()
-                                    raw_close_note = f"{base_prefix}{trimmed_body} {url_cite}"
-                                else:
-                                    raw_close_note = f"{base_prefix}{closing_utt}"
-                                stored_close_note, _ = clamp_cycle_note_text(
-                                    raw_close_note,
-                                    max_chars=self.config.max_cycle_note_chars,
-                                )
-                                if stored_close_note:
-                                    workspace.cycle_notes.append(stored_close_note)
-
-                            is_protected_anchor = live_workspace_registry.is_protected_close_anchor(
+                            _perform_traveler_close_window(
                                 close_ws,
-                                is_traveler=True,
-                            )
-                            seed_or_mail_anchor_reset = False
-                            if not is_protected_anchor and len(live_workspace_registry.active_workspaces()) > 1:
-                                archived_ok, _ = live_workspace_registry.archive_workspace(close_ws.handle)
-                                workspace.record_action(
-                                    f"workspace_inline_close[{close_ws.handle}](archived={archived_ok}, note={note_with_urls[:80]!r})"
-                                )
-                                trace_detail = (
-                                    f"收尾合上窗口：{note_text[:30]} {trace_url_cite}"
-                                    if trace_url_cite
-                                    else f"收尾合上窗口：{note_text[:36]}"
-                                )
-                                _append_traveler_day_trace(
-                                    close_ws.handle,
-                                    close_ws.title,
-                                    trace_detail,
-                                    max_chars=220 if trace_url_cite else 140,
-                                )
-                            elif is_protected_anchor:
-                                archived_ok = False
-                                seed_or_mail_anchor_reset = True
-                                close_ws.dialogue_turns.clear()
-                                close_ws.cycle_visited_urls.clear()
-                                workspace.record_action(
-                                    f"workspace_inline_close[{close_ws.handle}](archived=False, seed_or_mail_anchor_reset=True, note={note_with_urls[:80]!r})"
-                                )
-                                trace_detail = (
-                                    f"主窗/发信窗清空重置留桌：{note_text[:26]} {trace_url_cite}"
-                                    if trace_url_cite
-                                    else f"主窗/发信窗清空重置留桌：{note_text[:36]}"
-                                )
-                                _append_traveler_day_trace(
-                                    close_ws.handle,
-                                    close_ws.title,
-                                    trace_detail,
-                                    max_chars=220 if trace_url_cite else 140,
-                                )
-                            else:
-                                archived_ok = False
-                                close_ws.dialogue_turns.clear()
-                                close_ws.cycle_visited_urls.clear()
-                                workspace.record_action(
-                                    f"workspace_inline_close[{close_ws.handle}](archived=False, sole_active_reset=True, note={note_with_urls[:80]!r})"
-                                )
-                                trace_detail = (
-                                    f"唯一活跃窗清空重置：{note_text[:28]} {trace_url_cite}"
-                                    if trace_url_cite
-                                    else f"唯一活跃窗清空重置：{note_text[:36]}"
-                                )
-                                _append_traveler_day_trace(
-                                    close_ws.handle,
-                                    close_ws.title,
-                                    trace_detail,
-                                    max_chars=220 if trace_url_cite else 140,
-                                )
-                            active_wake_exertion_tokens += 40
-                            uncompacted_tokens = max(latest_branch_net_tokens, active_wake_exertion_tokens)
-                            peak_uncompacted_tokens = max(peak_uncompacted_tokens, uncompacted_tokens)
-                            self._append_cycle_log(
-                                cycle_log_path,
-                                "workspace_inline_closed",
-                                {
-                                    "turn": wake_turns,
-                                    "workspace": close_ws.handle,
-                                    "archived": archived_ok,
-                                    "seed_or_mail_anchor_reset": seed_or_mail_anchor_reset,
-                                    "visited_urls": visited_urls_snapshot,
-                                    "remaining_active_handles": [w.handle for w in live_workspace_registry.active_workspaces()],
-                                    "closing_note": note_with_urls[:220],
-                                },
-                            )
-                            gate_net.record_step_outcome(
-                                StepDriveOutcome(
-                                    activity="reflect",
-                                    yield_score=0.75,
-                                    satisfied_closure=True,
-                                    cognitive_fatigue=sensors["cognitive_fatigue"],
-                                    sensory_quota_ratio=cycle_fetch_quota.remaining / float(max(1, cycle_fetch_quota.limit)),
-                                ),
-                                prev_sensors=sensors,
+                                closing_utt=tree_out.utterance.strip(),
+                                scratchpad_written_this_turn=False,
                             )
                             continue
 
@@ -6092,6 +6294,44 @@ class TravelerRunner:
 
                         consecutive_idle_wake_ticks = 0
                         live_working_memory.set_focus(f"[{active_ws.handle} {active_ws.title}] {utt}")
+
+                        def _apply_deferred_exit_after_action(
+                            target_ws: OpenWorkspace,
+                            *,
+                            scratch_written: bool = False,
+                            last_briefing: str = "",
+                        ) -> str:
+                            if not should_run_pending_before_exit:
+                                return "none"
+                            if eff_exit == "CLOSE":
+                                _perform_traveler_close_window(
+                                    target_ws,
+                                    closing_utt=utt,
+                                    scratchpad_written_this_turn=scratch_written,
+                                    last_turn_briefing=last_briefing,
+                                )
+                                return "continue"
+                            if eff_exit == "SLEEP":
+                                target_ws.record_closing_note(
+                                    utt,
+                                    phase_exit="SLEEP",
+                                    cycle_id=cycle_id,
+                                )
+                                workspace.mode = "SLEEP"
+                                workspace.entered_sleep_summary = (
+                                    utt or "Voluntary transition to SLEEP after pending action."
+                                )
+                                workspace.record_action(
+                                    f"desk_sleep_after_pending_action(summary={workspace.entered_sleep_summary[:80]!r})"
+                                )
+                                return "break"
+                            return "none"
+
+                        temp_mail_grant = bool(
+                            post_dec is not None
+                            and post_dec.should_mount_mail_channel
+                            and workspace.mails_sent_in_cycle < max_outbound_mails
+                        )
 
                         # Outbound mail routing:
                         # - Pure mail workspace (`W4` in legacy v2): always routes utterance to `send_traveler_mail`
@@ -6139,6 +6379,8 @@ class TravelerRunner:
                                     ),
                                     prev_sensors=sensors,
                                 )
+                                if _apply_deferred_exit_after_action(active_ws) == "break":
+                                    break
                                 continue
 
                             clean_mail_utt = re.sub(
@@ -6212,18 +6454,28 @@ class TravelerRunner:
                                 ),
                                 prev_sensors=sensors,
                             )
+                            if _apply_deferred_exit_after_action(active_ws) == "break":
+                                break
                             continue
 
                         # Pure reflection workspace OR explicit local note in general workspace (0 Executor calls!)
+                        # Bypassed when Node A requires mounting `send_home_mail` or committing a pending tool action before exit.
                         m_local_note = _EXPLICIT_LOCAL_NOTE_UTTERANCE_RE.match(utt)
                         is_local_note_only = (
-                            not active_ws.capabilities.allow_external_fetch
-                            and not active_ws.capabilities.allow_vault_read
-                        ) or (
-                            active_ws.capabilities.allow_notes
-                            and m_local_note is not None
-                            and "http://" not in utt.lower()
-                            and "https://" not in utt.lower()
+                            not temp_mail_grant
+                            and not should_run_pending_before_exit
+                            and (
+                                (
+                                    not active_ws.capabilities.allow_external_fetch
+                                    and not active_ws.capabilities.allow_vault_read
+                                )
+                                or (
+                                    active_ws.capabilities.allow_notes
+                                    and m_local_note is not None
+                                    and "http://" not in utt.lower()
+                                    and "https://" not in utt.lower()
+                                )
+                            )
                         )
                         if is_local_note_only:
                             note_body = m_local_note.group(1).strip() if m_local_note is not None else utt
@@ -6282,15 +6534,18 @@ class TravelerRunner:
                         ws_exec = _get_traveler_workspace_executor(active_ws.workspace_id)
                         executor_dispatches += 1
                         mails_before_exec = workspace.mails_sent_in_cycle
+                        eff_allow_mail_send = bool(active_ws.capabilities.allow_mail_send or temp_mail_grant)
 
                         def _make_workspace_home_mail_sender(
                             target_ws: OpenWorkspace,
+                            *,
+                            allow_override: bool = False,
                         ) -> Callable[[str, str], Awaitable[dict[str, Any]]] | None:
-                            if not target_ws.capabilities.allow_mail_send:
+                            if not (target_ws.capabilities.allow_mail_send or allow_override):
                                 return None
 
                             async def _send_via_gateway(subject: str, body: str) -> dict[str, Any]:
-                                if workspace.mode != "WAKE" or not target_ws.capabilities.allow_mail_send:
+                                if workspace.mode != "WAKE" or not (target_ws.capabilities.allow_mail_send or allow_override):
                                     return {
                                         "ok": False,
                                         "error": "workspace_capability_denied",
@@ -6385,8 +6640,11 @@ class TravelerRunner:
                                 allow_external_fetch=active_ws.capabilities.allow_external_fetch,
                                 allow_vault_read=active_ws.capabilities.allow_vault_read,
                                 allow_interactive_media=active_ws.capabilities.allow_interactive_media,
-                                allow_mail_send=active_ws.capabilities.allow_mail_send,
-                                home_mail_sender=_make_workspace_home_mail_sender(active_ws),
+                                allow_mail_send=eff_allow_mail_send,
+                                home_mail_sender=_make_workspace_home_mail_sender(
+                                    active_ws,
+                                    allow_override=temp_mail_grant,
+                                ),
                                 workspace_handle=active_ws.handle,
                                 dispatch_index=executor_dispatches,
                             )
@@ -6437,10 +6695,22 @@ class TravelerRunner:
                         mail_sent_in_exec = workspace.mails_sent_in_cycle > mails_before_exec
                         mail_attempted_in_exec = "send_home_mail" in exec_res.tools_used
 
-                        if any_exec_fetch_ok or exec_res.referenced_vault_ids or mail_sent_in_exec:
-                            if mail_sent_in_exec and active_ws.capabilities.is_pure_mail_workspace:
-                                active_ws.last_yield_score = 0.0
-                            elif any_exec_fetch_ok or exec_res.referenced_vault_ids:
+                        if mail_sent_in_exec and active_ws.capabilities.is_pure_mail_workspace:
+                            active_ws.last_yield_score = 0.0
+                            active_ws.consecutive_empty_or_error_turns = 0
+                        elif exec_res.experiential_yield_norm is not None:
+                            active_ws.last_yield_score = float(exec_res.experiential_yield_norm)
+                            if (
+                                (exec_res.experiential_yield_score is not None and exec_res.experiential_yield_score <= 1.0)
+                                or not exec_res.ok
+                                or (mail_attempted_in_exec and not mail_sent_in_exec)
+                            ):
+                                active_ws.consecutive_empty_or_error_turns += 1
+                                habituation_events += 1
+                            else:
+                                active_ws.consecutive_empty_or_error_turns = 0
+                        elif any_exec_fetch_ok or exec_res.referenced_vault_ids or mail_sent_in_exec:
+                            if any_exec_fetch_ok or exec_res.referenced_vault_ids:
                                 active_ws.last_yield_score = 1.0
                             else:
                                 active_ws.last_yield_score = 0.85
@@ -6505,6 +6775,11 @@ class TravelerRunner:
                                 "halted_by_reserve_floor": exec_res.halted_by_reserve_floor,
                                 "pi_sensory_calls": int(exec_res.pi_sensory_calls),
                                 "sensory_outcomes": list(exec_res.sensory_outcomes),
+                                "triage_route": exec_res.triage_route,
+                                "governor_mediated": bool(exec_res.governor_mediated),
+                                "experiential_yield_score": exec_res.experiential_yield_score,
+                                "ooc_contamination_score": round(float(exec_res.ooc_contamination_score), 3),
+                                "requires_principal_decision_prob": round(float(exec_res.requires_principal_decision_prob), 4),
                             },
                         )
 
@@ -6597,7 +6872,6 @@ class TravelerRunner:
                             cycle_id=cycle_id,
                             receipt_line=rcpt_str,
                         )
-                        utt_short = " ".join(utt.split())[:26]
                         is_leisure_step = any(t in ("surf_feed", "tune_media") for t in exec_res.tools_used)
                         only_mail_step = mail_attempted_in_exec and not (
                             any_exec_fetch_ok
@@ -6612,25 +6886,17 @@ class TravelerRunner:
                             or (exec_res.visited_urls and not any_exec_fetch_ok)
                             or (only_mail_step and not mail_sent_in_exec)
                         )
-                        url_hosts = [
-                            urlparse(str(u.get("final_url") or u.get("url") or "")).hostname or ""
-                            for u in exec_res.visited_urls[:2]
-                        ]
-                        host_hint = ",".join(h for h in url_hosts if h)
                         if not only_mail_step:
-                            if exec_res.hit_sensory_quota_wall:
-                                trace_msg = f"欲查「{utt_short}」，外网眼力额度已耗尽未再外抓"
-                            elif is_leisure_step:
-                                tool_lbl = "+".join(exec_res.tools_used[:2])
-                                trace_msg = f"刷流/调谐({tool_lbl}" + (f"@{host_hint}" if host_hint else "") + f")：{utt_short}"
-                            elif exec_res.referenced_vault_ids and any_exec_fetch_ok:
-                                trace_msg = f"对照[{exec_res.referenced_vault_ids[0]}]并查核({host_hint or '外网'})：{utt_short[:20]}"
-                            elif exec_res.referenced_vault_ids:
-                                trace_msg = f"翻阅行囊[{exec_res.referenced_vault_ids[0]}]（{utt_short}）"
-                            elif hit_wall:
-                                trace_msg = f"外网访问受阻或无命中（{utt_short}）"
-                            else:
-                                trace_msg = f"查核({host_hint or '本轮简报'})：{utt_short}"
+                            trace_msg = summarize_result_oriented_day_trace(
+                                utterance=utt,
+                                tools_used=exec_res.tools_used,
+                                briefing=exec_res.briefing,
+                                referenced_vault_ids=exec_res.referenced_vault_ids,
+                                visited_urls=exec_res.visited_urls,
+                                experiential_yield_score=exec_res.experiential_yield_score,
+                                hit_sensory_quota_wall=exec_res.hit_sensory_quota_wall,
+                                hit_error_wall=hit_wall,
+                            )
                             _append_traveler_day_trace(active_ws.handle, active_ws.title, trace_msg)
                         last_sensory = exec_res.sensory_outcomes[-1] if exec_res.sensory_outcomes else None
                         eff_activity = (
@@ -6664,11 +6930,39 @@ class TravelerRunner:
                                 ),
                             ),
                             prev_sensors=sensors,
+                            experiential_yield_norm=exec_res.experiential_yield_norm,
+                            thread_concluded_prob=exec_res.thread_concluded_prob,
                         )
+                        scratch_written_now = "update_scratchpad" in exec_res.tools_used
                         if mail_sent_in_exec or any(t in ("update_scratchpad", "send_home_mail") for t in exec_res.tools_used):
                             cycle_wake_proprioception_silenced = True
                         recent_avatar_turns.append(utt)
-                        await _maybe_run_traveler_mid_wake_pulse(active_ws_for_pulse=active_ws, did_dispatch=True)
+                        if should_run_pending_before_exit:
+                            if eff_exit == "CLOSE":
+                                _perform_traveler_close_window(
+                                    active_ws,
+                                    closing_utt=utt,
+                                    scratchpad_written_this_turn=scratch_written_now,
+                                    last_turn_briefing=exec_res.briefing,
+                                )
+                                continue
+                            if eff_exit == "SLEEP":
+                                active_ws.record_closing_note(
+                                    utt,
+                                    phase_exit="SLEEP",
+                                    cycle_id=cycle_id,
+                                )
+                                workspace.mode = "SLEEP"
+                                workspace.entered_sleep_summary = utt or "Voluntary transition to SLEEP after pending action."
+                                workspace.record_action(
+                                    f"desk_sleep_after_pending_action(summary={workspace.entered_sleep_summary[:80]!r})"
+                                )
+                                break
+                        await _maybe_run_traveler_mid_wake_pulse(
+                            active_ws_for_pulse=active_ws,
+                            did_dispatch=True,
+                            post_utterance_decision=post_dec,
+                        )
                         continue
 
                 if use_native:
@@ -8013,6 +8307,7 @@ class TravelerRunner:
         state.passive_feed_pool = live_feed_pool
         state.consecutive_healthy_flow_cycles = next_healthy_flow
         state.recent_ambient_fingerprints = live_ambient_fingerprints[-32:]
+        state.seen_surf_feed_fingerprints = live_seen_surf_fingerprints[-MAX_SEEN_SURF_FEED_FINGERPRINTS:]
 
         state.pending_letters = [ltr.to_dict() for ltr in deferred_inbound_letters]
         state.pending_relaunch_notice = None

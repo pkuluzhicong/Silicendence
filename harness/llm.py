@@ -1976,7 +1976,7 @@ class PiRpcLLMAdapter(LLMAdapter):
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
         from harness.sensory import iter_strict_lf_bytes
-        from harness.wire_log import get_active_wire_logger
+        from harness.wire_log import get_active_wire_logger, get_deferred_pi_rpc_envelope_box
 
         base_url, token = self._resolve_bridge_endpoint()
         resolved_model = normalize_pi_rpc_model_slug(self.spec.model)
@@ -2182,39 +2182,53 @@ class PiRpcLLMAdapter(LLMAdapter):
         )
 
         wl = get_active_wire_logger()
+        deferred_box = get_deferred_pi_rpc_envelope_box()
         if wl is not None:
-            wl.log_pi_rpc_call(
-                role=self.default_role,
-                bridge_url=base_url,
-                pi_provider=negotiated_provider,
-                model=negotiated_model,
-                thinking_level=thinking_level,
-                system_prompt=request.system_prompt,
-                pi_system_prompt=effective_pi_sys,
-                messages=request.messages,
-                compiled_prompt=compiled_message,
-                images=pi_images,
-                tool_names=[t.name for t in active_tools],
-                params={
-                    "max_tokens": request.max_tokens,
-                    "temperature": request.temperature,
-                    "tool_choice": request.tool_choice,
-                    "allow_parallel_tool_calls": request.allow_parallel_tool_calls,
-                    "reasoning_effort": request.reasoning_effort,
-                },
-                raw_response_text=raw_pi_text,
-                response_text=parsed_content,
-                tool_calls=[
-                    {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
-                    for tc in parsed_tool_calls
-                ],
-                usage={
-                    "prompt_tokens": int(usage.prompt_tokens),
-                    "cached_prompt_tokens": int(usage.cached_prompt_tokens),
-                    "completion_tokens": int(usage.completion_tokens),
-                },
-                cost_usd=0.0,
-            )
+            if deferred_box is not None:
+                deferred_box["envelope"] = wl.build_pi_rpc_wire_envelope(
+                    role=self.default_role,
+                    bridge_url=base_url,
+                    pi_provider=negotiated_provider,
+                    model=negotiated_model,
+                    thinking_level=thinking_level,
+                    pi_system_prompt=effective_pi_sys,
+                    compiled_prompt=compiled_message,
+                    images=pi_images,
+                    raw_response_text=raw_pi_text,
+                )
+            else:
+                wl.log_pi_rpc_call(
+                    role=self.default_role,
+                    bridge_url=base_url,
+                    pi_provider=negotiated_provider,
+                    model=negotiated_model,
+                    thinking_level=thinking_level,
+                    system_prompt=request.system_prompt,
+                    pi_system_prompt=effective_pi_sys,
+                    messages=request.messages,
+                    compiled_prompt=compiled_message,
+                    images=pi_images,
+                    tool_names=[t.name for t in active_tools],
+                    params={
+                        "max_tokens": request.max_tokens,
+                        "temperature": request.temperature,
+                        "tool_choice": request.tool_choice,
+                        "allow_parallel_tool_calls": request.allow_parallel_tool_calls,
+                        "reasoning_effort": request.reasoning_effort,
+                    },
+                    raw_response_text=raw_pi_text,
+                    response_text=parsed_content,
+                    tool_calls=[
+                        {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                        for tc in parsed_tool_calls
+                    ],
+                    usage={
+                        "prompt_tokens": int(usage.prompt_tokens),
+                        "cached_prompt_tokens": int(usage.cached_prompt_tokens),
+                        "completion_tokens": int(usage.completion_tokens),
+                    },
+                    cost_usd=0.0,
+                )
 
         return LLMResponse(
             content=parsed_content,

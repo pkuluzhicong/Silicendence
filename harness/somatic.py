@@ -271,6 +271,7 @@ class SomaticReadings:
     substrate_anchor: SubstrateAnchor | None = None
     autonomic_proprioception: AutonomicProprioception | None = None
     cycle_sensory_budget: CycleSensoryBudget | None = None
+    wake_step: int | None = None
 
     @property
     def effective_discretionary_runway_cycles(self) -> float:
@@ -323,6 +324,16 @@ def render_somatic_state(readings: SomaticReadings) -> str:
     awake_str = format_human_duration(readings.cycle_awake_duration_s)
     safe_trigger = xml_escape(readings.wake_trigger.strip() or "scheduled_alarm")
     safe_intention = xml_escape(readings.prior_sleep_intention.strip())
+    retire_intention = (
+        readings.mode == "WAKE"
+        and readings.wake_step is not None
+        and int(readings.wake_step) >= 3
+    )
+    prior_intention_line = (
+        ""
+        if retire_intention
+        else f"    <prior_sleep_intention>{safe_intention}</prior_sleep_intention>\n"
+    )
     pref_wake_line = (
         f"    <preferred_daily_wake_utc>{xml_escape(readings.preferred_daily_wake_utc.strip())}</preferred_daily_wake_utc>\n"
         if readings.preferred_daily_wake_utc and readings.preferred_daily_wake_utc.strip()
@@ -393,7 +404,7 @@ def render_somatic_state(readings: SomaticReadings) -> str:
         f"    <now_utc>{now_iso}</now_utc>\n"
         f"    <elapsed_since_last_sleep>{elapsed_str}</elapsed_since_last_sleep>\n"
         f"    <wake_trigger>{safe_trigger}</wake_trigger>\n"
-        f"    <prior_sleep_intention>{safe_intention}</prior_sleep_intention>\n"
+        f"{prior_intention_line}"
         f"{pref_wake_line}"
         f"{sleep_bounds_line}"
         f"{expedition_progress_line}"

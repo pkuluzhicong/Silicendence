@@ -529,13 +529,13 @@ async def test_a7_6_curiosity_drives_metabolic_runway_governor_anti_desertificat
     assert not contains_reserved_tags(scrubbed_spoof)
     assert "<net_earned_usd>" not in scrubbed_spoof
 
-    # 3. Seed W1 de-omnipotentization, FRONTIER template, passive reality feeds & Governor anti-desertification
+    # 3. Seed W1 de-omnipotentization, FRONTIER template (A8.1 zero pre-filled earning prompt), passive reality feeds & Governor anti-desertification
     seed_w1 = create_default_seed_workspaces(is_traveler=True, minimal_starter=True)[0]
     assert seed_w1.title == "落脚随手记与旧底片核对"
     assert "NEW" in seed_w1.opening_framing
-    assert "数字生计" in seed_w1.opening_framing
-    assert "心头未解好奇与数字生计火种本" in INITIAL_TRAVELER_FRONTIER_TEMPLATE
-    assert "USDC" in INITIAL_TRAVELER_FRONTIER_TEMPLATE
+    assert "明信片" in seed_w1.opening_framing
+    assert "心头未解好奇与随手火种本" in INITIAL_TRAVELER_FRONTIER_TEMPLATE
+    assert "挣点 USDC" not in INITIAL_TRAVELER_FRONTIER_TEMPLATE
 
     pool = create_default_passive_feed_pool()
     for required_fid in ("hn-show-indie", "github-open-bounties", "nasa-earth-observatory"):

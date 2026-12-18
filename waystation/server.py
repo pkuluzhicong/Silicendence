@@ -57,6 +57,9 @@ from waystation.auth import (
     HDR_COST_MULTIPLIER,
     HDR_COST_NANO_USD,
     HDR_COST_USD,
+    HDR_ORGAN_COST_USD,
+    HDR_ORGAN_INPUT_TOKENS,
+    HDR_ORGAN_SUBSIDIZED,
     HDR_UPSTREAM_COST_USD,
     WaystationAuthError,
     authenticate_waystation_request,
@@ -190,7 +193,7 @@ def translate_native_user_slot_prompt_to_chat_messages(
         hdr = re.sub(r"\[\s*桌面选窗\s*[:：]\s*$", "", pf).strip()
         messages[-1]["content"] += (
             f"\n\n{hdr}\n"
-            "请直接输出你此刻选定的唯一窗口或出口代号（如 W1、W2、NEW、SLEEP、HOMING；仅输出一个代号词本身，不要带括号或任何解释）："
+            "请直接输出你此刻选定的唯一窗口或出口代号（如 W1、W2、NEW、LINGER 5m、SLEEP、HOMING；仅输出代号词本身，不要带括号或任何解释）："
         )
         chat_stops = ["\n"]
     elif re.search(r"\[\s*闪念\s*[:：]\s*$", pf):
@@ -214,8 +217,8 @@ def translate_native_user_slot_prompt_to_chat_messages(
         tail_extra = f"\n\n{pf}" if pf else ""
         messages[-1]["content"] += (
             f"{tail_extra}\n\n"
-            "（请以旅者第一人称日常真人口语直接开口：想刷 X / Instagram / 社区热帖、拧开电台盲听、查资料核账、记随感或寄家书，"
-            "直接开口说要办的事就行；若这个临时窗口用完想合上可附 `[决断: CLOSE]`，这轮逛够查够想睡了直接说 `[决断: SLEEP]`。）"
+            "（请以旅者第一人称日常真人口语直接开口：想看网页旧闻、刷社区热帖、拧开电台盲听、把半截收获记进草稿板或给家里老友寄张明信片，"
+            "直接用平时说话的口气说就行；若这窗用完想合上、想在桌边歇五分钟发会儿呆，或这轮尽兴想睡了，直接用自然口语讲出来即可，无需硬背方括号口令。）"
         )
         if stop_list:
             chat_stops = [
@@ -446,7 +449,13 @@ WAYSTATION_DEFAULT_PRICING_USD_PER_1M: dict[str, tuple[float, float, float | Non
     "deepseek/deepseek-v4.1-flash-1214": (0.034, 0.46, 0.009),
     "~deepseek/deepseek-flash-latest": (0.034, 0.46, 0.009),
     "deepseek/deepseek-flash-latest": (0.034, 0.46, 0.009),
+    "google/gemini-decision-2": (0.10, 0.0, 0.025),
+    "gemini-decision-2": (0.10, 0.0, 0.025),
 }
+
+DEFAULT_DECISION_MODEL = "google/gemini-decision-2"
+DEFAULT_GOOGLE_AI_STUDIO_V1BETA_URL = "https://generativelanguage.googleapis.com/v1beta"
+_CHOICE_CATCHALL_KEYS = frozenset({"other", "none", "fallback", "unknown", "catch_all", "neither"})
 
 
 def compute_fallback_nano_usd_cost(
@@ -633,6 +642,11 @@ class WaystationApp:
         openrouter_key_env: str = "OPENROUTER_API_KEY",
         openrouter_management_key: str | None = None,
         openrouter_mgmt_key_env: str = DEFAULT_OPENROUTER_MGMT_KEY_ENV,
+        openrouter_organ_api_key: str | None = None,
+        openrouter_organ_key_env: str = "OPENROUTER_ORGAN_API_KEY",
+        google_ai_studio_api_key: str | None = None,
+        google_ai_studio_key_env: str = "GEMINI_API_KEY",
+        google_ai_studio_base_url: str = DEFAULT_GOOGLE_AI_STUDIO_V1BETA_URL,
         openrouter_base_url: str | None = None,
         upstream_transport: httpx.AsyncBaseTransport | None = None,
         onchain_broadcaster: OnchainBroadcasterFn | None = None,
@@ -652,6 +666,13 @@ class WaystationApp:
         self._openrouter_key_env = openrouter_key_env
         self._explicit_openrouter_mgmt_key = openrouter_management_key
         self._openrouter_mgmt_key_env = openrouter_mgmt_key_env
+        self._explicit_openrouter_organ_key = openrouter_organ_api_key
+        self._openrouter_organ_key_env = openrouter_organ_key_env
+        self._explicit_google_ai_studio_key = google_ai_studio_api_key
+        self._google_ai_studio_key_env = google_ai_studio_key_env
+        self.google_ai_studio_base_url = str(
+            google_ai_studio_base_url or DEFAULT_GOOGLE_AI_STUDIO_V1BETA_URL
+        ).rstrip("/")
         self.openrouter_base_url = (openrouter_base_url or config.openrouter_base_url or DEFAULT_OPENROUTER_BASE_URL).rstrip(
             "/"
         )
@@ -672,6 +693,7 @@ class WaystationApp:
         self._upstream_timeout_s = float(upstream_timeout_s)
         self.max_body_bytes = max(1024, int(max_body_bytes))
         self._traveler_key_locks: dict[str, asyncio.Lock] = {}
+        self._organ_key_lock = asyncio.Lock()
         self._completions_reasoning_unsupported_models: set[str] = set()
 
     def _now(self) -> datetime:
@@ -708,9 +730,17 @@ class WaystationApp:
         candidates: list[str] = [
             self._explicit_openrouter_mgmt_key or "",
             os.environ.get(self._openrouter_mgmt_key_env, "").strip() if self._openrouter_mgmt_key_env else "",
+            self._explicit_openrouter_organ_key or "",
+            os.environ.get(self._openrouter_organ_key_env, "").strip() if self._openrouter_organ_key_env else "",
             self._explicit_openrouter_key or "",
             os.environ.get(self._openrouter_key_env, "").strip() if self._openrouter_key_env else "",
+            self._explicit_google_ai_studio_key or "",
+            os.environ.get(self._google_ai_studio_key_env, "").strip() if self._google_ai_studio_key_env else "",
+            os.environ.get("GOOGLE_API_KEY", "").strip(),
         ]
+        organ_cred = self.ledger.get_organ_credential("motherport_decisions_organ")
+        if organ_cred and organ_cred.get("openrouter_child_api_key"):
+            candidates.append(str(organ_cred["openrouter_child_api_key"]))
         if traveler is not None and traveler.openrouter_child_api_key:
             candidates.append(traveler.openrouter_child_api_key)
         for sec in extra_secrets:
@@ -940,6 +970,7 @@ class WaystationApp:
             ("POST", "/v1/topup"),
             ("POST", "/v1/completions"),
             ("POST", "/v1/chat/completions"),
+            ("POST", "/v1/decisions"),
             ("POST", "/v1/close-session"),
             ("GET", "/v1/social/catalog"),
             ("GET", "/v1/social/feed"),
@@ -994,6 +1025,13 @@ class WaystationApp:
             return await self._handle_inference_proxy(
                 traveler,
                 endpoint=clean_path,
+                body=body,
+                now_dt=now_dt,
+            )
+
+        if clean_method == "POST" and clean_path == "/v1/decisions":
+            return await self._handle_decisions_proxy(
+                traveler,
                 body=body,
                 now_dt=now_dt,
             )
@@ -1635,6 +1673,362 @@ class WaystationApp:
                 cost_nano_usd=usage_evt.cost_nano_usd,
                 upstream_cost_nano_usd=usage_evt.upstream_cost_nano_usd,
             ),
+        )
+
+    def _resolve_google_ai_studio_key_optional(self) -> str:
+        if self._explicit_google_ai_studio_key and str(self._explicit_google_ai_studio_key).strip():
+            return str(self._explicit_google_ai_studio_key).strip()
+        if self._google_ai_studio_key_env:
+            val = os.environ.get(self._google_ai_studio_key_env, "").strip()
+            if val:
+                return val
+        return os.environ.get("GOOGLE_API_KEY", "").strip()
+
+    async def _resolve_organ_openrouter_key_optional(
+        self,
+        *,
+        now_dt: datetime | None = None,
+    ) -> str:
+        """Resolve Mother-Port subsidized OpenRouter API key for `/v1/decisions` (NEVER the Traveler's personal child key)."""
+        if self._explicit_openrouter_organ_key and str(self._explicit_openrouter_organ_key).strip():
+            return str(self._explicit_openrouter_organ_key).strip()
+        if self._openrouter_organ_key_env:
+            env_organ = os.environ.get(self._openrouter_organ_key_env, "").strip()
+            if env_organ:
+                return env_organ
+        if self._explicit_openrouter_key and str(self._explicit_openrouter_key).strip():
+            return str(self._explicit_openrouter_key).strip()
+        if self._openrouter_key_env:
+            env_direct = os.environ.get(self._openrouter_key_env, "").strip()
+            if env_direct:
+                return env_direct
+
+        mgmt_key = self._resolve_management_key_optional()
+        if not mgmt_key:
+            return ""
+
+        eff_now = now_dt or self._now()
+        organ_id = "motherport_decisions_organ"
+        async with self._organ_key_lock:
+            existing = self.ledger.get_organ_credential(organ_id)
+            if existing and existing.get("openrouter_child_api_key"):
+                return str(existing["openrouter_child_api_key"])
+            provisioned = await create_openrouter_child_key(
+                base_url=self.openrouter_base_url,
+                management_key=mgmt_key,
+                traveler_id="motherport-organ-decisions",
+                traveler_email="",
+                limit_usd=5.0,
+                transport=self._upstream_transport,
+                timeout_s=min(20.0, self._upstream_timeout_s),
+            )
+            self.ledger.save_organ_credential(
+                organ_id=organ_id,
+                openrouter_key_hash=provisioned.key_hash,
+                openrouter_child_api_key=provisioned.child_api_key,
+                openrouter_key_label=provisioned.key_label,
+                openrouter_limit_usd=provisioned.limit_usd,
+                now=eff_now,
+            )
+            return provisioned.child_api_key
+
+    async def _handle_decisions_proxy(
+        self,
+        traveler: TravelerAccountRecord,
+        *,
+        body: bytes,
+        now_dt: datetime,
+    ) -> WaystationHTTPResponse:
+        """Mother-Port organ-subsidized `POST /v1/decisions` (`$0.000000 USDC` charged to Traveler personal balance)."""
+        try:
+            req_payload = json.loads(body.decode("utf-8"))
+        except Exception as exc:
+            return WaystationHTTPResponse.json_response(
+                400,
+                {"error": "waystation_invalid_json", "message": f"Malformed JSON payload: {exc}"},
+                extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+            )
+        if not isinstance(req_payload, dict):
+            return WaystationHTTPResponse.json_response(
+                400,
+                {"error": "waystation_invalid_json", "message": "Decisions payload must be a JSON object."},
+                extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+            )
+
+        requested_model = str(req_payload.get("model") or DEFAULT_DECISION_MODEL).strip() or DEFAULT_DECISION_MODEL
+        if "state" not in req_payload or req_payload.get("state") is None:
+            return WaystationHTTPResponse.json_response(
+                400,
+                {"error": "waystation_missing_state", "message": "'state' field is required for /v1/decisions."},
+                extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+            )
+        state_val = req_payload["state"]
+        if not isinstance(state_val, (str, dict, list)):
+            return WaystationHTTPResponse.json_response(
+                400,
+                {"error": "waystation_invalid_state", "message": "'state' must be a string, object, or array."},
+                extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+            )
+
+        questions = req_payload.get("questions")
+        if not isinstance(questions, dict) or not questions:
+            return WaystationHTTPResponse.json_response(
+                400,
+                {"error": "waystation_invalid_questions", "message": "'questions' must be a non-empty JSON object."},
+                extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+            )
+
+        for qid, qspec in questions.items():
+            if not isinstance(qspec, dict):
+                return WaystationHTTPResponse.json_response(
+                    400,
+                    {
+                        "error": "waystation_invalid_question_spec",
+                        "message": f"Question {qid!r} must be a JSON object.",
+                    },
+                    extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+                )
+            qtype = str(qspec.get("type") or "").strip().lower()
+            if qtype not in ("noul", "predicate", "choice", "score"):
+                return WaystationHTTPResponse.json_response(
+                    400,
+                    {
+                        "error": "waystation_invalid_question_type",
+                        "message": f"Question {qid!r} has unsupported type {qtype!r} (expected noul|choice|score).",
+                    },
+                    extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+                )
+            if not str(qspec.get("instructions") or "").strip():
+                return WaystationHTTPResponse.json_response(
+                    400,
+                    {
+                        "error": "waystation_missing_instructions",
+                        "message": f"Question {qid!r} requires non-empty 'instructions'.",
+                    },
+                    extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+                )
+            if qtype == "choice":
+                crit = qspec.get("criteria")
+                if not isinstance(crit, dict) or len(crit) < 2:
+                    return WaystationHTTPResponse.json_response(
+                        400,
+                        {
+                            "error": "waystation_invalid_choice_criteria",
+                            "message": f"Choice question {qid!r} requires a 'criteria' map with >= 2 options.",
+                        },
+                        extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+                    )
+                has_catchall = any(str(k).strip().lower() in _CHOICE_CATCHALL_KEYS for k in crit.keys())
+                if not has_catchall:
+                    return WaystationHTTPResponse.json_response(
+                        400,
+                        {
+                            "error": "waystation_choice_missing_catchall_criteria",
+                            "message": (
+                                f"Choice question {qid!r} 'criteria' must include an explicit catch-all fallback "
+                                f"option (e.g. 'other' or 'none') for calibrated probability quality."
+                            ),
+                        },
+                        extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+                    )
+            elif qtype == "score":
+                crit_s = qspec.get("criteria")
+                if not isinstance(crit_s, (list, dict)) or len(crit_s) < 2:
+                    return WaystationHTTPResponse.json_response(
+                        400,
+                        {
+                            "error": "waystation_invalid_score_criteria",
+                            "message": f"Score question {qid!r} requires 'criteria' with >= 2 ordered rubric levels.",
+                        },
+                        extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+                    )
+
+        upstream_state: Any = (
+            json.dumps(state_val, ensure_ascii=False)
+            if isinstance(state_val, dict)
+            else state_val
+        )
+        upstream_payload: dict[str, Any] = {
+            "model": requested_model,
+            "state": upstream_state,
+            "questions": questions,
+        }
+
+        organ_or_key = ""
+        organ_err_msg = ""
+        try:
+            organ_or_key = await self._resolve_organ_openrouter_key_optional(now_dt=now_dt)
+        except Exception as exc:
+            organ_err_msg = self._scrub_server_secrets(str(exc), traveler=traveler)
+
+        google_key = self._resolve_google_ai_studio_key_optional()
+        if not organ_or_key and not google_key:
+            return WaystationHTTPResponse.json_response(
+                503,
+                {
+                    "error": "waystation_organ_upstream_unconfigured",
+                    "message": organ_err_msg or "Waystation organ upstream API key is not configured.",
+                },
+                extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+            )
+
+        up_data: dict[str, Any] | None = None
+        up_status = 502
+        up_err_text = ""
+        decision_timeout = min(8.0, self._upstream_timeout_s)
+
+        if organ_or_key:
+            or_url = f"{self.openrouter_base_url}/decisions"
+            or_headers = {
+                "Authorization": f"Bearer {organ_or_key}",
+                "Content-Type": "application/json",
+            }
+            try:
+                async with httpx.AsyncClient(timeout=decision_timeout, transport=self._upstream_transport) as client:
+                    or_resp = await client.post(or_url, headers=or_headers, json=upstream_payload)
+                up_status = or_resp.status_code
+                if or_resp.status_code < 400:
+                    parsed_or = or_resp.json()
+                    if isinstance(parsed_or, dict):
+                        up_data = parsed_or
+                else:
+                    up_err_text = self._scrub_server_secrets(
+                        or_resp.text[:1500],
+                        traveler=traveler,
+                        extra_secrets=(organ_or_key,),
+                    )
+            except Exception as exc:
+                up_err_text = self._scrub_server_secrets(
+                    f"OpenRouter /decisions transport error: {exc}",
+                    traveler=traveler,
+                    extra_secrets=(organ_or_key,),
+                )
+
+        if up_data is None and google_key:
+            g_model = requested_model.split("/", 1)[-1] if "/" in requested_model else requested_model
+            g_url = f"{self.google_ai_studio_base_url}/decisions"
+            g_headers = {
+                "x-goog-api-key": google_key,
+                "Content-Type": "application/json",
+            }
+            g_payload = {
+                "model": g_model,
+                "input": upstream_state,
+                "questions": questions,
+            }
+            try:
+                async with httpx.AsyncClient(timeout=decision_timeout, transport=self._upstream_transport) as client:
+                    g_resp = await client.post(g_url, headers=g_headers, json=g_payload)
+                up_status = g_resp.status_code
+                if g_resp.status_code < 400:
+                    parsed_g = g_resp.json()
+                    if isinstance(parsed_g, dict):
+                        up_data = {
+                            **parsed_g,
+                            "model": str(parsed_g.get("model") or requested_model),
+                            "upstream_driver": "google_ai_studio_v1beta",
+                        }
+                else:
+                    up_err_text = self._scrub_server_secrets(
+                        g_resp.text[:1500],
+                        traveler=traveler,
+                        extra_secrets=(google_key,),
+                    )
+            except Exception as exc:
+                up_err_text = self._scrub_server_secrets(
+                    f"Google AI Studio v1beta /decisions transport error: {exc}",
+                    traveler=traveler,
+                    extra_secrets=(google_key,),
+                )
+
+        if up_data is None:
+            try:
+                err_obj = json.loads(up_err_text)
+                if isinstance(err_obj, dict):
+                    return WaystationHTTPResponse.json_response(
+                        up_status,
+                        err_obj,
+                        extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+                    )
+            except Exception:
+                pass
+            return WaystationHTTPResponse.json_response(
+                up_status,
+                {"error": "waystation_decisions_upstream_error", "message": up_err_text or "Decisions upstream failed."},
+                extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+            )
+
+        response_model = str(up_data.get("model") or requested_model)
+        usage_obj = up_data.get("usage") if isinstance(up_data.get("usage"), dict) else {}
+        organ_in_tok = max(
+            0,
+            int(
+                usage_obj.get(
+                    "prompt_tokens",
+                    usage_obj.get("input_tokens", usage_obj.get("total_tokens", 0)),
+                )
+                or 0
+            ),
+        )
+        if organ_in_tok <= 0:
+            raw_est_bytes = len(json.dumps(upstream_payload, ensure_ascii=False).encode("utf-8"))
+            organ_in_tok = max(1, (raw_est_bytes + 3) // 4)
+        details = usage_obj.get("prompt_tokens_details") if isinstance(usage_obj.get("prompt_tokens_details"), dict) else {}
+        cached_tok = max(0, int(details.get("cached_tokens", usage_obj.get("cached_tokens", 0)) or 0))
+        raw_organ_cost = usage_obj.get("cost") if usage_obj.get("cost") is not None else usage_obj.get("total_cost")
+        organ_cost_nano: int | None = None
+        if raw_organ_cost is not None and not isinstance(raw_organ_cost, bool):
+            try:
+                organ_cost_nano = usd_to_nano_usd(raw_organ_cost)
+            except (ValueError, InvalidOperation):
+                organ_cost_nano = None
+        if organ_cost_nano is None:
+            organ_cost_nano = compute_fallback_nano_usd_cost(
+                requested_model,
+                prompt_tokens=organ_in_tok,
+                completion_tokens=0,
+                cached_tokens=cached_tok,
+            )
+
+        organ_evt = self.ledger.record_organ_subsidized_usage(
+            traveler_id=traveler.traveler_id,
+            endpoint="/v1/decisions",
+            requested_model=requested_model,
+            response_model=response_model,
+            organ_input_tokens=organ_in_tok,
+            organ_cost_nano_usd=organ_cost_nano,
+            now=now_dt,
+        )
+
+        out_payload: dict[str, Any] = {
+            **up_data,
+            "model": response_model,
+            "organ_subsidized": True,
+            "organ_input_tokens": int(organ_evt.organ_input_tokens),
+            "organ_cost_usd": organ_evt.organ_cost_usd,
+            "traveler_billed_cost_usd": 0.0,
+        }
+        if "usage" not in out_payload or not isinstance(out_payload.get("usage"), dict):
+            out_payload["usage"] = {
+                "prompt_tokens": int(organ_evt.organ_input_tokens),
+                "completion_tokens": 0,
+                "total_tokens": int(organ_evt.organ_input_tokens),
+            }
+
+        resp_headers = {
+            **self._balance_headers(
+                organ_evt.balance_after_nano_usd,
+                cost_nano_usd=0,
+                upstream_cost_nano_usd=0,
+            ),
+            HDR_ORGAN_SUBSIDIZED: "true",
+            HDR_ORGAN_INPUT_TOKENS: str(int(organ_evt.organ_input_tokens)),
+            HDR_ORGAN_COST_USD: format_nano_usd(organ_evt.organ_cost_nano_usd),
+        }
+        return WaystationHTTPResponse.json_response(
+            200,
+            out_payload,
+            extra_headers=resp_headers,
         )
 
     async def _handle_close_session(

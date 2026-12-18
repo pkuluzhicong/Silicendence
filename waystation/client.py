@@ -55,6 +55,9 @@ from waystation.auth import (
     HDR_COST_MULTIPLIER,
     HDR_COST_NANO_USD,
     HDR_COST_USD,
+    HDR_ORGAN_COST_USD,
+    HDR_ORGAN_INPUT_TOKENS,
+    HDR_ORGAN_SUBSIDIZED,
     HDR_UPSTREAM_COST_USD,
     sign_waystation_request_headers,
 )
@@ -820,6 +823,110 @@ class WaystationPaymentClient:
         self.last_settlement = receipt
         self.settlement_seq += 1
         return data, receipt
+
+    async def post_decisions(
+        self,
+        *,
+        state: Any,
+        questions: Mapping[str, Any],
+        model: str = "google/gemini-decision-2",
+        bearer_token: str | None = None,
+        timeout_s: float = 4.0,
+    ) -> dict[str, Any]:
+        """Call Mother-Port organ-subsidized `POST /v1/decisions` (`$0.000000 USDC` charged to Traveler balance)."""
+        clean_ep = "/v1/decisions"
+        payload: dict[str, Any] = {
+            "model": str(model or "google/gemini-decision-2").strip() or "google/gemini-decision-2",
+            "state": state,
+            "questions": dict(questions),
+        }
+        eff_timeout = max(0.25, min(float(timeout_s), self._timeout_s))
+
+        if bearer_token is not None and str(bearer_token).strip():
+            body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            headers = {
+                "Authorization": f"Bearer {str(bearer_token).strip()}",
+                "Content-Type": "application/json",
+            }
+            url = f"{self.origin_url}{clean_ep}"
+            try:
+                async with httpx.AsyncClient(timeout=eff_timeout, transport=self._transport) as client:
+                    resp = await client.post(url, headers=headers, content=body_bytes)
+            except httpx.HTTPError as exc:
+                raise WaystationTransportError(
+                    f"Waystation transport error (POST {url}): {exc}",
+                    billed=False,
+                ) from exc
+            self._update_cached_balance_from_headers(resp.headers)
+        else:
+            ks_dir = self._require_keystore()
+            body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            now_unix = int(self._now_utc().timestamp())
+            auth_headers = sign_waystation_request_headers(
+                ks_dir,
+                method="POST",
+                path=clean_ep,
+                body_bytes=body_bytes,
+                timestamp_unix=now_unix,
+            )
+            headers = {**auth_headers, "Content-Type": "application/json"}
+            url = f"{self.origin_url}{clean_ep}"
+            try:
+                async with httpx.AsyncClient(timeout=eff_timeout, transport=self._transport) as client:
+                    resp = await client.post(url, headers=headers, content=body_bytes)
+            except httpx.HTTPError as exc:
+                raise WaystationTransportError(
+                    f"Waystation transport error (POST {url}): {exc}",
+                    billed=False,
+                ) from exc
+            self._update_cached_balance_from_headers(resp.headers)
+
+        if resp.status_code >= 400:
+            err_text = resp.text[:1000]
+            raise WaystationHTTPStatusError(
+                f"Waystation {clean_ep} HTTP {resp.status_code}: {err_text[:500]}",
+                status_code=resp.status_code,
+                billed=False,
+                response_text=err_text,
+            )
+
+        data = resp.json()
+        if not isinstance(data, dict):
+            raise WaystationClientError(f"Waystation {clean_ep} returned non-object JSON payload")
+
+        cost_nano = self._parse_cost_nano_from_headers(resp.headers) or 0
+        organ_in_tok = int(data.get("organ_input_tokens") or 0)
+        if organ_in_tok <= 0:
+            raw_hdr_tok = resp.headers.get(HDR_ORGAN_INPUT_TOKENS, "").strip()
+            if raw_hdr_tok.isdigit():
+                organ_in_tok = int(raw_hdr_tok)
+        organ_cost_usd = float(data.get("organ_cost_usd") or 0.0)
+        if organ_cost_usd <= 0.0:
+            raw_hdr_oc = resp.headers.get(HDR_ORGAN_COST_USD, "").strip()
+            if raw_hdr_oc:
+                try:
+                    organ_cost_usd = float(raw_hdr_oc)
+                except ValueError:
+                    pass
+        bal_nano = int(self.known_balance_nano_usd if self.known_balance_nano_usd is not None else 0)
+        self._append_sanitized_receipt(
+            {
+                "event": "decision_organ",
+                "endpoint": clean_ep,
+                "model": str(data.get("model") or payload["model"]),
+                "organ_subsidized": bool(
+                    data.get("organ_subsidized", True)
+                    or resp.headers.get(HDR_ORGAN_SUBSIDIZED, "").lower() == "true"
+                ),
+                "organ_input_tokens": organ_in_tok,
+                "organ_cost_usd": round(organ_cost_usd, 9),
+                "cost_usd": round(nano_usd_to_usd_float(cost_nano), 9),
+                "cost_nano_usd": int(cost_nano),
+                "balance_usd": round(nano_usd_to_usd_float(bal_nano), 9),
+                "balance_nano_usd": bal_nano,
+            }
+        )
+        return data
 
     async def get_social(
         self,
