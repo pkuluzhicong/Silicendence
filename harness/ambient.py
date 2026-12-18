@@ -948,6 +948,21 @@ class AmbientPulseSweepResult:
     shown_item_fingerprints: tuple[str, ...] = ()
 
 
+_AMBIENT_SOURCE_LABEL_TECH_SUFFIX_RE = re.compile(
+    r"(?:\s*[（(][^）)]*(?:JSON|GeoJSON|RSS|Atom|Algolia)[^）)]*[)）]|\s+\b(?:GeoJSON|JSON|RSS|Atom|API)\b)+",
+    flags=re.IGNORECASE,
+)
+
+
+def _format_ambient_source_label(label: str, *, hide_raw_urls: bool) -> str:
+    raw = str(label or "").strip()
+    if not hide_raw_urls:
+        return raw
+    cleaned = _AMBIENT_SOURCE_LABEL_TECH_SUFFIX_RE.sub("", raw)
+    cleaned = " ".join(cleaned.split()).strip(" -—:：")
+    return cleaned or raw
+
+
 async def sample_and_fetch_ambient_pulse(
     pool: PassiveFeedPool,
     *,
@@ -962,8 +977,15 @@ async def sample_and_fetch_ambient_pulse(
     now_utc: datetime | None = None,
     rng: random.Random | None = None,
     skip_network_fetch: bool = False,
+    epistemic_profile: str | None = None,
+    hide_raw_urls: bool | None = None,
 ) -> AmbientPulseSweepResult:
     """0-LLM-Token concurrent pre-wake sweep producing `<ambient_pulse obligation="none">...</ambient_pulse>`."""
+    eff_hide_urls = (
+        bool(hide_raw_urls)
+        if hide_raw_urls is not None
+        else (str(epistemic_profile or "").strip().lower() == "everyday_human")
+    )
     ref_now = (
         (now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc.astimezone(timezone.utc))
         if now_utc is not None
@@ -1071,12 +1093,13 @@ async def sample_and_fetch_ambient_pulse(
                 if fp:
                     current_sweep_fps.add(fp)
                 safe_ln = xml_escape(sanitize_untrusted_text(ln))
-                feed_entries_with_fp.append(
-                    (
-                        f'  <feed_item source="{xml_escape(src.label)}" url="{xml_escape(final_u)}">{safe_ln}</feed_item>',
-                        fp,
-                    )
+                disp_lbl = xml_escape(_format_ambient_source_label(src.label, hide_raw_urls=eff_hide_urls))
+                item_tag = (
+                    f'  <feed_item source="{disp_lbl}">{safe_ln}</feed_item>'
+                    if eff_hide_urls
+                    else f'  <feed_item source="{disp_lbl}" url="{xml_escape(final_u)}">{safe_ln}</feed_item>'
                 )
+                feed_entries_with_fp.append((item_tag, fp))
             continue
 
         extracted = extract_concise_feed_lines(res, max_items=8)
@@ -1088,12 +1111,13 @@ async def sample_and_fetch_ambient_pulse(
             if fp:
                 current_sweep_fps.add(fp)
             safe_ln = xml_escape(sanitize_untrusted_text(ln))
-            feed_entries_with_fp.append(
-                (
-                    f'  <feed_item source="{xml_escape(src.label)}" url="{xml_escape(final_u)}">{safe_ln}</feed_item>',
-                    fp,
-                )
+            disp_lbl = xml_escape(_format_ambient_source_label(src.label, hide_raw_urls=eff_hide_urls))
+            item_tag = (
+                f'  <feed_item source="{disp_lbl}">{safe_ln}</feed_item>'
+                if eff_hide_urls
+                else f'  <feed_item source="{disp_lbl}" url="{xml_escape(final_u)}">{safe_ln}</feed_item>'
             )
+            feed_entries_with_fp.append((item_tag, fp))
             added_for_src += 1
             if added_for_src >= 3:
                 break

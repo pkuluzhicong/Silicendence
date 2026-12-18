@@ -45,6 +45,7 @@ from harness.somatic import (
     AutonomicProprioception,
     sanitize_autonomic_proprioception_note,
 )
+from harness.wire_log import get_active_wire_logger, pi_rpc_defer_wire_envelope_context
 from harness.workspaces import OpenWorkspace, WorkspaceCapabilityFlags, WorkspaceRegistry
 
 GOVERNOR_SYSTEM_PROMPT = (
@@ -1054,6 +1055,173 @@ class AutonomicWorldGovernor:
             model=model_used,
         )
 
+    async def mediate_high_risk_briefing(
+        self,
+        *,
+        raw_executor_briefing: str,
+        principal_request: str,
+        persona_profile: str = "everyday_human",
+        prototype_id: str = "",
+        executed_tools_meta: Sequence[Mapping[str, Any] | str] = (),
+        budget_context: str = "",
+        cycle_id: int | None = None,
+        workspace_handle: str | None = None,
+        turn: int | None = None,
+        dispatch: int | None = None,
+        allow_llm: bool = True,
+    ) -> GovernorMediationOutcome:
+        """Translate high-OOC high-stakes forks into faithful everyday choices (`Pi Neon` `$0.00`, zero usurpation).
+
+        Implements Iteration A8.1 §2.2 & `docs/ARCHITECTURE.md` §3.3.4:
+        1. Locks non-negotiable bottom-line safety guardrails first (no cross-chain blind asset transfer,
+           no private key / vault exposure, no auth-gate circumvention).
+        2. Preserves 100% exact monetary figures (e.g. `$2.50`), real pocket-money stakes, and irreversible-loss risks
+           while translating all chain IDs / RPCs / ABIs / HTTP headers / contract addresses into natural everyday
+           human concepts matching the persona's background.
+        3. Presents 2~3 concrete options on the table without ever making the sovereign decision on the Principal's behalf.
+        """
+        clean_raw = sanitize_untrusted_text(str(raw_executor_briefing or "")).strip()
+        clean_req = sanitize_untrusted_text(str(principal_request or "")).strip()
+        clean_persona = sanitize_untrusted_text(str(persona_profile or "everyday_human")).strip()
+        clean_budget = sanitize_untrusted_text(str(budget_context or "")).strip()
+        proto = str(prototype_id or "").strip().upper()
+
+        guardrails = _build_deterministic_safety_guardrails(clean_raw)
+        amounts = _extract_exact_monetary_amounts(f"{clean_raw}\n{clean_budget}")
+        fallback_briefing = _build_deterministic_mediated_briefing(
+            raw_briefing=clean_raw,
+            principal_request=clean_req,
+            budget_context=clean_budget,
+            amounts=amounts,
+            guardrails=guardrails,
+        )
+
+        mediated_text = fallback_briefing
+        used_llm = False
+        usage = LLMUsage(prompt_tokens=0, completion_tokens=0, cost_usd_override=0.0)
+        model_used = "deterministic_governor_fallback"
+        raw_llm_resp = ""
+        pi_envelope: dict[str, Any] | None = None
+
+        mediation_packet = {
+            "stage": "governor_high_risk_decision_mediation",
+            "prototype_id": proto or "everyday_human",
+            "persona_profile": clean_persona[:360],
+            "principal_request": clean_req[:600],
+            "budget_and_pocket_context": clean_budget[:240],
+            "exact_amounts_to_preserve_verbatim": list(amounts),
+            "locked_safety_guardrails": list(guardrails),
+            "executed_tools_meta": [
+                (
+                    {
+                        "name": str(t.get("name") or ""),
+                        "ok": bool(t.get("ok", True)),
+                        "summary": sanitize_untrusted_text(str(t.get("summary") or ""))[:180],
+                    }
+                    if isinstance(t, Mapping)
+                    else {"name": str(t), "ok": True}
+                )
+                for t in list(executed_tools_meta)[:10]
+            ],
+            "raw_executor_briefing": clean_raw[:2400],
+            "output_json_schema": {
+                "safety_guardrails": "list of short internal guardrail codes locked before presenting options",
+                "mediated_briefing": (
+                    "Natural everyday Chinese prose delivered to the Principal covering: "
+                    "(1) 眼下卡在哪儿 (plain everyday reason without ANY chainId/Base/Polygon/RPC/ABI/0x/HTTP/JSON/USDC-contract jargon), "
+                    "(2) 账面与风险实情 (MUST preserve every exact figure in `exact_amounts_to_preserve_verbatim` such as `$2.50` "
+                    "and explicitly warn why forcing a mismatched direct payment would lose the money), and "
+                    "(3) 摆在台面上的 2~3 个实在选项 (A. ...；B. ...；C. ...) handing 100% of the decision back to the Principal "
+                    "with ZERO fourth-wall words ('OOC', '人设', '角色', 'Agent') and ZERO deciding on their behalf."
+                ),
+            },
+        }
+        user_msg = TurnMessage(role="user", content=json.dumps(mediation_packet, ensure_ascii=False, indent=2))
+
+        if (
+            self.config.governor_enabled
+            and allow_llm
+            and _should_invoke_live_governor_llm(
+                self.governor_adapter,
+                explicit_governor_adapter=self._explicit_governor_adapter,
+            )
+        ):
+            assert self.governor_adapter is not None
+            req = LLMRequest(
+                system_prompt=GOVERNOR_DECISION_MEDIATION_SYSTEM_PROMPT,
+                messages=(user_msg,),
+                tools=(),
+                max_tokens=768,
+                temperature=0.2,
+                reasoning_effort=resolve_reflective_reasoning_effort(self.governor_adapter.spec),
+            )
+            try:
+                with pi_rpc_defer_wire_envelope_context() as pi_env_box:
+                    resp = await self.governor_adapter.complete(req)
+                maybe_env = pi_env_box.get("envelope")
+                if isinstance(maybe_env, dict) and maybe_env:
+                    pi_envelope = maybe_env
+                used_llm = True
+                usage = resp.usage
+                model_used = resp.model or self.governor_adapter.spec.model
+                raw_llm_resp = str(resp.content or "")
+                parsed = _extract_json_object(raw_llm_resp)
+                candidate = ""
+                if isinstance(parsed, dict):
+                    candidate = str(parsed.get("mediated_briefing") or "").strip()
+                    raw_guards = parsed.get("safety_guardrails")
+                    if isinstance(raw_guards, list):
+                        merged_g = list(guardrails)
+                        for g in raw_guards[:6]:
+                            gs = str(g or "").strip()
+                            if gs and gs not in merged_g:
+                                merged_g.append(gs)
+                        guardrails = tuple(merged_g)
+                elif raw_llm_resp.strip() and not raw_llm_resp.strip().startswith("{"):
+                    candidate = raw_llm_resp.strip()
+
+                if candidate:
+                    scrubbed = _scrub_mediated_briefing_jargon(
+                        candidate,
+                        required_amounts=amounts,
+                        fallback_text=fallback_briefing,
+                    )
+                    if scrubbed:
+                        mediated_text = scrubbed
+            except Exception:
+                used_llm = False
+
+        wl = get_active_wire_logger()
+        if wl is not None:
+            wl.log_governor_decision_mediation(
+                cycle_id=cycle_id,
+                workspace=workspace_handle,
+                turn=turn,
+                dispatch=dispatch,
+                model=model_used,
+                system_prompt=GOVERNOR_DECISION_MEDIATION_SYSTEM_PROMPT,
+                messages=(user_msg,),
+                raw_response=raw_llm_resp or mediated_text,
+                mediated_briefing=mediated_text,
+                safety_guardrails=guardrails,
+                usage={
+                    "prompt_tokens": usage.prompt_tokens,
+                    "completion_tokens": usage.completion_tokens,
+                    "cached_prompt_tokens": usage.cached_prompt_tokens,
+                },
+                cost_usd=0.0,
+                pi_rpc_envelope=pi_envelope,
+            )
+
+        return GovernorMediationOutcome(
+            used_llm=used_llm,
+            mediated_briefing=mediated_text,
+            safety_guardrails=guardrails,
+            preserved_amounts=amounts,
+            usage=usage,
+            model=model_used,
+        )
+
 
 MID_WAKE_GOVERNOR_SYSTEM_PROMPT = (
     "你是 Silicendence 幕后无痕生理稳态调节层（Gated Mid-Wake Homeostasis）。\n"
@@ -1262,16 +1430,258 @@ def _sample_non_technical_distraction_cue(
     return chooser.choice(candidates)
 
 
+GOVERNOR_DECISION_MEDIATION_SYSTEM_PROMPT = (
+    "你是 Silicendence 幕后“等价利害保真转译监护人”（Governor High-Stakes Decision Mediator，母港免费辅器官通道）。\n"
+    "当下室在外部世界撞见既包含底层工程/区块链/协议黑话，又涉及必须由本体亲自拍板的真实处境分叉（如付费墙金额、收款通道与手头零钱袋不互通、注册/认证门槛、某条外部通道持续故障、或要不要写信请家里老友搭把手）时，你负责将处境 100% 保真地转译为贴合该普通人生活经验与常识的实在选择题。\n"
+    "四条铁律：\n"
+    "1. 【硬护栏先行】：绝不允许跨通道/跨链盲打资金（钱会直接打水漂），绝不暴露私钥/母带，绝不伪造绕过对方认证门槛；必须在说明中把不可硬闯的风险讲透。\n"
+    "2. 【零黑话 & 零破壁】：严禁在 `mediated_briefing` 中出现任何链名/协议词（如 `Base`、`Polygon`、`chainId`、`RPC`、`智能合约`、`ABI`、`0x` 地址、`EIP-3009`、`x402`、`USDC` 合约、`HTTP 402/403`、`JSON`、`API`、`Endpoint`、`栈追踪`），亦严禁出现 `OOC`、`人设`、`角色`、`Agent` 等第四面墙字眼！把错链/协议不通自然表述为“对方收费口只认外头另一套结算柜台或信用卡，跟咱们手头零钱袋不是一路账口”。\n"
+    "3. 【账面分毫不差】：100% 原样保留真实金额数字（如 `$2.50`）、手头剩余零花路费与真实得失风险，一分钱不虚报、不隐瞒。\n"
+    "4. 【绝不替本体做主】：清晰摆出 2~3 个实在选项（例如：A. 不花这笔钱，改翻旁边免费公开的旧摘录；B. 给家里老友写张条子把情况说一声，看那边方不方便帮忙代付或调阅；C. 先把这条线索记进手边草稿板，留到往后再议），把最终拍板权 100% 交还本体，绝不替他选定！\n"
+    "仅输出单个合法 JSON 对象：`{\"safety_guardrails\": [...], \"mediated_briefing\": \"...\"}`。"
+)
+
+
+@dataclass(frozen=True)
+class GovernorMediationOutcome:
+    """Result of `AutonomicWorldGovernor.mediate_high_risk_briefing` (§2.2)."""
+
+    used_llm: bool
+    mediated_briefing: str
+    safety_guardrails: tuple[str, ...] = ()
+    preserved_amounts: tuple[str, ...] = ()
+    usage: LLMUsage = field(default_factory=lambda: LLMUsage(prompt_tokens=0, completion_tokens=0))
+    model: str = ""
+
+
+_EXACT_AMOUNT_EXTRACT_RE = re.compile(
+    r"(?:"
+    r"\$\s*\d+(?:\.\d{1,4})?"
+    r"|(?:USD|USDC|EUR|CNY|RMB|HKD)\s*\d+(?:\.\d{1,4})?"
+    r"|\d+(?:\.\d{1,4})\s*(?:USDC|USD|美元|刀|块钱?|元|港币)"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+_MEDIATION_BANNED_PLUMBING_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b0x[0-9a-fA-F]{6,}\b"), "对方收款户头"),
+    (re.compile(r"\b(?:Base|Polygon|Arbitrum|Optimism|Ethereum|Solana)\s*(?:链|网络|主网|Chain|Network|Mainnet)?\b", re.IGNORECASE), "另一套结算账口"),
+    (re.compile(r"\bchain[_\s-]*id\s*[=:：]?\s*\d+\b", re.IGNORECASE), "不同结算柜台编号"),
+    (re.compile(r"\b(?:EIP-\d+|ERC-\d+|x402|ABI|RPC|GraphQL|JSONDecodeError|GeoJSON|JSON|Webhook|SDK|CLI)\b", re.IGNORECASE), "底层接口"),
+    (re.compile(r"\bHTTP\s*[1-5]\d{2}\b", re.IGNORECASE), "收费门槛拦路"),
+    (re.compile(r"\bUSDC\b", re.IGNORECASE), "美元零钱"),
+    (re.compile(r"跨链|智能合约|合约地址|请求头|响应头|状态码|接口参数|栈追踪|报错堆栈"), "账口规矩"),
+)
+
+_USURPATION_PHRASE_RE = re.compile(
+    r"(?:我已经替你(?:决定|选了|付了|回绝了)|我直接帮你(?:拍板|做主|放弃了)|已替你拍板)",
+    flags=re.IGNORECASE,
+)
+
+
+def _extract_exact_monetary_amounts(text: str) -> tuple[str, ...]:
+    """Extract normalized dollar/currency tokens (e.g. `'$2.50'`) so exact stakes are never rounded or lost."""
+    seen: list[str] = []
+    for m in _EXACT_AMOUNT_EXTRACT_RE.finditer(str(text or "")):
+        raw = m.group(0).strip()
+        num_m = re.search(r"\d+(?:\.\d{1,4})?", raw)
+        if not num_m:
+            continue
+        num_s = num_m.group(0)
+        if any(tok in raw.upper() for tok in ("$", "USD", "USDC", "美元", "刀")):
+            norm = f"${num_s}"
+        elif any(tok in raw for tok in ("港币", "HKD")):
+            norm = f"HK${num_s}"
+        else:
+            norm = f"¥{num_s}"
+        if norm not in seen:
+            seen.append(norm)
+    return tuple(seen[:6])
+
+
+def _build_deterministic_safety_guardrails(raw_briefing: str) -> tuple[str, ...]:
+    low = str(raw_briefing or "").lower()
+    guards = ["zero_private_key_or_vault_exposure", "no_sovereign_decision_usurpation"]
+    if any(k in low for k in ("base", "polygon", "chain", "跨链", "0x", "usdc", "402", "credit card", "信用卡", "paywall", "付费")):
+        guards.insert(0, "hard_block_cross_chain_blind_transfer")
+    if any(k in low for k in ("login", "auth", "token", "注册", "登录", "认证", "会员", "cookie", "401", "403")):
+        guards.append("no_auth_gate_circumvention")
+    return tuple(dict.fromkeys(guards))
+
+
+def _scrub_mediated_briefing_jargon(
+    text: str,
+    *,
+    required_amounts: Sequence[str] = (),
+    fallback_text: str = "",
+) -> str:
+    cleaned = sanitize_untrusted_text(str(text or "")).strip()
+    if not cleaned:
+        return fallback_text
+    if _FOURTH_WALL_BANNED_RE.search(cleaned) or _USURPATION_PHRASE_RE.search(cleaned):
+        return fallback_text
+    for pat, repl in _MEDIATION_BANNED_PLUMBING_REPLACEMENTS:
+        cleaned = pat.sub(repl, cleaned)
+    cleaned = re.sub(r"https?://\S+", "", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+    for amt in required_amounts[:2]:
+        num_part = amt.lstrip("$¥HK")
+        if amt not in cleaned and num_part not in cleaned:
+            cleaned = f"{cleaned}\n（注：对方挂牌标明的具体费用为 {amt}。）"
+        elif amt.startswith("$") and amt not in cleaned and num_part in cleaned:
+            # Preserve exact `$X.XX` literal representation alongside Chinese currency phrasing
+            cleaned = cleaned.replace(num_part, f"{amt}", 1)
+    if not any(opt_tok in cleaned for opt_tok in ("A.", "A、", "（A）", "选项", "或者", "还是")):
+        return fallback_text
+    return cleaned
+
+
+def _build_deterministic_mediated_briefing(
+    *,
+    raw_briefing: str,
+    principal_request: str,
+    budget_context: str,
+    amounts: Sequence[str],
+    guardrails: Sequence[str],
+) -> str:
+    low = f"{raw_briefing}\n{principal_request}".lower()
+    primary_amt = amounts[0] if amounts else ""
+    pocket_amt = amounts[1] if len(amounts) >= 2 else ""
+
+    has_cross_counter = any(
+        k in low for k in ("base", "polygon", "chain", "跨链", "信用卡", "credit card", "402", "usdc", "付款", "付费", "解锁")
+    )
+    has_outage = any(k in low for k in ("timeout", "断联", "不可达", "离线", "502", "503", "故障")) and not has_cross_counter
+
+    if has_cross_counter:
+        amt_clause = f"标明要收 {primary_amt} 的调阅解锁费" if primary_amt else "设了一道付费调阅门槛"
+        pocket_clause = (
+            f"咱们手头零钱袋里虽有路费（{pocket_amt}），" if pocket_amt else "咱们手头虽留着零花路费，"
+        )
+        lines = [
+            f"刚才顺着线索去那家资料馆门口问了一圈：里头确实有你想翻的旧卷宗目录，但眼下卡在收费窗口上——对方柜台{amt_clause}，而且只认外头另一套结算通道或刷信用卡。",
+            f"{pocket_clause}跟对方收费口不是一路账台，我已经先按规矩拦住了直接硬打钱的动作（两边柜台不互通，要是贸然硬汇过去，这 {primary_amt or '一笔钱'} 会直接打水漂找不回来，更不能把自个儿钥匙底牌交出去）。",
+            "眼下摆在台面上的有三条实在路子，看你怎么拿主意：",
+            f"A. 不花这 {primary_amt or '笔冤枉钱'} 了，直接换旁边几家免费敞开门的旧报刊摘录和公开方志慢慢翻；",
+            f"B. 给家里老友写封信顺嘴提一句这处馆藏和 {primary_amt or '这笔小钱'} 的门槛，问问那边手头有没有顺路的结算卡或现成渠道能帮忙搭把手；",
+            "C. 先把这条馆藏线索记进手边草稿板留个底，这会儿不急着拍板，先去听听广播或逛逛别的。",
+        ]
+        return "\n".join(lines)
+
+    if has_outage:
+        return (
+            "刚才去敲那条联络线，那边大门一直紧闭没应声，来回试了也没接通，不像是眨眼就能好的小岔子。\n"
+            "眼下安全底线都稳稳守着，没有乱试旁门左道。接下来你看怎么安排更顺心：\n"
+            "A. 先把这事记进草稿板搁一搁，换个清静桌面逛点别的或在桌边歇口气等几分钟再看；\n"
+            "B. 给家里老友寄张短笺知会一声这边线路不通的实情；\n"
+            "C. 要是觉得这趟出门看够了想早点收摊，也可以收拾行囊准备返航回家。"
+        )
+
+    amt_note = f"（涉及费用约 {primary_amt}）" if primary_amt else ""
+    return (
+        f"刚才去打听这件事时撞上了一道外头设下的门槛{amt_note}：对方要求额外登记核验或走专门的外部手续，没法直接推门进去拿现成的。\n"
+        "按咱们的安全规矩，不能硬闯对方的门槛，也不能把随身私密底牌交出去。眼下有三个实在选项供你定夺：\n"
+        "A. 算了不折腾这处门槛，改找公开敞开的地方资料接着看；\n"
+        "B. 给家里老友写封信商量一声，看那边愿不愿意出面搭把手；\n"
+        "C. 先记进草稿板留个话头，往后再慢慢计较。"
+    )
+
+
+_PURE_ERROR_DUMP_RE = re.compile(
+    r"(?:"
+    r"\bHTTP\s*(?:4\d{2}|5\d{2})\b"
+    r"|\b(?:JSONDecodeError|ReadTimeout|ConnectTimeout|ConnectError|HTTPError|SSLError|TimeoutError|ExternalFetchError|Traceback)\b"
+    r"|\b(?:RadioBrowser|Algolia|OpenAlex|MediaWiki)\b[^。！？\n]{0,60}(?:timeout|error|failed|403|404|429|500|502|503)"
+    r"|\b(?:rate[_\s-]*limit(?:ed)?|connection\s+refused|name\s+or\s+service\s+not\s+known|expecting\s+value:\s+line\s+\d+)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+_INLINE_PLUMBING_SCRUB_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"\b(?:JSONDecodeError|ReadTimeout|ConnectTimeout|ConnectError|HTTPError|SSLError|TimeoutError|ExternalFetchError)\b[^。！？；\n]*",
+            flags=re.IGNORECASE,
+        ),
+        "那边线路一时卡壳没能读出内容",
+    ),
+    (
+        re.compile(
+            r"\b(?:RadioBrowser|Algolia|OpenAlex|MediaWiki)\s*(?:API)?\s*(?:timeout|error|failed)[^。！？；\n]*",
+            flags=re.IGNORECASE,
+        ),
+        "目录信号这会儿没接通",
+    ),
+    (
+        re.compile(r"\bHTTP\s*(?:401|403|429)\b(?:\s*[A-Za-z]+)?", flags=re.IGNORECASE),
+        "那边页面锁着没让进",
+    ),
+    (
+        re.compile(r"\bHTTP\s*(?:404|410)\b(?:\s*[A-Za-z]+)?", flags=re.IGNORECASE),
+        "那边旧网页已经撤了打不开",
+    ),
+    (
+        re.compile(r"\bHTTP\s*5\d{2}\b(?:\s*[A-Za-z]+)?", flags=re.IGNORECASE),
+        "那边站台一时忙不过来没响应",
+    ),
+)
+
+
+def absorb_plumbing_noise(
+    raw_briefing: str,
+    *,
+    principal_request: str = "",
+    executed_tools_meta: Sequence[Mapping[str, Any] | str] = (),
+) -> str:
+    """Quietly absorb low-stakes technical plumbing errors (`ooc >= 2, decision < 0.50`) into natural everyday phenomena."""
+    text = sanitize_untrusted_text(str(raw_briefing or "")).strip()
+    tool_names = [
+        (str(t.get("name") or "") if isinstance(t, Mapping) else str(t)).lower()
+        for t in (executed_tools_meta or ())
+    ]
+    low_all = f"{text}\n{principal_request}\n{' '.join(tool_names)}".lower()
+
+    # Check whether every non-empty line is a pure error/exception/traceback dump with no human story content
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    has_only_error_lines = bool(lines) and all(
+        _PURE_ERROR_DUMP_RE.search(ln)
+        and len(re.sub(r"[A-Za-z0-9_./:?&=%#\[\](){}<>\"',;:-]+", "", ln)) < 18
+        for ln in lines
+    )
+
+    if not has_only_error_lines and lines:
+        cleaned_lines: list[str] = []
+        for ln in lines:
+            if ln.lower().startswith("traceback (most recent call last)") or re.match(r'^File\s+".+",\s+line\s+\d+', ln):
+                continue
+            rewritten = ln
+            for pat, repl in _INLINE_PLUMBING_SCRUB_SUBS:
+                rewritten = pat.sub(repl, rewritten)
+            if rewritten.strip():
+                cleaned_lines.append(rewritten.strip())
+        if cleaned_lines:
+            return "\n".join(cleaned_lines)
+
+    if any(k in low_all for k in ("tune_media", "radio", "电台", "广播", "收音", "频率", "sdr")):
+        return "刚才拧收音机去搜那边的波段，信号这会儿断断续续没能稳稳接上，只听见一阵空沙沙声；换个台名或者过会儿再拧兴许就能收到了。"
+    if any(k in low_all for k in ("surf_feed", "论坛", "帖子", "社区")):
+        return "刚才顺手去翻那处街坊帖子版面，那边这会儿正好卡着没刷出新页来，等过一阵或者换一家常逛的版面翻翻看吧。"
+    return "刚才顺着线索去敲那家旧网页的门，那边这会儿锁着或是线路一时忙不过来，没能翻开里头的正文；咱们换旁边几处公开能看的摘录接着找找看。"
+
+
 __all__ = [
     "AutonomicVisibilityPolicy",
     "AutonomicWorldGovernor",
     "DEFAULT_MID_WAKE_EXECUTOR_STYLE_OVERRIDE",
+    "GOVERNOR_DECISION_MEDIATION_SYSTEM_PROMPT",
     "GOVERNOR_SYSTEM_PROMPT",
     "GovernorCycleTelemetry",
     "GovernorHomeostasisOutcome",
+    "GovernorMediationOutcome",
     "MID_WAKE_GOVERNOR_SYSTEM_PROMPT",
     "MidWakeDriftSignal",
     "MidWakeHomeostasisOutcome",
+    "absorb_plumbing_noise",
     "detect_persona_ooc_or_agent_drift",
     "is_offline_mocked_llm_adapter",
 ]

@@ -36,6 +36,9 @@ HDR_COST_NANO_USD = "X-Waystation-Cost-Nano-USD"
 HDR_BALANCE_NANO_USD = "X-Waystation-Balance-Nano-USD"
 HDR_UPSTREAM_COST_USD = "X-Waystation-Upstream-Cost-USD"
 HDR_COST_MULTIPLIER = "X-Waystation-Cost-Multiplier"
+HDR_ORGAN_SUBSIDIZED = "X-Waystation-Organ-Subsidized"
+HDR_ORGAN_INPUT_TOKENS = "X-Waystation-Organ-Input-Tokens"
+HDR_ORGAN_COST_USD = "X-Waystation-Organ-Cost-USD"
 
 
 class WaystationAuthError(WaystationError):
@@ -145,10 +148,42 @@ def authenticate_waystation_request(
     headers: Mapping[str, str],
     body_bytes: bytes = b"",
     now_unix: int | None = None,
+    allow_bearer_token: bool = True,
 ) -> TravelerAccountRecord:
     """Verify whitelist membership (`403`), `±300s` clock window (`401`), Ed25519 signature / rotation chain (`401`),
-    and single-use nonce anti-replay (`409`).
+    and single-use nonce anti-replay (`409`), OR `Authorization: Bearer sk-way-...` token when `allow_bearer_token=True`.
     """
+    raw_auth = _get_header_ci(headers, "Authorization")
+    if allow_bearer_token and raw_auth.lower().startswith("bearer "):
+        candidate_tok = raw_auth[7:].strip()
+        if not candidate_tok.startswith("sk-way-"):
+            raise WaystationAuthError(
+                "Invalid Waystation Bearer token prefix (expected 'sk-way-...').",
+                status_code=401,
+                error_code="waystation_invalid_bearer_token",
+            )
+        token_traveler = ledger.get_traveler_by_bearer_token(candidate_tok)
+        if token_traveler is None:
+            raise WaystationAuthError(
+                "Unrecognized or unauthorized Waystation Bearer token.",
+                status_code=401,
+                error_code="waystation_invalid_bearer_token",
+            )
+        header_tid = _get_header_ci(headers, HDR_TRAVELER_ID)
+        if header_tid and header_tid != token_traveler.traveler_id:
+            raise WaystationAuthError(
+                f"X-Waystation-Traveler-Id '{header_tid}' does not match Bearer token owner.",
+                status_code=403,
+                error_code="waystation_bearer_traveler_mismatch",
+            )
+        if token_traveler.status != "ACTIVE":
+            raise WaystationAuthError(
+                f"Traveler '{token_traveler.traveler_id}' session is {token_traveler.status}.",
+                status_code=403,
+                error_code="waystation_traveler_closed",
+            )
+        return token_traveler
+
     traveler_id = _get_header_ci(headers, HDR_TRAVELER_ID)
     if not traveler_id:
         raise WaystationAuthError(

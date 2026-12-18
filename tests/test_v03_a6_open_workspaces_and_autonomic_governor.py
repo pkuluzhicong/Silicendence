@@ -863,7 +863,7 @@ async def test_a6_flat_passive_feed_pool_epsilon_floor_probe_compression_and_gov
     assert discovered is not None and discovered.origin == "discovered"
 
     # 4c. De-ticketed `INITIAL_TRAVELER_FRONTIER_TEMPLATE`, Compass reading-guide note, & legacy v1 charter freeze
-    assert "心头未解好奇与数字生计火种本" in INITIAL_TRAVELER_FRONTIER_TEMPLATE
+    assert "心头未解好奇与随手火种本" in INITIAL_TRAVELER_FRONTIER_TEMPLATE
     assert "Mission Objectives" not in INITIAL_TRAVELER_FRONTIER_TEMPLATE
     assert "- [ ]" not in INITIAL_TRAVELER_FRONTIER_TEMPLATE
     compass_md = render_open_world_feed_compass()

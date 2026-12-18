@@ -91,13 +91,24 @@ def _clean_single_line(raw: str | None, *, max_chars: int) -> str:
     return sanitize_untrusted_text(collapsed[: limit - 3].rstrip() + "...")[:limit]
 
 
+def _strip_unbalanced_edge_book_brackets(text: str) -> str:
+    cur = text.strip()
+    for left_b, right_b in _OUTER_BOOK_BRACKET_PAIRS:
+        while cur.startswith(left_b) and cur.count(left_b) > cur.count(right_b):
+            cur = cur[len(left_b) :].lstrip()
+        while cur.endswith(right_b) and cur.count(right_b) > cur.count(left_b):
+            cur = cur[: len(cur) - len(right_b)].rstrip()
+    return cur
+
+
 def _clean_workspace_title(raw: str | None, *, max_chars: int = MAX_WORKSPACE_TITLE_CHARS) -> str:
-    """Idempotently strip redundant outer book-title brackets (`《...》`, `〈...〉`, `「...」`, `『...』`) and clean."""
+    """Idempotently strip redundant outer or unbalanced book-title brackets (`《...》`, `〈...〉`, `「...」`, `『...』`) and clean."""
     if not raw:
         return ""
-    unwrapped = _strip_outer_book_brackets(str(raw))
+    cur = _strip_unbalanced_edge_book_brackets(str(raw))
+    unwrapped = _strip_unbalanced_edge_book_brackets(_strip_outer_book_brackets(cur))
     cleaned = _clean_single_line(unwrapped, max_chars=max_chars)
-    return _strip_outer_book_brackets(cleaned)
+    return _strip_unbalanced_edge_book_brackets(_strip_outer_book_brackets(cleaned))
 
 
 @dataclass(frozen=True)
@@ -441,9 +452,9 @@ def create_default_seed_workspaces(
                 handle="W1",
                 title="落脚随手记与旧底片核对",
                 opening_framing=(
-                    "初醒落脚与旧行囊核对窗：供刚醒安顿、翻检 vault/ 旧行囊与核对残存底片随手记两笔"
-                    + ("（亦可顺手给母港报平安）" if is_traveler else "")
-                    + "；若遇到不沾边的新奇见闻、专门的电台/社交消遣或想摸底外头无肉身数字生计门道，可在桌面选 NEW 另开独立小窗免得混杂。"
+                    "初醒落脚与随手记事主窗：供刚醒安顿、翻检 vault/ 旧行囊、核对残存底片或随手记两笔"
+                    + ("（亦可顺手给家里老友寄张旅途明信片聊聊路上见闻）" if is_traveler else "")
+                    + "；若遇到不沾边的新奇话题或专门的电台收听、社区闲逛支线，可在桌面选 NEW 另开独立小窗免得混杂。"
                 ),
                 capabilities=WorkspaceCapabilityFlags(
                     allow_external_fetch=True,
@@ -561,6 +572,7 @@ class WorkspaceRegistry:
                 )
 
         self.workspaces: list[OpenWorkspace] = ws_list
+        self.is_traveler: bool = bool(is_traveler) or any(w.capabilities.allow_mail_send for w in ws_list)
         max_seen = 0
         for w in self.workspaces:
             m = re.match(r"^W(\d+)$", w.handle)
@@ -582,6 +594,7 @@ class WorkspaceRegistry:
         copied = [OpenWorkspace.from_dict(w.to_dict()) for w in self.workspaces]
         return WorkspaceRegistry(
             copied,
+            is_traveler=self.is_traveler,
             next_handle_seq=self.next_handle_seq,
             current_active_handle=self.current_active_handle,
         )
@@ -612,8 +625,10 @@ class WorkspaceRegistry:
         origin: str = "avatar",
         cycle_id: int = 1,
         max_active_workspaces: int = 6,
+        is_traveler: bool | None = None,
     ) -> OpenWorkspace:
-        """Allocate next clean handle (`W5`, ...) and auto-archive stalest non-current workspace if exceeding cap."""
+        """Allocate next clean handle (`W5`, ...) and auto-archive stalest non-protected derived workspace if exceeding cap."""
+        eff_is_traveler = self.is_traveler if is_traveler is None else bool(is_traveler)
         seq = self.next_handle_seq
         self.next_handle_seq += 1
         handle = f"W{seq}"
@@ -651,10 +666,17 @@ class WorkspaceRegistry:
             evict_candidates = [
                 w
                 for w in self.active_workspaces()
-                if w.handle != new_ws.handle and w.handle != self.current_active_handle
+                if w.handle != new_ws.handle
+                and w.handle != self.current_active_handle
+                and not self.is_protected_close_anchor(w, is_traveler=eff_is_traveler)
             ]
             if not evict_candidates:
-                evict_candidates = [w for w in self.active_workspaces() if w.handle != new_ws.handle]
+                evict_candidates = [
+                    w
+                    for w in self.active_workspaces()
+                    if w.handle != new_ws.handle
+                    and not self.is_protected_close_anchor(w, is_traveler=eff_is_traveler)
+                ]
             if not evict_candidates:
                 break
             stalest = min(
@@ -698,10 +720,10 @@ class WorkspaceRegistry:
         *,
         is_traveler: bool = False,
     ) -> bool:
-        """Return True when `[决断: CLOSE]` must reset rather than archive `ws` (`origin=='seed'` or sole mail anchor)."""
-        if ws.origin == "seed":
+        """Return True when `ws` is the protected primary anchor (`origin=='seed'` `W1` or sole mail-send desk)."""
+        if ws.origin == "seed" and ws.handle.upper() == "W1":
             return True
-        if is_traveler and ws.capabilities.allow_mail_send:
+        if (is_traveler or self.is_traveler) and ws.capabilities.allow_mail_send:
             other_mail_active = any(
                 other.handle != ws.handle and other.capabilities.allow_mail_send
                 for other in self.active_workspaces()
@@ -711,10 +733,10 @@ class WorkspaceRegistry:
         return False
 
     def ensure_seed_and_mail_anchors_active(self, *, is_traveler: bool = True) -> list[str]:
-        """Auto-restore archived `origin=='seed'` main desk(s) and guarantee a live mail-send window for Travelers."""
+        """Auto-restore archived `origin=='seed'` `W1` main desk and guarantee a live mail-send window for Travelers."""
         restored: list[str] = []
         for w in self.workspaces:
-            if w.origin == "seed" and w.archived:
+            if w.origin == "seed" and w.handle.upper() == "W1" and w.archived:
                 w.archived = False
                 w.dialogue_turns.clear()
                 w.cycle_visited_urls.clear()
@@ -745,8 +767,14 @@ class WorkspaceRegistry:
                         restored.append(seed_active.handle)
         return restored
 
-    def archive_workspace(self, handle_or_id: str) -> tuple[bool, str]:
-        """Retire an unused workspace while guaranteeing at least 1 active dialogue workspace remains."""
+    def archive_workspace(
+        self,
+        handle_or_id: str,
+        *,
+        protect_anchors: bool = False,
+        is_traveler: bool | None = None,
+    ) -> tuple[bool, str]:
+        """Retire an unused derived workspace while protecting primary seed (`W1`) & sole mail anchor."""
         target = self.get(handle_or_id, include_archived=True)
         if target is None:
             return False, f"Workspace {handle_or_id!r} not found."
@@ -755,6 +783,22 @@ class WorkspaceRegistry:
         active = self.active_workspaces()
         if len(active) <= 1:
             return False, "Cannot archive the last remaining active dialogue workspace."
+        eff_is_traveler = self.is_traveler if is_traveler is None else bool(is_traveler)
+        active_seed_count = sum(1 for w in active if w.origin == "seed")
+        is_primary_or_sole_seed = target.origin == "seed" and (target.handle == "W1" or active_seed_count <= 1)
+        is_sole_mail_anchor = eff_is_traveler and target.capabilities.allow_mail_send and not any(
+            other.handle != target.handle and other.capabilities.allow_mail_send for other in active
+        )
+        if is_primary_or_sole_seed or is_sole_mail_anchor or (
+            protect_anchors and self.is_protected_close_anchor(target, is_traveler=eff_is_traveler)
+        ):
+            target.dialogue_turns.clear()
+            target.cycle_visited_urls.clear()
+            return (
+                False,
+                f"Workspace {target.handle} ({target.title}) is a protected seed/mail anchor and cannot be archived "
+                "(transient dialogue cleared while keeping it on the desk).",
+            )
         target.archived = True
         if self.current_active_handle == target.handle:
             remaining = self.active_workspaces()
@@ -873,12 +917,25 @@ class WorkspaceRegistry:
                 )
             )
 
-        new_aff = (-0.50, 0.05, 0.45, -0.20) if quota_exhausted else AFFINITY_SPAWN_NEW
+        active_list = self.active_workspaces()
+        crowded_desk = len(active_list) >= 4
+        if quota_exhausted:
+            new_aff = (-0.50, 0.05, 0.45, -0.20)
+            new_hab = 0.90
+        elif crowded_desk:
+            excess_tabs = len(active_list) - 4
+            damped_explore = max(0.05, AFFINITY_SPAWN_NEW[0] - 0.35 - 0.12 * excess_tabs)
+            damped_focus = min(0.10, AFFINITY_SPAWN_NEW[1])
+            new_aff = (damped_explore, damped_focus, AFFINITY_SPAWN_NEW[2], AFFINITY_SPAWN_NEW[3])
+            new_hab = min(0.85, 0.36 + 0.16 * excess_tabs)
+        else:
+            new_aff = AFFINITY_SPAWN_NEW
+            new_hab = 0.0
         candidates.append(
             WorkspaceCandidateFeatures(
                 handle="NEW",
                 drive_affinity=new_aff,
-                local_state=(0.0, 0.0, 0.90 if quota_exhausted else 0.0, 0.0),
+                local_state=(0.0, 0.0, new_hab, 0.0),
                 role_kind="spawn_new",
             )
         )
@@ -909,7 +966,7 @@ class WorkspaceRegistry:
             )
         return candidates
 
-    def render_bootstrap_desk_directory(self) -> str:
+    def render_bootstrap_desk_directory(self, *, scratchpad_text: str = "") -> str:
         """Render cycle-start `=== [4] OPEN WORKSPACE DESK DIRECTORY ===` for byte-locked `a_wake`."""
         lines = ["=== [4] OPEN WORKSPACE DESK DIRECTORY ==="]
         for w in self.active_workspaces():
@@ -918,14 +975,43 @@ class WorkspaceRegistry:
                 f"- [{w.handle}]《{w.title}》（权限: {w.capabilities.badge()} | origin={w.origin} "
                 f"| last_active_cycle={w.last_active_cycle}）: {w.opening_framing}{note_suffix}"
             )
+        sp_line = self.format_scratchpad_preview(scratchpad_text, max_chars=360)
+        if sp_line:
+            lines.append(f"- {sp_line}")
         lines.append(
-            "- [NEW] 新辟对话工作区（可随时为感兴趣的新话题、慢观察或自身生理节律自察另开独立窗口，上下文与旧窗物理隔离）"
+            "- [NEW] 新辟对话工作区（桌上常驻 3~4 个顺手主题窗即可，仅在遇到真不沾边的新支线时另开新窗，上下文与旧窗物理隔离）"
         )
-        lines.append("- [SLEEP] 合上桌面转入夜间记忆再巩固（旅行者另可随时选 [TORPOR] 蛰伏或 [HOMING] 归航）")
+        lines.append(
+            "- [LINGER] 桌边安静歇脚小憩（如 `LINGER 5m`，3~20 分钟零算力消耗歇口气或等回信，不触发入睡，醒后留在同一天继续）"
+        )
+        lines.append("- [SLEEP] 合上桌面转入睡眠记忆整理（旅行者另可随时选 [TORPOR] 蛰伏或 [HOMING] 归航）")
         return "\n".join(lines)
 
-    def render_live_desk_snapshot(self, *, is_traveler: bool = False) -> str:
-        """Render compact dynamic desk state for Stage-A Desk Hub turn (reflecting mid-cycle `NEW` spawns & dwell)."""
+    @staticmethod
+    def format_scratchpad_preview(scratchpad_text: str | None, *, max_chars: int = 360) -> str:
+        """Render compact `<= 360` chars inline desk preview of non-empty `SCRATCHPAD.md`."""
+        raw = sanitize_untrusted_text(str(scratchpad_text or "")).strip()
+        if not raw:
+            return ""
+        compact_lines: list[str] = []
+        for ln in raw.splitlines():
+            s = " ".join(ln.split()).strip()
+            if s:
+                compact_lines.append(s)
+        if not compact_lines:
+            return ""
+        joined = " / ".join(compact_lines)
+        cap = max(48, int(max_chars))
+        preview = joined if len(joined) <= cap else (joined[: cap - 3].rstrip() + "...")
+        return f"[桌面白板 SCRATCHPAD.md 实况（共 {len(raw)} 字）]: {preview}"
+
+    def render_live_desk_snapshot(
+        self,
+        *,
+        is_traveler: bool = False,
+        scratchpad_text: str = "",
+    ) -> str:
+        """Render compact dynamic desk state for Stage-A Desk Hub & `NEW` spawn views (with inline `SCRATCHPAD.md` & `LINGER`)."""
         rows: list[str] = ["[当前开放工作区桌面实况]"]
         for w in self.active_workspaces():
             active_tag = " *当前驻留*" if self.current_active_handle == w.handle else ""
@@ -936,7 +1022,13 @@ class WorkspaceRegistry:
             rows.append(
                 f"- {w.handle}{active_tag}:《{w.title}》[{w.capabilities.badge()}]（{dwell_info}{last_preview}）"
             )
-        exits = "NEW（另辟新窗） | SLEEP（入睡整固）" + (" | TORPOR（静默蛰伏） | HOMING（发起归航）" if is_traveler else "")
+        sp_line = self.format_scratchpad_preview(scratchpad_text, max_chars=360)
+        if sp_line:
+            rows.append(f"- {sp_line}")
+        exits = (
+            "NEW（另辟新窗） | LINGER（桌边歇脚3~20分钟，不入睡） | SLEEP（入睡整固）"
+            + (" | TORPOR（静默蛰伏） | HOMING（发起归航）" if is_traveler else "")
+        )
         rows.append(f"- 桌面出口: {exits}")
         return "\n".join(rows)
 
@@ -1084,14 +1176,19 @@ def parse_new_workspace_declaration(
             explicit_mail_flag = tok_m in _TRUTHY_TOKENS and tok_m not in _FALSY_TOKENS
             cleaned_no_flag = _MAIL_FLAG_RE.sub("", cleaned_no_flag, count=1).strip(" |:：-")
 
-        m_colon = re.match(r"^([^:：\n]{2,36})\s*[:：]\s*(.+)$", cleaned_no_flag, flags=re.DOTALL)
-        if m_colon is not None:
-            title = _clean_workspace_title(m_colon.group(1).strip("[] "), max_chars=48)
-            utterance = m_colon.group(2).strip()
+        m_pipe = re.match(r"^([^|\n]{2,48})\s*\|\s*(.+)$", cleaned_no_flag, flags=re.DOTALL)
+        if m_pipe is not None:
+            title = _clean_workspace_title(m_pipe.group(1).strip("[] "), max_chars=48)
+            utterance = m_pipe.group(2).strip()
         else:
-            first_clause = re.split(r"[。！？.!?\n;；，,]", cleaned_no_flag, maxsplit=1)[0].strip()
-            title = _clean_workspace_title(first_clause, max_chars=28) or "新辟专题工作区"
-            utterance = cleaned_no_flag.strip()
+            m_colon = re.match(r"^([^:：\n]{2,36})\s*[:：]\s*(.+)$", cleaned_no_flag, flags=re.DOTALL)
+            if m_colon is not None:
+                title = _clean_workspace_title(m_colon.group(1).strip("[] "), max_chars=48)
+                utterance = m_colon.group(2).strip()
+            else:
+                first_clause = re.split(r"(?:[。！？!?\n;；，,]|(?<!\d)\.(?!\d))", cleaned_no_flag, maxsplit=1)[0].strip()
+                title = _clean_workspace_title(first_clause, max_chars=28) or "新辟专题工作区"
+                utterance = cleaned_no_flag.strip()
 
     lower_combo = f"{title} {utterance}".lower()
     raw_combo = f"{title} {utterance}"
@@ -1153,7 +1250,12 @@ MANAGE_WORKSPACES_TOOL = ToolSpec(
             },
             "handle": {
                 "type": "string",
-                "description": "Target workspace handle or ID (e.g. 'W1', 'W3', 'W5') for 'update' or 'archive'.",
+                "description": "Target workspace handle or ID (e.g. 'W2', 'W3', 'W5') for 'update' or 'archive'.",
+            },
+            "archive_ids": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional batch list of workspace handles/IDs to archive during SLEEP (protected seed/mail anchors are automatically exempted).",
             },
             "title": {
                 "type": "string",
@@ -1196,6 +1298,9 @@ def apply_manage_workspaces_tool_call(
 ) -> tuple[bool, dict[str, Any]]:
     """Execute `manage_workspaces(action='create'|'update'|'archive', ...)` deterministically."""
     action = str(args.get("action") or "").strip().lower()
+    raw_archive_ids = args.get("archive_ids")
+    if not action and isinstance(raw_archive_ids, (list, tuple)):
+        action = "archive"
     if action == "create":
         raw_title = str(args.get("title") or "").strip()
         if not raw_title:
@@ -1220,6 +1325,7 @@ def apply_manage_workspaces_tool_call(
             origin="avatar",
             cycle_id=cycle_id,
             max_active_workspaces=max_active_workspaces,
+            is_traveler=is_traveler,
         )
         return True, {
             "ok": True,
@@ -1265,12 +1371,56 @@ def apply_manage_workspaces_tool_call(
         }
 
     if action == "archive":
+        if isinstance(raw_archive_ids, (list, tuple)) and raw_archive_ids:
+            archived_handles: list[str] = []
+            protected_handles: list[str] = []
+            rejected_messages: list[str] = []
+            for item_id in raw_archive_ids:
+                h_str = str(item_id or "").strip()
+                if not h_str:
+                    continue
+                target_w = registry.get(h_str, include_archived=True)
+                if target_w is not None and registry.is_protected_close_anchor(target_w, is_traveler=is_traveler):
+                    target_w.dialogue_turns.clear()
+                    target_w.cycle_visited_urls.clear()
+                    protected_handles.append(target_w.handle)
+                    continue
+                ok_i, msg_i = registry.archive_workspace(
+                    h_str,
+                    protect_anchors=True,
+                    is_traveler=is_traveler,
+                )
+                if ok_i:
+                    archived_handles.append(target_w.handle if target_w is not None else h_str.upper())
+                else:
+                    if target_w is not None and registry.is_protected_close_anchor(target_w, is_traveler=is_traveler):
+                        protected_handles.append(target_w.handle)
+                    else:
+                        rejected_messages.append(msg_i)
+            return True, {
+                "ok": True,
+                "action": "archive",
+                "archived_handles": archived_handles,
+                "protected_exempt_handles": protected_handles,
+                "notes": rejected_messages,
+                "active_handles": [w.handle for w in registry.active_workspaces()],
+            }
+
         handle = str(args.get("handle") or args.get("workspace_id") or "").strip()
         if not handle:
             return False, {"ok": False, "error": "missing_handle", "message": "`handle` is required for action='archive'."}
-        ok, msg = registry.archive_workspace(handle)
+        ok, msg = registry.archive_workspace(
+            handle,
+            protect_anchors=True,
+            is_traveler=is_traveler,
+        )
         if not ok:
-            return False, {"ok": False, "error": "archive_rejected", "message": msg}
+            return False, {
+                "ok": False,
+                "error": "archive_rejected",
+                "message": msg,
+                "active_handles": [w.handle for w in registry.active_workspaces()],
+            }
         return True, {
             "ok": True,
             "action": "archive",

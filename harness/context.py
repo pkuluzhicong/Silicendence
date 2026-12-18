@@ -143,12 +143,20 @@ class ContextAssembler:
         working_memory: Any | None = None,
         workspace_registry: Any | None = None,
         ambient_pulse_xml: str = "",
+        awakening_time_banner: str = "",
+        scratchpad_text: str = "",
     ) -> str:
         """Dynamic layer part 1–5: MEMORY.md -> FRONTIER.md -> pending bridge/inbox receipts -> Desk -> Ambient Pulse."""
         safe_memory = sanitize_untrusted_text(memory_md)
         safe_frontier = sanitize_untrusted_text(frontier_md)
         inbox_section = cls.render_inbox_section(inbox_receipts)
+        banner_prefix = (
+            f"=== [0] AWAKENING TIME SPAN ===\n{sanitize_untrusted_text(awakening_time_banner.strip())}\n\n"
+            if (awakening_time_banner and awakening_time_banner.strip())
+            else ""
+        )
         base = (
+            f"{banner_prefix}"
             "=== [1] CURRENT MEMORY.md ===\n"
             f"{safe_memory}\n\n"
             "=== [2] CURRENT FRONTIER.md ===\n"
@@ -157,12 +165,15 @@ class ContextAssembler:
             f"{inbox_section}"
         )
         if workspace_registry is not None and hasattr(workspace_registry, "render_bootstrap_desk_directory"):
-            desk_block = workspace_registry.render_bootstrap_desk_directory()
-            amb_body = ambient_pulse_xml.strip() if ambient_pulse_xml and ambient_pulse_xml.strip() else "(No morning ambient feeds sampled.)"
+            try:
+                desk_block = workspace_registry.render_bootstrap_desk_directory(scratchpad_text=scratchpad_text)
+            except TypeError:
+                desk_block = workspace_registry.render_bootstrap_desk_directory()
+            amb_body = ambient_pulse_xml.strip() if ambient_pulse_xml and ambient_pulse_xml.strip() else "(No ambient feeds sampled.)"
             return (
                 f"{base}\n\n"
                 f"{desk_block}\n\n"
-                "=== [5] MORNING AMBIENT PULSE (OBLIGATION=NONE) ===\n"
+                "=== [5] AMBIENT PULSE (OBLIGATION=NONE) ===\n"
                 f"{amb_body}"
             )
         if working_memory is not None and hasattr(working_memory, "render_bootstrap_section"):

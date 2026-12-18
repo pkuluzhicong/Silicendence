@@ -70,7 +70,7 @@ _SECRET_TOKEN_RE = re.compile(
     r"(?:"
     r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}"
     r"|\bsk-or-v1-[A-Za-z0-9_-]{12,}"
-    r"|\bsk-(?:ant|proj|live|test)-[A-Za-z0-9_-]{12,}"
+    r"|\bsk-(?:ant|proj|live|test|way)-[A-Za-z0-9_-]{8,}"
     r"|\bAIza[0-9A-Za-z_-]{20,}"
     r"|\bgh[pousr]_[A-Za-z0-9]{20,}"
     r"|\bgithub_pat_[A-Za-z0-9_]{20,}"
@@ -1018,6 +1018,7 @@ class WireTranscriptLogger:
         tool_results: Sequence[Mapping[str, Any]] | None = None,
         usage: Mapping[str, Any] | None = None,
         cost_usd: float = 0.0,
+        pi_rpc_envelope: Mapping[str, Any] | None = None,
     ) -> Path:
         cid = self.default_cycle_id if cycle_id is None else max(0, int(cycle_id))
         ws_key = str(workspace or "")
@@ -1080,6 +1081,8 @@ class WireTranscriptLogger:
         if sys_drift_full is not None:
             rec["system_prompt"] = sys_drift_full
             rec["system_drift_diff"] = sys_drift_diff
+        if isinstance(pi_rpc_envelope, Mapping) and pi_rpc_envelope:
+            rec["pi_rpc_envelope"] = scrub_wire_value(dict(pi_rpc_envelope))
 
         self._executor_dispatch_state[session_key] = {
             "messages": [dict(m) for m in serialized_msgs],
@@ -1133,6 +1136,169 @@ class WireTranscriptLogger:
                 "early_stopped": bool(early_stopped),
             },
         )
+
+    def build_pi_rpc_wire_envelope(
+        self,
+        *,
+        cycle_id: int | None = None,
+        role: str = "organ",
+        bridge_url: str = "",
+        pi_provider: str = "google-ai-ultra",
+        model: str = "",
+        thinking_level: str = "minimal",
+        pi_system_prompt: str = "",
+        compiled_prompt: str = "",
+        images: Sequence[Any] | None = None,
+        raw_response_text: str = "",
+    ) -> dict[str, Any]:
+        """Build lossless `pi_rpc_envelope` metadata to embed inside a single-track `executor_chat` or mediation record."""
+        cid = self.default_cycle_id if cycle_id is None else max(0, int(cycle_id))
+        clean_pi_sys = _scrub_string_for_wire(str(pi_system_prompt or ""))
+        clean_compiled = _scrub_string_for_wire(str(compiled_prompt or ""))
+        pi_wire_sha = _canonical_json_sha256({"pi_system_prompt": clean_pi_sys, "compiled_prompt": clean_compiled})
+        compiled_sha = _sha256_utf8(clean_compiled)
+
+        pi_anchor_id = f"G0_PI_WIRE_SYS:{_sha256_utf8(clean_pi_sys)[:12]}"
+        pi_sys_ref, pi_sys_drift_full, pi_sys_drift_diff = self._encode_system_prompt_ref(
+            cid,
+            pi_anchor_id,
+            clean_pi_sys,
+            role_hint=f"pi_rpc_wire_system_prompt:{role}",
+        )
+        image_tags: list[str] = []
+        for img in images or ():
+            if isinstance(img, Mapping):
+                image_tags.append(
+                    summarize_image_ref(
+                        str(img.get("data") or ""),
+                        mime_type=str(img.get("mimeType") or img.get("mime_type") or "image/png"),
+                    )
+                )
+            elif isinstance(img, (bytes, bytearray, str)):
+                image_tags.append(summarize_image_ref(img))
+
+        env: dict[str, Any] = {
+            "role": str(role or "organ"),
+            "bridge_url": _scrub_string_for_wire(str(bridge_url or "")),
+            "pi_provider": str(pi_provider or "google-ai-ultra"),
+            "model": str(model or ""),
+            "thinking_level": str(thinking_level or "minimal"),
+            "pi_wire_sha256": pi_wire_sha,
+            "prompt_sha256": compiled_sha,
+            "prompt_bytes": _byte_len_utf8(clean_compiled),
+            "pi_system_ref": pi_sys_ref,
+            "compiled_prompt": clean_compiled,
+            "images": image_tags,
+            "raw_response_text": _scrub_string_for_wire(str(raw_response_text or "")),
+        }
+        if pi_sys_drift_full is not None:
+            env["pi_system_prompt"] = pi_sys_drift_full
+            env["pi_system_drift_diff"] = pi_sys_drift_diff
+        return env
+
+    def log_decision_api_call(
+        self,
+        *,
+        cycle_id: int | None = None,
+        node: str,
+        model: str = "google/gemini-decision-2",
+        backend: str = "waystation_decisions",
+        state: Any,
+        questions: Mapping[str, Any],
+        answers: Mapping[str, Any],
+        latency_ms: float = 0.0,
+        usage: Mapping[str, Any] | None = None,
+        organ_subsidized: bool = True,
+        organ_cost_usd: float = 0.0,
+        cost_usd: float = 0.0,
+        workspace: str | None = None,
+        turn: int | None = None,
+        dispatch: int | None = None,
+    ) -> Path:
+        """Record a lossless `POST /v1/decisions` (`Gemini Decision 2`) single-track wire call (`cost_usd=0.0`)."""
+        cid = self.default_cycle_id if cycle_id is None else max(0, int(cycle_id))
+        clean_state = scrub_wire_value(state)
+        clean_questions = scrub_wire_value(dict(questions or {}))
+        clean_answers = scrub_wire_value(dict(answers or {}))
+        state_sha = _canonical_json_sha256(clean_state)
+        wire_sha = _canonical_json_sha256(
+            {
+                "node": str(node),
+                "model": str(model),
+                "state": clean_state,
+                "questions": clean_questions,
+            }
+        )
+        rec: dict[str, Any] = {
+            "kind": "decision_api_call",
+            "node": str(node),
+            "workspace": workspace,
+            "turn": int(turn) if turn is not None else None,
+            "dispatch": int(dispatch) if dispatch is not None else None,
+            "model": str(model or "google/gemini-decision-2"),
+            "backend": str(backend or "waystation_decisions"),
+            "state_sha256": state_sha,
+            "wire_sha256": wire_sha,
+            "state": clean_state,
+            "questions": clean_questions,
+            "answers": clean_answers,
+            "latency_ms": round(max(0.0, float(latency_ms)), 2),
+            "usage": dict(usage or {}),
+            "organ_subsidized": bool(organ_subsidized),
+            "organ_cost_usd": round(max(0.0, float(organ_cost_usd)), 9),
+            "cost_usd": round(float(cost_usd), 9),
+        }
+        return self._append(cid, rec)
+
+    def log_governor_decision_mediation(
+        self,
+        *,
+        cycle_id: int | None = None,
+        workspace: str | None = None,
+        turn: int | None = None,
+        dispatch: int | None = None,
+        model: str = "",
+        system_prompt: str = "",
+        messages: Sequence[Any] = (),
+        raw_response: str = "",
+        mediated_briefing: str = "",
+        safety_guardrails: Sequence[str] = (),
+        usage: Mapping[str, Any] | None = None,
+        cost_usd: float = 0.0,
+        pi_rpc_envelope: Mapping[str, Any] | None = None,
+    ) -> Path:
+        """Record a lossless `AutonomicWorldGovernor.mediate_high_risk_briefing` single-track wire call (`$0.00`)."""
+        cid = self.default_cycle_id if cycle_id is None else max(0, int(cycle_id))
+        clean_sys = _scrub_string_for_wire(str(system_prompt or ""))
+        serialized_msgs = [_serialize_turn_or_dict(m) for m in messages]
+        wire_sha = _canonical_json_sha256({"system_prompt": clean_sys, "messages": serialized_msgs})
+        sys_ref, sys_drift_full, sys_drift_diff = self._encode_system_prompt_ref(
+            cid,
+            "G0_GOV_MEDIATION_SYS",
+            clean_sys,
+            role_hint="governor_decision_mediation_static_system_prompt",
+        )
+        rec: dict[str, Any] = {
+            "kind": "governor_decision_mediation",
+            "workspace": workspace,
+            "turn": int(turn) if turn is not None else None,
+            "dispatch": int(dispatch) if dispatch is not None else None,
+            "model": str(model or ""),
+            "wire_sha256": wire_sha,
+            "system_ref": sys_ref,
+            "messages": serialized_msgs,
+            "raw_response": _scrub_string_for_wire(str(raw_response or "")),
+            "mediated_briefing": _scrub_string_for_wire(str(mediated_briefing or "")),
+            "safety_guardrails": [str(g) for g in (safety_guardrails or ())],
+            "usage": dict(usage or {}),
+            "cost_usd": round(float(cost_usd), 9),
+        }
+        if sys_drift_full is not None:
+            rec["system_prompt"] = sys_drift_full
+            rec["system_drift_diff"] = sys_drift_diff
+        if isinstance(pi_rpc_envelope, Mapping) and pi_rpc_envelope:
+            rec["pi_rpc_envelope"] = scrub_wire_value(dict(pi_rpc_envelope))
+        return self._append(cid, rec)
 
     def log_pi_rpc_call(
         self,
@@ -1325,9 +1491,29 @@ _ACTIVE_WIRE_LOGGER: contextvars.ContextVar[WireTranscriptLogger | None] = conte
     default=None,
 )
 
+_DEFERRED_PI_RPC_ENVELOPE_BOX: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "silicendence_deferred_pi_rpc_envelope_box",
+    default=None,
+)
+
 
 def get_active_wire_logger() -> WireTranscriptLogger | None:
     return _ACTIVE_WIRE_LOGGER.get()
+
+
+def get_deferred_pi_rpc_envelope_box() -> dict[str, Any] | None:
+    return _DEFERRED_PI_RPC_ENVELOPE_BOX.get()
+
+
+@contextmanager
+def pi_rpc_defer_wire_envelope_context() -> Iterator[dict[str, Any]]:
+    """Defer `PiRpcLLMAdapter` transport logging into a single merged `executor_chat` / `governor_decision_mediation` record."""
+    box: dict[str, Any] = {}
+    token = _DEFERRED_PI_RPC_ENVELOPE_BOX.set(box)
+    try:
+        yield box
+    finally:
+        _DEFERRED_PI_RPC_ENVELOPE_BOX.reset(token)
 
 
 @contextmanager
@@ -1637,6 +1823,41 @@ def reconstruct_exact_prompt_from_delta_log(
                     f"executor_chat (cycle={cid}, ws={ws_k}, dispatch={disp_k}, step={rec.get('step')}) "
                     f"SHA-256 mismatch: reconstructed={actual_wsha} != wire={exp_wsha}"
                 )
+            pi_env = rec.get("pi_rpc_envelope")
+            pi_env_verified = True
+            if isinstance(pi_env, Mapping) and pi_env:
+                if "pi_system_prompt" in pi_env and pi_env["pi_system_prompt"] is not None and (
+                    not isinstance(pi_env.get("pi_system_ref"), Mapping)
+                    or not bool(pi_env["pi_system_ref"].get("verified_identical", True))
+                ):
+                    pi_sys_e = str(pi_env["pi_system_prompt"])
+                elif isinstance(pi_env.get("pi_system_ref"), Mapping):
+                    pi_aid_e = str(pi_env["pi_system_ref"].get("id") or "")
+                    if pi_aid_e not in anchors:
+                        raise ValueError(f"Missing prefix_anchor definition for {pi_aid_e!r}")
+                    pi_sys_e = str(anchors[pi_aid_e]["content"])
+                else:
+                    pi_sys_e = sys_txt
+                comp_e = str(pi_env.get("compiled_prompt") or "")
+                act_pi_wsha = _canonical_json_sha256({"pi_system_prompt": pi_sys_e, "compiled_prompt": comp_e})
+                exp_pi_wsha = str(pi_env.get("pi_wire_sha256") or "")
+                act_psha = _sha256_utf8(comp_e)
+                exp_psha = str(pi_env.get("prompt_sha256") or "")
+                if verify_sha256:
+                    if exp_pi_wsha and act_pi_wsha != exp_pi_wsha:
+                        raise ValueError(
+                            f"executor_chat pi_rpc_envelope (cycle={cid}, ws={ws_k}, dispatch={disp_k}) "
+                            f"pi_wire_sha256 mismatch: {act_pi_wsha} != {exp_pi_wsha}"
+                        )
+                    if exp_psha and act_psha != exp_psha:
+                        raise ValueError(
+                            f"executor_chat pi_rpc_envelope (cycle={cid}, ws={ws_k}, dispatch={disp_k}) "
+                            f"prompt_sha256 mismatch: {act_psha} != {exp_psha}"
+                        )
+                pi_env_verified = (
+                    ((not exp_pi_wsha) or act_pi_wsha == exp_pi_wsha)
+                    and ((not exp_psha) or act_psha == exp_psha)
+                )
             reconstructed_calls.append(
                 {
                     "kind": "executor_chat",
@@ -1650,7 +1871,8 @@ def reconstruct_exact_prompt_from_delta_log(
                     "response_text": str(rec.get("response_text") or ""),
                     "tool_calls": list(rec.get("tool_calls") or ()),
                     "tool_results": list(rec.get("tool_results") or ()),
-                    "verified_sha256": (not exp_wsha) or (actual_wsha == exp_wsha),
+                    "pi_rpc_envelope": dict(pi_env) if isinstance(pi_env, Mapping) else None,
+                    "verified_sha256": ((not exp_wsha) or (actual_wsha == exp_wsha)) and pi_env_verified,
                 }
             )
             continue
@@ -1703,6 +1925,104 @@ def reconstruct_exact_prompt_from_delta_log(
                     "raw_response": str(rec.get("raw_response") or ""),
                     "projection_xml": rec.get("projection_xml"),
                     "verified_sha256": True,
+                }
+            )
+            continue
+
+        if kind == "decision_api_call":
+            node_name = str(rec.get("node") or "")
+            model_name = str(rec.get("model") or "google/gemini-decision-2")
+            st_obj = rec.get("state")
+            q_obj = dict(rec.get("questions") or {})
+            act_st_sha = _canonical_json_sha256(st_obj)
+            exp_st_sha = str(rec.get("state_sha256") or "")
+            act_wsha = _canonical_json_sha256(
+                {
+                    "node": node_name,
+                    "model": model_name,
+                    "state": st_obj,
+                    "questions": q_obj,
+                }
+            )
+            exp_wsha = str(rec.get("wire_sha256") or "")
+            if verify_sha256:
+                if exp_st_sha and act_st_sha != exp_st_sha:
+                    raise ValueError(
+                        f"decision_api_call (cycle={cid}, node={node_name}) state_sha256 mismatch: "
+                        f"{act_st_sha} != {exp_st_sha}"
+                    )
+                if exp_wsha and act_wsha != exp_wsha:
+                    raise ValueError(
+                        f"decision_api_call (cycle={cid}, node={node_name}) wire_sha256 mismatch: "
+                        f"{act_wsha} != {exp_wsha}"
+                    )
+            reconstructed_calls.append(
+                {
+                    "kind": "decision_api_call",
+                    "cycle_id": cid,
+                    "node": node_name,
+                    "workspace": rec.get("workspace"),
+                    "turn": rec.get("turn"),
+                    "dispatch": rec.get("dispatch"),
+                    "model": model_name,
+                    "backend": rec.get("backend"),
+                    "state": st_obj,
+                    "questions": q_obj,
+                    "answers": dict(rec.get("answers") or {}),
+                    "verified_sha256": (
+                        ((not exp_st_sha) or act_st_sha == exp_st_sha)
+                        and ((not exp_wsha) or act_wsha == exp_wsha)
+                    ),
+                }
+            )
+            continue
+
+        if kind == "governor_decision_mediation":
+            sys_txt_g = _resolve_system_prompt(rec)
+            full_msgs_g = [dict(m) for m in (rec.get("messages") or ())]
+            act_wsha_g = _canonical_json_sha256({"system_prompt": sys_txt_g, "messages": full_msgs_g})
+            exp_wsha_g = str(rec.get("wire_sha256") or "")
+            if verify_sha256 and exp_wsha_g and act_wsha_g != exp_wsha_g:
+                raise ValueError(
+                    f"governor_decision_mediation (cycle={cid}) wire_sha256 mismatch: "
+                    f"{act_wsha_g} != {exp_wsha_g}"
+                )
+            pi_env_g = rec.get("pi_rpc_envelope")
+            pi_g_ok = True
+            if isinstance(pi_env_g, Mapping) and pi_env_g:
+                if "pi_system_prompt" in pi_env_g and pi_env_g["pi_system_prompt"] is not None and (
+                    not isinstance(pi_env_g.get("pi_system_ref"), Mapping)
+                    or not bool(pi_env_g["pi_system_ref"].get("verified_identical", True))
+                ):
+                    pi_sys_g = str(pi_env_g["pi_system_prompt"])
+                elif isinstance(pi_env_g.get("pi_system_ref"), Mapping):
+                    pi_aid_g = str(pi_env_g["pi_system_ref"].get("id") or "")
+                    if pi_aid_g not in anchors:
+                        raise ValueError(f"Missing prefix_anchor definition for {pi_aid_g!r}")
+                    pi_sys_g = str(anchors[pi_aid_g]["content"])
+                else:
+                    pi_sys_g = sys_txt_g
+                comp_g = str(pi_env_g.get("compiled_prompt") or "")
+                act_pi_g = _canonical_json_sha256({"pi_system_prompt": pi_sys_g, "compiled_prompt": comp_g})
+                exp_pi_g = str(pi_env_g.get("pi_wire_sha256") or "")
+                if verify_sha256 and exp_pi_g and act_pi_g != exp_pi_g:
+                    raise ValueError(
+                        f"governor_decision_mediation pi_wire_sha256 mismatch: {act_pi_g} != {exp_pi_g}"
+                    )
+                pi_g_ok = (not exp_pi_g) or (act_pi_g == exp_pi_g)
+            reconstructed_calls.append(
+                {
+                    "kind": "governor_decision_mediation",
+                    "cycle_id": cid,
+                    "workspace": rec.get("workspace"),
+                    "turn": rec.get("turn"),
+                    "dispatch": rec.get("dispatch"),
+                    "model": rec.get("model"),
+                    "system_prompt": sys_txt_g,
+                    "messages": full_msgs_g,
+                    "raw_response": str(rec.get("raw_response") or ""),
+                    "mediated_briefing": str(rec.get("mediated_briefing") or ""),
+                    "verified_sha256": ((not exp_wsha_g) or act_wsha_g == exp_wsha_g) and pi_g_ok,
                 }
             )
             continue
@@ -2141,21 +2461,49 @@ def _summarize_cycle_wire_metrics(
     else:
         time_window = "-"
 
-    prompt_sum = 0
-    cached_sum = 0
+    principal_prompt_sum = 0
+    principal_cached_sum = 0
+    principal_calls = 0
+    pi_rpc_calls = 0
+    decision_calls = 0
+    sensory_calls = 0
+    mirror_calls = 0
     wake_turns_wire = 0
     for r in call_recs:
+        r_kind = str(r.get("kind") or "")
         u = r.get("usage")
-        if isinstance(u, Mapping):
-            prompt_sum += max(0, int(u.get("prompt_tokens", 0) or 0))
-            cached_sum += max(0, int(u.get("cached_prompt_tokens", 0) or 0))
-        if str(r.get("kind") or "") == "principal_wake_raw":
+        if r_kind in ("principal_wake_raw", "principal_chat"):
+            principal_calls += 1
+            if isinstance(u, Mapping):
+                principal_prompt_sum += max(0, int(u.get("prompt_tokens", 0) or 0))
+                principal_cached_sum += max(0, int(u.get("cached_prompt_tokens", 0) or 0))
+        elif r_kind == "decision_api_call":
+            decision_calls += 1
+        elif r_kind == "subcortical_pi_sensory":
+            sensory_calls += 1
+        elif r_kind == "cross_model_mirror":
+            mirror_calls += 1
+        elif r_kind in ("pi_rpc_call", "governor_decision_mediation"):
+            pi_rpc_calls += 1
+        elif r_kind == "executor_chat":
+            if isinstance(r.get("pi_rpc_envelope"), Mapping) or float(r.get("cost_usd", 0.0) or 0.0) == 0.0:
+                pi_rpc_calls += 1
+        if r_kind == "principal_wake_raw":
             try:
                 wake_turns_wire = max(wake_turns_wire, int(r.get("turn", 0) or 0))
             except Exception:
                 pass
 
-    cache_hit_ratio = f"{(100.0 * cached_sum / prompt_sum):.1f}%" if prompt_sum > 0 else "n/a"
+    cache_hit_ratio = (
+        f"{(100.0 * principal_cached_sum / principal_prompt_sum):.1f}%"
+        if principal_prompt_sum > 0
+        else "n/a"
+    )
+    principal_cache_hit_detail = (
+        f"{principal_cached_sum:,} / {principal_prompt_sum:,} ({cache_hit_ratio})"
+        if principal_prompt_sum > 0
+        else "n/a"
+    )
     cyc_metrics = _load_cycle_jsonl_metrics(instance_dir, cid)
     wake_turns = int(cyc_metrics.get("wake_turns", wake_turns_wire))
     wake_dur_s: float | None = (
@@ -2186,7 +2534,15 @@ def _summarize_cycle_wire_metrics(
         "wake_active_duration_s": wake_dur_s,
         "wake_turns": wake_turns,
         "wire_records": len(call_recs),
+        "principal_calls": principal_calls,
+        "principal_prompt_tokens": principal_prompt_sum,
+        "principal_cached_tokens": principal_cached_sum,
+        "principal_cache_hit_ratio": principal_cache_hit_detail,
         "cache_hit_ratio": cache_hit_ratio,
+        "pi_rpc_calls": pi_rpc_calls,
+        "decision_calls": decision_calls,
+        "sensory_calls": sensory_calls,
+        "mirror_calls": mirror_calls,
     }
 
 
@@ -2241,6 +2597,7 @@ def _render_prefix_tree_delta_components(
             ("G0_EXEC_SYS", "下室执行层静态 System 契约（`EXECUTOR_SYSTEM_PROMPT`）"),
             ("G0_CHAT_SYS", "`SLEEP` / `HOMING` 阶段静态 System 前缀"),
             ("G0_MIRROR_SYS", "异构冷镜静态 System 审计准绳（`MIRROR_ROLE_ANCHOR` + 信条）"),
+            ("G0_GOV_MEDIATION_SYS", "监护人高 OOC 风险决策转译静态 System 准绳（`GOVERNOR_DECISION_MEDIATION_PROMPT`）"),
         ):
             if aux_id in anchors:
                 aux = anchors[aux_id]
@@ -2433,8 +2790,13 @@ def _render_prefix_tree_delta_components(
                         f"`completion_tokens={st_usage.get('completion_tokens', 0)}`, "
                         f"`cost_usd={st_cost:.6f}`, `wire_sha256={str(st_rec.get('wire_sha256') or '')[:16]}...`)"
                     )
-                    if paired_pi is not None:
-                        pi_sr = paired_pi.get("pi_system_ref")
+                    eff_pi_env = (
+                        st_rec.get("pi_rpc_envelope")
+                        if isinstance(st_rec.get("pi_rpc_envelope"), Mapping)
+                        else paired_pi
+                    )
+                    if eff_pi_env is not None:
+                        pi_sr = eff_pi_env.get("pi_system_ref")
                         pi_sr_tag = (
                             format_prefix_ref_tag(
                                 str(pi_sr.get("id") or "G0_PI_WIRE_SYS"),
@@ -2446,10 +2808,10 @@ def _render_prefix_tree_delta_components(
                             else "inline"
                         )
                         lines.append(
-                            f"- **Pi RPC Transport Envelope**: `bridge={paired_pi.get('bridge_url')}` | "
-                            f"`provider={paired_pi.get('pi_provider')}` | `model={paired_pi.get('model')}` | "
-                            f"`thinking={paired_pi.get('thinking_level')}` | "
-                            f"`prompt_sha256={paired_pi.get('prompt_sha256')}` | `pi_sys={pi_sr_tag}`"
+                            f"- **Pi RPC Transport Envelope**: `bridge={eff_pi_env.get('bridge_url')}` | "
+                            f"`provider={eff_pi_env.get('pi_provider')}` | `model={eff_pi_env.get('model')}` | "
+                            f"`thinking={eff_pi_env.get('thinking_level')}` | "
+                            f"`prompt_sha256={eff_pi_env.get('prompt_sha256')}` | `pi_sys={pi_sr_tag}`"
                         )
                     if st_rec.get("initial_messages") is not None:
                         lines.append("**本轮派遣起始输入 `messages`（跨派遣已折叠历史 + 当前指令）**：")
@@ -2469,8 +2831,8 @@ def _render_prefix_tree_delta_components(
                         "response_text": st_rec.get("response_text") or "",
                         "tool_calls": st_rec.get("tool_calls") or [],
                     }
-                    if paired_pi is not None and paired_pi.get("raw_response_text") != ex_out["response_text"]:
-                        ex_out["pi_raw_response_text"] = paired_pi.get("raw_response_text") or ""
+                    if eff_pi_env is not None and eff_pi_env.get("raw_response_text") != ex_out["response_text"]:
+                        ex_out["pi_raw_response_text"] = eff_pi_env.get("raw_response_text") or ""
                     if st_rec.get("tool_results"):
                         ex_out["tool_results"] = st_rec["tool_results"]
                     lines.append("**下室模型输出、工具调用与本步回执（全卷仅出现 1 次）**：")
@@ -2723,6 +3085,76 @@ def _render_prefix_tree_delta_components(
                     lines.append(_code_fence(json.dumps(mirror_msgs, ensure_ascii=False, indent=2), "json"))
                 lines.append("**冷镜原始审查输出**：")
                 lines.append(_code_fence(str(rec.get("raw_response") or ""), "markdown"))
+                lines.append("")
+
+            elif kind == "decision_api_call":
+                node_lbl = rec.get("node") or "unknown"
+                ws_lbl = f", workspace=`{rec.get('workspace')}`" if rec.get("workspace") else ""
+                lines.append(
+                    f"### [Wire #{wire_seq}] `decision_api_call` "
+                    f"(node=`{node_lbl}`{ws_lbl}, backend=`{rec.get('backend')}`, model=`{model}`, "
+                    f"latency=`{rec.get('latency_ms', 0.0)}ms`, ts=`{ts}`)"
+                )
+                lines.append("")
+                lines.append(
+                    f"- **Organ-Subsidized Zero-Deduction Ledger**: "
+                    f"`organ_subsidized={rec.get('organ_subsidized', True)}` | "
+                    f"`organ_cost_usd={float(rec.get('organ_cost_usd', 0.0)):.9f}` | "
+                    f"`traveler_cost_usd={float(rec.get('cost_usd', 0.0)):.6f}` | "
+                    f"`state_sha256={rec.get('state_sha256')}` | `wire_sha256={rec.get('wire_sha256')}`"
+                )
+                lines.append(f"- **Usage**: `{json.dumps(rec.get('usage') or {}, ensure_ascii=False)}`")
+                lines.append("")
+                lines.append("**快筛输入 `state` 与 `questions`**：")
+                lines.append(
+                    _code_fence(
+                        json.dumps({"state": rec.get("state"), "questions": rec.get("questions")}, ensure_ascii=False, indent=2),
+                        "json",
+                    )
+                )
+                lines.append("**`Decisions API` 返回 `answers`**：")
+                lines.append(_code_fence(json.dumps(rec.get("answers") or {}, ensure_ascii=False, indent=2), "json"))
+                lines.append("")
+
+            elif kind == "governor_decision_mediation":
+                ws_lbl = f"workspace=`{rec.get('workspace')}`, " if rec.get("workspace") else ""
+                lines.append(
+                    f"### [Wire #{wire_seq}] `governor_decision_mediation` "
+                    f"({ws_lbl}model=`{model}`, ts=`{ts}`)"
+                )
+                lines.append("")
+                if isinstance(rec.get("system_ref"), Mapping):
+                    sr_g = rec["system_ref"]
+                    lines.append(
+                        "- **Governor Mediation System Prefix**: "
+                        + format_prefix_ref_tag(
+                            str(sr_g.get("id") or "G0_GOV_MEDIATION_SYS"),
+                            sha256=str(sr_g.get("sha256") or ""),
+                            byte_len=int(sr_g.get("bytes", 0)),
+                            verified_identical=bool(sr_g.get("verified_identical", True)),
+                        )
+                    )
+                lines.append(f"- **Safety Guardrails Locked**: `{rec.get('safety_guardrails') or []}`")
+                lines.append(
+                    f"- **Usage / Zero-Cost Organ**: `{json.dumps({'usage': rec.get('usage'), 'cost_usd': rec.get('cost_usd'), 'wire_sha256': rec.get('wire_sha256')}, ensure_ascii=False)}`"
+                )
+                lines.append("")
+                lines.append("**高风险原始简报与角色认知输入 `messages`**：")
+                lines.append(_code_fence(json.dumps(rec.get("messages") or [], ensure_ascii=False, indent=2), "json"))
+                lines.append("**监护人等价生活利害保真转译输出**：")
+                lines.append(
+                    _code_fence(
+                        json.dumps(
+                            {
+                                "raw_response": rec.get("raw_response") or "",
+                                "mediated_briefing": rec.get("mediated_briefing") or "",
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        ),
+                        "json",
+                    )
+                )
                 lines.append("")
 
             else:
@@ -3104,6 +3536,22 @@ def export_context_transcript(
             selected_cycles=selected_cycles,
             all_records=all_recs,
         )
+        if cycle_sections:
+            single_index_lines: list[str] = [
+                "## 全航段周期索引总表（主脑 Prefix Cache 独立命中率与辅器官分列核账）",
+                "",
+                "| 周期 | 时间窗 (UTC) | 清醒时长 | WAKE 步数 | 主脑调用 | 主脑 Prefix Cache 命中率 | 辅器官免费调用 (Pi RPC / Decision 2 / 感官帧) | 冷镜 | Wire 记录数 |",
+                "|---:|---|---:|---:|---:|---:|---|---:|---:|",
+            ]
+            for sec in cycle_sections:
+                organ_col = f"`{sec.get('pi_rpc_calls', 0)}` / `{sec.get('decision_calls', 0)}` / `{sec.get('sensory_calls', 0)}`"
+                single_index_lines.append(
+                    f"| Cycle {int(sec['cycle_id'])} | `{sec['time_window']}` | {sec['wake_duration_str']} | "
+                    f"{sec['wake_turns']} | {sec.get('principal_calls', 0)} | **{sec['principal_cache_hit_ratio']}** | "
+                    f"{organ_col} | {sec.get('mirror_calls', 0)} | {sec['wire_records']} |"
+                )
+            single_index_lines.extend(["", "---", ""])
+            body_lines.extend(single_index_lines)
         body_lines.extend(tier0_lines)
         for sec in cycle_sections:
             body_lines.extend(sec["lines"])
@@ -3228,20 +3676,22 @@ def export_context_transcript(
 
     # Build main index file with COMPLETE Tier 0 `G_0` + full cycle index table
     index_lines: list[str] = [
-        "## 全航段周期索引与无损分卷总表",
+        "## 全航段周期索引与无损分卷总表（主脑 Prefix Cache 独立命中率与辅器官分列核账）",
         "",
         f"> 本航段完整无损卷宗总计 `{single_bytes:,}` bytes，超出单卷阈值 `{cap_bytes:,}` bytes，"
         f"已按完整周期边界自动无损切分为 **`{total_parts}`** 个子卷（零摘要删节，每卷均独立通过零泄露自检与 SHA-256 逐字节还原校验）。",
         "",
-        "| 周期 | 时间窗 (UTC) | 清醒时长 | WAKE 步数 | Wire 记录数 | 缓存命中率 | 无损子卷链接 |",
-        "|---:|---|---:|---:|---:|---:|---|",
+        "| 周期 | 时间窗 (UTC) | 清醒时长 | WAKE 步数 | 主脑调用 | 主脑 Prefix Cache 命中率 | 辅器官免费调用 (Pi RPC / Decision 2 / 感官帧) | 冷镜 | Wire 记录数 | 无损子卷链接 |",
+        "|---:|---|---:|---:|---:|---:|---|---:|---:|---|",
     ]
     for sec in cycle_sections:
         cid_s = int(sec["cycle_id"])
         p_name = cycle_to_part_name[cid_s]
+        organ_col = f"`{sec.get('pi_rpc_calls', 0)}` / `{sec.get('decision_calls', 0)}` / `{sec.get('sensory_calls', 0)}`"
         index_lines.append(
             f"| Cycle {cid_s} | `{sec['time_window']}` | {sec['wake_duration_str']} | "
-            f"{sec['wake_turns']} | {sec['wire_records']} | {sec['cache_hit_ratio']} | "
+            f"{sec['wake_turns']} | {sec.get('principal_calls', 0)} | **{sec['principal_cache_hit_ratio']}** | "
+            f"{organ_col} | {sec.get('mirror_calls', 0)} | {sec['wire_records']} | "
             f"[`{p_name}`](./{p_name}) |"
         )
     index_lines.append("")

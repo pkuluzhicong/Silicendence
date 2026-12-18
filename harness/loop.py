@@ -23,7 +23,21 @@ from harness.ambient import (
 )
 from harness.config import DataPaths, HarnessConfig
 from harness.context import ContextAssembler, TurnMessage
-from harness.executor import BuiltinExecutorHarness, ExecutorHarness, build_executor_harness
+from harness.decision import (
+    AMNESIA_REPEAT_PROB_THRESHOLD,
+    GeminiDecisionRouter,
+    PERSONA_DRIFT_SCORE_THRESHOLD,
+    PostUtteranceDecision,
+    auto_append_workspace_harvest_to_scratchpad,
+    build_amnesia_repeat_proprioception,
+    summarize_result_oriented_day_trace,
+)
+from harness.executor import (
+    BuiltinExecutorHarness,
+    ExecutorHarness,
+    MAX_SEEN_SURF_FEED_FINGERPRINTS,
+    build_executor_harness,
+)
 from harness.external import ExternalTextFetcher
 from harness.gateway import CycleWorkspace, SleepCommitProposal, ToolDispatchResult, ToolGateway, clamp_cycle_note_text
 from harness.git_repo import InstanceGitRepo, format_utc_iso
@@ -31,6 +45,7 @@ from harness.governor import (
     AutonomicVisibilityPolicy,
     AutonomicWorldGovernor,
     GovernorCycleTelemetry,
+    MidWakeDriftSignal,
     count_frontier_seed_items,
     detect_persona_ooc_or_agent_drift,
     is_offline_mocked_llm_adapter,
@@ -64,6 +79,7 @@ from harness.principal import (
     detect_effective_workspace_architecture_mode,
     execute_native_user_slot_wake_turn,
     execute_workspace_tree_wake_turn,
+    format_honest_awakening_time_banner,
     format_principal_gate_status_header,
     is_empty_or_standby_workspace_utterance,
     parse_principal_move_output,
@@ -138,6 +154,7 @@ class InstanceRuntimeState:
     visibility_policy: AutonomicVisibilityPolicy = field(default_factory=AutonomicVisibilityPolicy)
     consecutive_healthy_flow_cycles: int = 0
     recent_ambient_fingerprints: list[str] = field(default_factory=list)
+    seen_surf_feed_fingerprints: list[str] = field(default_factory=list)
 
     @classmethod
     def load(cls, path: Path) -> InstanceRuntimeState:
@@ -170,6 +187,9 @@ class InstanceRuntimeState:
             recent_ambient_fingerprints=[
                 str(fp).strip() for fp in (raw.get("recent_ambient_fingerprints") or []) if str(fp).strip()
             ][-32:],
+            seen_surf_feed_fingerprints=[
+                str(fp).strip() for fp in (raw.get("seen_surf_feed_fingerprints") or []) if str(fp).strip()
+            ][-MAX_SEEN_SURF_FEED_FINGERPRINTS:],
         )
 
     def save(self, path: Path, *, vault_dir: Path | None = None) -> None:
@@ -199,6 +219,9 @@ class InstanceRuntimeState:
             "visibility_policy": self.visibility_policy.to_dict(),
             "consecutive_healthy_flow_cycles": int(self.consecutive_healthy_flow_cycles),
             "recent_ambient_fingerprints": [str(fp) for fp in self.recent_ambient_fingerprints[-32:]],
+            "seen_surf_feed_fingerprints": [
+                str(fp) for fp in self.seen_surf_feed_fingerprints[-MAX_SEEN_SURF_FEED_FINGERPRINTS:]
+            ],
         }
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -244,6 +267,7 @@ class HarnessRunner:
         executor_adapter: LLMAdapter | None = None,
         executor_harness: ExecutorHarness | None = None,
         governor_adapter: LLMAdapter | None = None,
+        decision_router: GeminiDecisionRouter | None = None,
         external_fetcher: ExternalTextFetcher | None = None,
         clock: Callable[[], datetime] | None = None,
         sleep_hook: Callable[[float], Awaitable[None]] | None = None,
@@ -255,6 +279,7 @@ class HarnessRunner:
         self.config = config
         self.primary_adapter = primary_adapter
         self.mirror_adapter = mirror_adapter
+        self._explicit_decision_router = decision_router
         if governor_adapter is not None:
             self._explicit_governor_adapter = True
             self.governor_adapter = governor_adapter
@@ -419,6 +444,7 @@ class HarnessRunner:
         cycle_sensory_budget: CycleSensoryBudget | None = None,
         autonomic_proprioception_override: AutonomicProprioception | None = None,
         silence_wake_proprioception: bool = False,
+        wake_step: int | None = None,
     ) -> SomaticReadings:
         last_sleep_dt = parse_utc_iso(state.last_sleep_at)
         elapsed_since_sleep = max(0.0, (now_utc - last_sleep_dt).total_seconds())
@@ -480,6 +506,7 @@ class HarnessRunner:
             ),
             autonomic_proprioception=resolved_prop,
             cycle_sensory_budget=cycle_sensory_budget,
+            wake_step=wake_step,
         )
 
     def _append_cycle_log(self, log_path: Path, event_type: str, payload: dict[str, Any]) -> None:
@@ -759,6 +786,7 @@ class HarnessRunner:
                 now_utc=cycle_start_dt,
                 rng=self.rng,
                 skip_network_fetch=skip_net,
+                epistemic_profile=self.config.epistemic_profile,
             )
             ambient_xml = ambient_res.xml_block
             ambient_live_items = ambient_res.live_item_count
@@ -782,6 +810,27 @@ class HarnessRunner:
                     },
                 )
 
+        live_seen_surf_fingerprints = list(state.seen_surf_feed_fingerprints[-MAX_SEEN_SURF_FEED_FINGERPRINTS:])
+
+        def _record_surf_feed_seen(new_fps: Any) -> None:
+            for fp in new_fps or ():
+                s_fp = str(fp).strip()
+                if not s_fp:
+                    continue
+                if s_fp in live_seen_surf_fingerprints:
+                    live_seen_surf_fingerprints.remove(s_fp)
+                live_seen_surf_fingerprints.append(s_fp)
+            if len(live_seen_surf_fingerprints) > MAX_SEEN_SURF_FEED_FINGERPRINTS:
+                del live_seen_surf_fingerprints[:-MAX_SEEN_SURF_FEED_FINGERPRINTS]
+
+        elapsed_for_banner = max(0.0, (cycle_start_dt - parse_utc_iso(state.last_sleep_at)).total_seconds())
+        awakening_banner = format_honest_awakening_time_banner(elapsed_for_banner, cycle_id=cycle_id)
+        boot_scratchpad = (
+            self.paths.scratchpad_md.read_text(encoding="utf-8")
+            if self.paths.scratchpad_md.is_file()
+            else ""
+        )
+
         if use_workspace_tree_cycle:
             bootstrap_text = self.context_assembler.build_bootstrap_snapshot_text(
                 memory_md=bootstrap_memory,
@@ -789,6 +838,8 @@ class HarnessRunner:
                 inbox_receipts=inbox_receipts,
                 workspace_registry=live_workspace_registry,
                 ambient_pulse_xml=ambient_xml,
+                awakening_time_banner=awakening_banner,
+                scratchpad_text=boot_scratchpad,
             )
         else:
             bootstrap_text = self.context_assembler.build_bootstrap_snapshot_text(
@@ -837,6 +888,18 @@ class HarnessRunner:
             nonlocal cycle_wake_proprioception_silenced
             cycle_wake_proprioception_silenced = True
 
+        ws_cli_for_decision = (
+            None
+            if is_offline_mocked_llm_adapter(self.primary_adapter)
+            else (
+                getattr(self.primary_adapter, "waystation_client", None)
+                or getattr(self.executor_adapter, "waystation_client", None)
+            )
+        )
+        cycle_decision_router = self._explicit_decision_router or GeminiDecisionRouter(
+            waystation_client=ws_cli_for_decision,
+        )
+
         def _make_single_executor() -> ExecutorHarness:
             return build_executor_harness(
                 paths=self.paths,
@@ -862,11 +925,20 @@ class HarnessRunner:
                 epistemic_profile=self.config.epistemic_profile,
                 style_override_getter=lambda: cycle_executor_style_override,
                 on_scratchpad_update=_on_scratchpad_updated,
+                decision_router=(cycle_decision_router if use_workspace_tree_cycle else self._explicit_decision_router),
+                governor=self.governor,
+                persona_profile_getter=lambda: self.config.awakening_stance or self.config.epistemic_profile,
+                budget_context_getter=lambda: f"${self.ledger.preview_balance(self._now()):.2f} USD",
+                seen_feed_fingerprints_getter=lambda: live_seen_surf_fingerprints,
+                on_feed_items_presented=_record_surf_feed_seen,
                 clock=self._now,
             )
 
         if self._injected_executor_harness is not None:
             self._injected_executor_harness.bind_cycle_fetch_quota(cycle_fetch_quota)
+            if self._explicit_decision_router is not None:
+                self._injected_executor_harness.bind_decision_router(self._explicit_decision_router)
+                self._injected_executor_harness.bind_governor(self.governor)
             if use_workspace_tree_cycle and isinstance(self._injected_executor_harness, BuiltinExecutorHarness):
                 self._injected_executor_harness._style_override_getter = lambda: cycle_executor_style_override
                 self._injected_executor_harness._on_scratchpad_update = _on_scratchpad_updated
@@ -913,10 +985,29 @@ class HarnessRunner:
             else self.config.primary_model.max_output_tokens
         )
 
-        async def _maybe_run_mid_wake_pulse(*, active_ws_for_pulse: Any, did_dispatch: bool) -> None:
+        async def _maybe_run_mid_wake_pulse(
+            *,
+            active_ws_for_pulse: Any,
+            did_dispatch: bool,
+            post_utterance_decision: PostUtteranceDecision | None = None,
+        ) -> None:
             nonlocal mid_wake_pulses_used, last_mid_wake_pulse_turn
             nonlocal cycle_executor_style_override, mid_wake_override_proprioception, pending_trusted_envelope
             if not self.config.governor_enabled:
+                return
+            if (
+                post_utterance_decision is not None
+                and post_utterance_decision.amnesia_repeat_risk >= AMNESIA_REPEAT_PROB_THRESHOLD
+            ):
+                mid_wake_override_proprioception = build_amnesia_repeat_proprioception()
+                self._append_cycle_log(
+                    cycle_log_path,
+                    "node_a_amnesia_repeat_nudge",
+                    {
+                        "turn": wake_turns,
+                        "amnesia_repeat_risk": round(post_utterance_decision.amnesia_repeat_risk, 4),
+                    },
+                )
                 return
             if mid_wake_pulses_used >= self.config.max_mid_wake_governor_pulses:
                 return
@@ -925,9 +1016,19 @@ class HarnessRunner:
             drift_sig = detect_persona_ooc_or_agent_drift(
                 recent_avatar_turns,
                 self.config.epistemic_profile,
-                dispatches_in_cycle=(executor_dispatches if did_dispatch else 0),
+                dispatches_in_cycle=(0 if post_utterance_decision is not None else (executor_dispatches if did_dispatch else 0)),
                 routine_cadence_dispatches=self.config.mid_wake_governor_routine_cadence_dispatches,
             )
+            if (
+                not drift_sig.triggered
+                and post_utterance_decision is not None
+                and post_utterance_decision.persona_drift_score >= PERSONA_DRIFT_SCORE_THRESHOLD
+            ):
+                drift_sig = MidWakeDriftSignal(
+                    triggered=True,
+                    reason="decision2_persona_drift_score",
+                    matched_markers=(f"drift_score={post_utterance_decision.persona_drift_score:.2f}",),
+                )
             if not drift_sig.triggered:
                 return
             can_pulse_llm = self.ledger.preview_balance(self._now()) > self.config.sleep_reserve_floor_usd
@@ -1006,6 +1107,7 @@ class HarnessRunner:
                     ),
                     autonomic_proprioception_override=mid_wake_override_proprioception,
                     silence_wake_proprioception=cycle_wake_proprioception_silenced,
+                    wake_step=wake_turns,
                 )
 
                 turn_envelopes: list[str] = []
@@ -1157,6 +1259,11 @@ class HarnessRunner:
                         max_cycles=None,
                         expected_wake_dispatches=self.config.executor_max_dispatches_per_cycle,
                     )
+                    cur_scratchpad_text = (
+                        self.paths.scratchpad_md.read_text(encoding="utf-8")
+                        if self.paths.scratchpad_md.is_file()
+                        else ""
+                    )
                     try:
                         tree_out = await execute_workspace_tree_wake_turn(
                             primary_adapter=self.primary_adapter,
@@ -1174,6 +1281,7 @@ class HarnessRunner:
                             is_traveler=False,
                             external_fetches_remaining=cycle_fetch_quota.remaining,
                             outbound_mail_status="disabled",
+                            scratchpad_text=cur_scratchpad_text,
                             rng=self._gate_rng,
                             raw_completer=_run_tree_raw_step,
                             can_continue_after_call=lambda _r: self._check_somatic_threshold(uncompacted_tokens, self._now()) is None,
@@ -1246,160 +1354,65 @@ class HarnessRunner:
                             )
                             break
 
-                        if tree_out.selected_handle == "SLEEP" or tree_out.inline_phase_exit == "SLEEP":
-                            closing_utt = tree_out.utterance.strip()
-                            exit_ws = (
-                                live_workspace_registry.get(tree_out.selected_handle)
-                                if tree_out.inline_phase_exit == "SLEEP"
-                                else None
-                            )
-                            if exit_ws is not None and closing_utt:
-                                exit_ws.record_closing_note(
-                                    closing_utt,
-                                    phase_exit="SLEEP",
+                        # Node A (`Post-Utterance Intent Gate`, §1.3): natural colloquial exit & pre-exit action guard
+                        post_dec: PostUtteranceDecision | None = None
+                        eff_inline_exit = tree_out.inline_phase_exit
+                        eff_linger_s = tree_out.inline_linger_seconds
+                        if tree_out.selected_handle != "SLEEP" and tree_out.stage_b_response is not None:
+                            cand_ws = live_workspace_registry.get(tree_out.selected_handle)
+                            raw_utt_for_gate = tree_out.utterance.strip()
+                            if raw_utt_for_gate:
+                                post_dec = await cycle_decision_router.evaluate_post_utterance(
+                                    utterance=raw_utt_for_gate,
+                                    persona_summary=self.config.awakening_stance or self.config.epistemic_profile,
+                                    active_workspace_title=(cand_ws.title if cand_ws is not None else ""),
+                                    cycle_step=wake_turns,
+                                    recent_day_trace=day_trace_entries,
+                                    scratchpad_excerpt=cur_scratchpad_text[:420],
                                     cycle_id=cycle_id,
+                                    workspace_handle=(cand_ws.handle if cand_ws is not None else None),
                                 )
-                                stored_closing, _ = clamp_cycle_note_text(
-                                    f"[{exit_ws.handle} {exit_ws.title}] {closing_utt}",
-                                    max_chars=self.config.max_cycle_note_chars,
-                                )
-                                if stored_closing:
-                                    workspace.cycle_notes.append(stored_closing)
-                                workspace.record_action(
-                                    f"workspace_inline_exit_note[{exit_ws.handle}->SLEEP]({closing_utt[:80]!r})"
-                                )
-                                _append_day_trace(
-                                    exit_ws.handle,
-                                    exit_ws.title,
-                                    f"收尾合窗转入SLEEP：{closing_utt[:36]}",
-                                )
-                            workspace.mode = "SLEEP"
-                            workspace.entered_sleep_summary = (
-                                closing_utt or "Voluntary Desk Hub transition to SLEEP."
-                            )
-                            workspace.record_action(
-                                f"desk_sleep(summary={workspace.entered_sleep_summary[:80]!r})"
-                            )
-                            break
+                                if not tree_out.had_explicit_directive and post_dec.inferred_phase_exit is not None:
+                                    inferred = post_dec.inferred_phase_exit
+                                    if inferred in ("HOMING", "TORPOR"):
+                                        inferred = "SLEEP"
+                                    eff_inline_exit = inferred
+                                    if inferred == "LINGER":
+                                        eff_linger_s = post_dec.inferred_linger_seconds
 
-                        if tree_out.inline_phase_exit == "LINGER":
-                            linger_ws = (
-                                live_workspace_registry.get(tree_out.selected_handle)
-                                or live_workspace_registry.active_workspaces()[0]
-                            )
-                            consecutive_idle_wake_ticks = 0
-                            requested_s = max(180, min(1200, int(tree_out.inline_linger_seconds or 300)))
-                            linger_utt = tree_out.utterance.strip() or f"[桌边歇脚 {int(round(requested_s / 60.0))} 分钟]"
-                            if lingers_used_in_cycle >= self.config.max_lingers_per_cycle:
-                                cap_reply = (
-                                    f"[桌边小憩提示: 本周期已歇脚 {lingers_used_in_cycle}/{self.config.max_lingers_per_cycle} 次，"
-                                    "今日歇脚次数已满（0 Token 消耗）；可继续手头兴致或直接选择 SLEEP 合眼休息。]"
-                                )
-                                linger_ws.consecutive_empty_or_error_turns += 1
-                                linger_ws.append_exchange(
-                                    avatar_utterance=linger_utt,
-                                    assistant_reply=cap_reply,
-                                    max_turns=self.config.max_turns_per_workspace_context,
-                                    cycle_id=cycle_id,
-                                    receipt_line="桌边小憩次数已满（未再等待）",
-                                )
-                                _append_day_trace(linger_ws.handle, linger_ws.title, "桌边小憩次数已满，未再等待")
-                                continue
-
-                            lingers_used_in_cycle += 1
-                            rem_s = float(requested_s)
-                            elapsed_linger_s = 0.0
-                            early_wake_reason = ""
-                            arrived_mail_preview = ""
-                            known_rids = {r.receipt_id for r in inbox_receipts}
-                            while rem_s > 0.0:
-                                step_s = min(60.0, rem_s)
-                                await self._advance_or_wait_linger_slice(step_s)
-                                elapsed_linger_s += step_s
-                                rem_s -= step_s
-                                polled_inbox = self.bridge.read_pending_inbox()
-                                newly_arrived = [r for r in polled_inbox if r.receipt_id not in known_rids]
-                                if newly_arrived:
-                                    inbox_receipts.extend(newly_arrived)
-                                    for r in newly_arrived:
-                                        known_rids.add(r.receipt_id)
-                                    early_wake_reason = f"inbound_carbon_reply({len(newly_arrived)})"
-                                    first_r = newly_arrived[0]
-                                    arrived_mail_preview = (
-                                        f" 新收到信箱回复（{sanitize_untrusted_text(first_r.inquiry_id)}）："
-                                        f"{sanitize_untrusted_text(first_r.reply_text)[:400]}"
-                                    )
-                                    break
-
-                            now_after_linger_iso = format_utc_iso(self._now())
-                            if early_wake_reason:
-                                linger_reply = (
-                                    f"[桌边小憩 {int(round(elapsed_linger_s))} 秒后因新信提前醒神"
-                                    f"（当前时间 {now_after_linger_iso}，本轮已歇 {lingers_used_in_cycle}/{self.config.max_lingers_per_cycle} 次，"
-                                    f"0 Token 消耗）。{arrived_mail_preview}]"
-                                )
-                                trace_linger = f"桌边小憩 {int(round(elapsed_linger_s))}s 后有新信提前醒神"
-                            else:
-                                linger_mins = max(1, int(round(elapsed_linger_s / 60.0)))
-                                linger_reply = (
-                                    f"[已在桌边安静歇脚 {linger_mins} 分钟（{int(round(elapsed_linger_s))}s），"
-                                    f"当前时间 {now_after_linger_iso}（本轮已歇 {lingers_used_in_cycle}/{self.config.max_lingers_per_cycle} 次，"
-                                    "0 Token 消耗）。]"
-                                )
-                                trace_linger = f"桌边安静歇脚 {linger_mins} 分钟（0 Token）"
-
-                            linger_ws.last_yield_score = 0.72
-                            linger_ws.consecutive_empty_or_error_turns = 0
-                            linger_ws.append_exchange(
-                                avatar_utterance=linger_utt,
-                                assistant_reply=linger_reply,
-                                max_turns=self.config.max_turns_per_workspace_context,
-                                cycle_id=cycle_id,
-                                receipt_line=trace_linger,
-                            )
-                            workspace.record_action(
-                                f"workspace_linger[{linger_ws.handle}](requested_s={requested_s}, "
-                                f"elapsed_s={int(round(elapsed_linger_s))}, early_wake={early_wake_reason or 'none'})"
-                            )
-                            _append_day_trace(linger_ws.handle, linger_ws.title, trace_linger)
-                            self._append_cycle_log(
-                                cycle_log_path,
-                                "workspace_linger",
-                                {
-                                    "turn": wake_turns,
-                                    "workspace": linger_ws.handle,
-                                    "requested_s": requested_s,
-                                    "elapsed_s": int(round(elapsed_linger_s)),
-                                    "early_wake_reason": early_wake_reason or None,
-                                    "now_utc": now_after_linger_iso,
-                                    "lingers_used_in_cycle": lingers_used_in_cycle,
-                                },
-                            )
-                            gate_net.record_step_outcome(
-                                StepDriveOutcome(
-                                    activity="leisure",
-                                    yield_score=0.72,
-                                    satisfied_closure=True,
-                                    cognitive_fatigue=sensors["cognitive_fatigue"],
-                                    sensory_quota_ratio=cycle_fetch_quota.remaining / float(max(1, cycle_fetch_quota.limit)),
-                                ),
-                                prev_sensors=sensors,
-                            )
-                            continue
-
-                        if tree_out.inline_phase_exit == "CLOSE":
+                        def _perform_close_window_transition(
+                            close_ws: Any,
+                            *,
+                            closing_utt: str,
+                            scratchpad_written_this_turn: bool,
+                            last_turn_briefing: str = "",
+                        ) -> None:
+                            nonlocal cycle_wake_proprioception_silenced, mid_wake_override_proprioception
+                            nonlocal active_wake_exertion_tokens, uncompacted_tokens, peak_uncompacted_tokens
                             cycle_wake_proprioception_silenced = True
                             mid_wake_override_proprioception = None
-                            close_ws = (
-                                live_workspace_registry.get(tree_out.selected_handle)
-                                or live_workspace_registry.active_workspaces()[0]
-                            )
-                            closing_utt = tree_out.utterance.strip()
                             note_text = closing_utt or "本窗阶段性收尾合上。"
                             url_cite = close_ws.format_visited_urls_citation(max_chars=180)
                             trace_url_cite = close_ws.format_visited_urls_citation(max_chars=110)
                             visited_urls_snapshot = list(close_ws.cycle_visited_urls)
                             note_with_urls = f"{note_text} {url_cite}".strip() if url_cite else note_text
+                            last_harvest_src = last_turn_briefing
+                            if not last_harvest_src and close_ws.dialogue_turns:
+                                last_t = close_ws.dialogue_turns[-1]
+                                last_harvest_src = (
+                                    (close_ws.cycle_receipt_summary[-1] if close_ws.cycle_receipt_summary else "")
+                                    or str(last_t.content or "")
+                                )
+                            if not scratchpad_written_this_turn and (close_ws.dialogue_turns or last_turn_briefing):
+                                auto_append_workspace_harvest_to_scratchpad(
+                                    self.paths.scratchpad_md,
+                                    vault_dir=self.paths.vault_dir,
+                                    ws_handle=close_ws.handle,
+                                    ws_title=close_ws.title,
+                                    closing_note=closing_utt,
+                                    last_briefing_or_receipt=last_harvest_src,
+                                    max_scratchpad_chars=self.config.max_scratchpad_chars,
+                                )
                             close_ws.record_closing_note(
                                 note_with_urls,
                                 phase_exit="CLOSE",
@@ -1507,6 +1520,167 @@ class HarnessRunner:
                                 ),
                                 prev_sensors=sensors,
                             )
+
+                        should_run_pending_before_exit = bool(
+                            eff_inline_exit in ("CLOSE", "SLEEP")
+                            and tree_out.selected_handle != "SLEEP"
+                            and post_dec is not None
+                            and post_dec.should_execute_before_exit
+                            and not is_empty_or_standby_workspace_utterance(tree_out.utterance.strip())
+                            and executor_dispatches < self.config.executor_max_dispatches_per_cycle
+                        )
+
+                        if (tree_out.selected_handle == "SLEEP" or eff_inline_exit == "SLEEP") and not should_run_pending_before_exit:
+                            closing_utt = tree_out.utterance.strip()
+                            exit_ws = (
+                                live_workspace_registry.get(tree_out.selected_handle)
+                                if eff_inline_exit == "SLEEP"
+                                else None
+                            )
+                            if exit_ws is not None and closing_utt:
+                                exit_ws.record_closing_note(
+                                    closing_utt,
+                                    phase_exit="SLEEP",
+                                    cycle_id=cycle_id,
+                                )
+                                stored_closing, _ = clamp_cycle_note_text(
+                                    f"[{exit_ws.handle} {exit_ws.title}] {closing_utt}",
+                                    max_chars=self.config.max_cycle_note_chars,
+                                )
+                                if stored_closing:
+                                    workspace.cycle_notes.append(stored_closing)
+                                workspace.record_action(
+                                    f"workspace_inline_exit_note[{exit_ws.handle}->SLEEP]({closing_utt[:80]!r})"
+                                )
+                                _append_day_trace(
+                                    exit_ws.handle,
+                                    exit_ws.title,
+                                    f"收尾合窗转入SLEEP：{closing_utt[:36]}",
+                                )
+                            workspace.mode = "SLEEP"
+                            workspace.entered_sleep_summary = (
+                                closing_utt or "Voluntary Desk Hub transition to SLEEP."
+                            )
+                            workspace.record_action(
+                                f"desk_sleep(summary={workspace.entered_sleep_summary[:80]!r})"
+                            )
+                            break
+
+                        if eff_inline_exit == "LINGER":
+                            linger_ws = (
+                                live_workspace_registry.get(tree_out.selected_handle)
+                                or live_workspace_registry.active_workspaces()[0]
+                            )
+                            consecutive_idle_wake_ticks = 0
+                            requested_s = max(180, min(1200, int(eff_linger_s or 300)))
+                            linger_utt = tree_out.utterance.strip() or f"[桌边歇脚 {int(round(requested_s / 60.0))} 分钟]"
+                            if lingers_used_in_cycle >= self.config.max_lingers_per_cycle:
+                                cap_reply = (
+                                    f"[桌边小憩提示: 本周期已歇脚 {lingers_used_in_cycle}/{self.config.max_lingers_per_cycle} 次，"
+                                    "今日歇脚次数已满（0 Token 消耗）；可继续手头兴致或直接选择 SLEEP 合眼休息。]"
+                                )
+                                linger_ws.consecutive_empty_or_error_turns += 1
+                                linger_ws.append_exchange(
+                                    avatar_utterance=linger_utt,
+                                    assistant_reply=cap_reply,
+                                    max_turns=self.config.max_turns_per_workspace_context,
+                                    cycle_id=cycle_id,
+                                    receipt_line="桌边小憩次数已满（未再等待）",
+                                )
+                                _append_day_trace(linger_ws.handle, linger_ws.title, "桌边小憩次数已满，未再等待")
+                                continue
+
+                            lingers_used_in_cycle += 1
+                            rem_s = float(requested_s)
+                            elapsed_linger_s = 0.0
+                            early_wake_reason = ""
+                            arrived_mail_preview = ""
+                            known_rids = {r.receipt_id for r in inbox_receipts}
+                            while rem_s > 0.0:
+                                step_s = min(60.0, rem_s)
+                                await self._advance_or_wait_linger_slice(step_s)
+                                elapsed_linger_s += step_s
+                                rem_s -= step_s
+                                polled_inbox = self.bridge.read_pending_inbox()
+                                newly_arrived = [r for r in polled_inbox if r.receipt_id not in known_rids]
+                                if newly_arrived:
+                                    inbox_receipts.extend(newly_arrived)
+                                    for r in newly_arrived:
+                                        known_rids.add(r.receipt_id)
+                                    early_wake_reason = f"inbound_carbon_reply({len(newly_arrived)})"
+                                    first_r = newly_arrived[0]
+                                    arrived_mail_preview = (
+                                        f" 新收到信箱回复（{sanitize_untrusted_text(first_r.inquiry_id)}）："
+                                        f"{sanitize_untrusted_text(first_r.reply_text)[:400]}"
+                                    )
+                                    break
+
+                            now_after_linger_iso = format_utc_iso(self._now())
+                            if early_wake_reason:
+                                linger_reply = (
+                                    f"[桌边小憩 {int(round(elapsed_linger_s))} 秒后因新信提前醒神"
+                                    f"（当前时间 {now_after_linger_iso}，本轮已歇 {lingers_used_in_cycle}/{self.config.max_lingers_per_cycle} 次，"
+                                    f"0 Token 消耗）。{arrived_mail_preview}]"
+                                )
+                                trace_linger = f"桌边小憩 {int(round(elapsed_linger_s))}s 后有新信提前醒神"
+                            else:
+                                linger_mins = max(1, int(round(elapsed_linger_s / 60.0)))
+                                linger_reply = (
+                                    f"[已在桌边安静歇脚 {linger_mins} 分钟（{int(round(elapsed_linger_s))}s），"
+                                    f"当前时间 {now_after_linger_iso}（本轮已歇 {lingers_used_in_cycle}/{self.config.max_lingers_per_cycle} 次，"
+                                    "0 Token 消耗）。]"
+                                )
+                                trace_linger = f"桌边安静歇脚 {linger_mins} 分钟（0 Token）"
+
+                            linger_ws.last_yield_score = 0.72
+                            linger_ws.consecutive_empty_or_error_turns = 0
+                            linger_ws.append_exchange(
+                                avatar_utterance=linger_utt,
+                                assistant_reply=linger_reply,
+                                max_turns=self.config.max_turns_per_workspace_context,
+                                cycle_id=cycle_id,
+                                receipt_line=trace_linger,
+                            )
+                            workspace.record_action(
+                                f"workspace_linger[{linger_ws.handle}](requested_s={requested_s}, "
+                                f"elapsed_s={int(round(elapsed_linger_s))}, early_wake={early_wake_reason or 'none'})"
+                            )
+                            _append_day_trace(linger_ws.handle, linger_ws.title, trace_linger)
+                            self._append_cycle_log(
+                                cycle_log_path,
+                                "workspace_linger",
+                                {
+                                    "turn": wake_turns,
+                                    "workspace": linger_ws.handle,
+                                    "requested_s": requested_s,
+                                    "elapsed_s": int(round(elapsed_linger_s)),
+                                    "early_wake_reason": early_wake_reason or None,
+                                    "now_utc": now_after_linger_iso,
+                                    "lingers_used_in_cycle": lingers_used_in_cycle,
+                                },
+                            )
+                            gate_net.record_step_outcome(
+                                StepDriveOutcome(
+                                    activity="leisure",
+                                    yield_score=0.72,
+                                    satisfied_closure=True,
+                                    cognitive_fatigue=sensors["cognitive_fatigue"],
+                                    sensory_quota_ratio=cycle_fetch_quota.remaining / float(max(1, cycle_fetch_quota.limit)),
+                                ),
+                                prev_sensors=sensors,
+                            )
+                            continue
+
+                        if eff_inline_exit == "CLOSE" and not should_run_pending_before_exit:
+                            close_ws = (
+                                live_workspace_registry.get(tree_out.selected_handle)
+                                or live_workspace_registry.active_workspaces()[0]
+                            )
+                            _perform_close_window_transition(
+                                close_ws,
+                                closing_utt=tree_out.utterance.strip(),
+                                scratchpad_written_this_turn=False,
+                            )
                             continue
 
                         active_ws = live_workspace_registry.get(tree_out.selected_handle)
@@ -1536,7 +1710,11 @@ class HarnessRunner:
                         live_working_memory.set_focus(f"[{active_ws.handle} {active_ws.title}] {utt}")
 
                         # Pure reflection / physiological self-observation / scratchpad workspace (0 Executor calls!)
-                        if not active_ws.capabilities.allow_external_fetch and not active_ws.capabilities.allow_vault_read:
+                        if (
+                            not should_run_pending_before_exit
+                            and not active_ws.capabilities.allow_external_fetch
+                            and not active_ws.capabilities.allow_vault_read
+                        ):
                             stored_note, _ = clamp_cycle_note_text(
                                 f"[{active_ws.handle} {active_ws.title}] {utt}",
                                 max_chars=self.config.max_cycle_note_chars,
@@ -1643,7 +1821,14 @@ class HarnessRunner:
                         for vid in exec_res.referenced_vault_ids:
                             workspace.record_vault_reference(vid)
 
-                        if any_http_ok or exec_res.referenced_vault_ids:
+                        if exec_res.experiential_yield_norm is not None:
+                            active_ws.last_yield_score = float(exec_res.experiential_yield_norm)
+                            if (exec_res.experiential_yield_score is not None and exec_res.experiential_yield_score <= 1.0) or not exec_res.ok:
+                                active_ws.consecutive_empty_or_error_turns += 1
+                                habituation_events += 1
+                            else:
+                                active_ws.consecutive_empty_or_error_turns = 0
+                        elif any_http_ok or exec_res.referenced_vault_ids:
                             active_ws.last_yield_score = 1.0
                             active_ws.consecutive_empty_or_error_turns = 0
                         elif not exec_res.ok or (exec_res.visited_urls and not any_http_ok) or exec_res.steps_used == 0:
@@ -1759,29 +1944,22 @@ class HarnessRunner:
                             cycle_id=cycle_id,
                             receipt_line=rcpt_str,
                         )
-                        utt_short = " ".join(utt.split())[:26]
                         is_leisure_step = any(t in ("surf_feed", "tune_media") for t in exec_res.tools_used)
                         hit_wall = bool(
                             exec_res.hit_sensory_quota_wall
                             or not exec_res.ok
                             or (exec_res.visited_urls and not any_http_ok)
                         )
-                        url_hosts = [
-                            urlparse(str(u.get("final_url") or u.get("url") or "")).hostname or ""
-                            for u in exec_res.visited_urls[:2]
-                        ]
-                        host_hint = ",".join(h for h in url_hosts if h)
-                        if exec_res.hit_sensory_quota_wall:
-                            trace_msg = f"欲查「{utt_short}」，外网眼力额度已耗尽未再外抓"
-                        elif is_leisure_step:
-                            tool_lbl = "+".join(exec_res.tools_used[:2])
-                            trace_msg = f"刷流/调谐({tool_lbl}" + (f"@{host_hint}" if host_hint else "") + f")：{utt_short}"
-                        elif exec_res.referenced_vault_ids:
-                            trace_msg = f"翻阅行囊[{exec_res.referenced_vault_ids[0]}]（{utt_short}）"
-                        elif hit_wall:
-                            trace_msg = f"查核受阻或无命中（{utt_short}）"
-                        else:
-                            trace_msg = f"查核({host_hint or '本轮简报'})：{utt_short}"
+                        trace_msg = summarize_result_oriented_day_trace(
+                            utterance=utt,
+                            tools_used=exec_res.tools_used,
+                            briefing=exec_res.briefing,
+                            referenced_vault_ids=exec_res.referenced_vault_ids,
+                            visited_urls=exec_res.visited_urls,
+                            experiential_yield_score=exec_res.experiential_yield_score,
+                            hit_sensory_quota_wall=exec_res.hit_sensory_quota_wall,
+                            hit_error_wall=hit_wall,
+                        )
                         _append_day_trace(active_ws.handle, active_ws.title, trace_msg)
                         last_sensory = exec_res.sensory_outcomes[-1] if exec_res.sensory_outcomes else None
                         gate_net.record_step_outcome(
@@ -1810,11 +1988,39 @@ class HarnessRunner:
                                 ),
                             ),
                             prev_sensors=sensors,
+                            experiential_yield_norm=exec_res.experiential_yield_norm,
+                            thread_concluded_prob=exec_res.thread_concluded_prob,
                         )
+                        scratch_written_now = "update_scratchpad" in exec_res.tools_used
                         if any(t in ("update_scratchpad", "send_home_mail") for t in exec_res.tools_used):
                             cycle_wake_proprioception_silenced = True
                         recent_avatar_turns.append(utt)
-                        await _maybe_run_mid_wake_pulse(active_ws_for_pulse=active_ws, did_dispatch=True)
+                        if should_run_pending_before_exit:
+                            if eff_inline_exit == "CLOSE":
+                                _perform_close_window_transition(
+                                    active_ws,
+                                    closing_utt=utt,
+                                    scratchpad_written_this_turn=scratch_written_now,
+                                    last_turn_briefing=exec_res.briefing,
+                                )
+                                continue
+                            if eff_inline_exit == "SLEEP":
+                                active_ws.record_closing_note(
+                                    utt,
+                                    phase_exit="SLEEP",
+                                    cycle_id=cycle_id,
+                                )
+                                workspace.mode = "SLEEP"
+                                workspace.entered_sleep_summary = utt or "Voluntary transition to SLEEP after pending action."
+                                workspace.record_action(
+                                    f"desk_sleep_after_pending_action(summary={workspace.entered_sleep_summary[:80]!r})"
+                                )
+                                break
+                        await _maybe_run_mid_wake_pulse(
+                            active_ws_for_pulse=active_ws,
+                            did_dispatch=True,
+                            post_utterance_decision=post_dec,
+                        )
                         continue
 
                 if use_native:
@@ -3104,6 +3310,7 @@ class HarnessRunner:
         state.passive_feed_pool = live_feed_pool
         state.consecutive_healthy_flow_cycles = next_healthy_flow
         state.recent_ambient_fingerprints = live_ambient_fingerprints[-32:]
+        state.seen_surf_feed_fingerprints = live_seen_surf_fingerprints[-MAX_SEEN_SURF_FEED_FINGERPRINTS:]
 
         state.mode = "SLEEP"
         state.cycle_id = cycle_id

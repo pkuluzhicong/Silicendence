@@ -339,14 +339,19 @@ async def test_a8_0_pi_rpc_llm_adapter_zero_cost_tool_lifecycle_redaction_and_wi
         assert s_entry["open_body"]["model"] == "gemini-4-neon"
     assert ledger.preview_balance(clock()) == pytest.approx(6.00)
 
-    # 1d. `WireTranscriptLogger` recorded all 3 `pi_rpc_call` events & 100% SHA-256 byte-reconstructs every one!
+    # 1d. `WireTranscriptLogger` single-track Pi RPC wire logging:
+    #     1 direct `pi_rpc_call` (`role='primary'`) + 2 merged `executor_chat` records carrying `pi_rpc_envelope`!
     wire_file = paths.wire_logs_dir / "cycle-0001-wire.jsonl"
     assert wire_file.is_file()
     wire_records = [json.loads(ln) for ln in wire_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
     pi_wire_recs = [r for r in wire_records if r.get("kind") == "pi_rpc_call"]
-    assert len(pi_wire_recs) == 3
+    exec_pi_recs = [r for r in wire_records if r.get("kind") == "executor_chat" and isinstance(r.get("pi_rpc_envelope"), dict)]
+    assert len(pi_wire_recs) == 1
+    assert len(exec_pi_recs) == 2
     reconstructed_calls = reconstruct_exact_prompt_from_delta_log(paths.wire_logs_dir, verify_sha256=True)
-    reconstructed_pi_calls = [c for c in reconstructed_calls if c.get("kind") == "pi_rpc_call"]
+    reconstructed_pi_calls = [
+        c for c in reconstructed_calls if c.get("kind") == "pi_rpc_call" or isinstance(c.get("pi_rpc_envelope"), dict)
+    ]
     assert len(reconstructed_pi_calls) == 3
     assert all(c["verified_sha256"] is True for c in reconstructed_pi_calls)
 
