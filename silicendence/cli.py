@@ -817,6 +817,43 @@ def build_parser() -> argparse.ArgumentParser:
         help="Compatible alias for --executor-model (lightweight Executor/scout model identifier).",
     )
     t_init_p.add_argument(
+        "--executor-pi-rpc",
+        dest="executor_pi_rpc",
+        action="store_true",
+        help=(
+            "Route lower-chamber Executor (`executor_model`) through host `Pi RPC Bridge -> Google AI Ultra (Neon)` "
+            "at `$0.00 USDC` (reads SILICENDENCE_PI_BRIDGE_URL / SILICENDENCE_PI_BRIDGE_TOKEN from env; zero token on disk)."
+        ),
+    )
+    t_init_p.add_argument(
+        "--governor-pi-rpc",
+        dest="governor_pi_rpc",
+        action="store_true",
+        help=(
+            "Route slow-timescale & mid-wake `AutonomicWorldGovernor` (`governor_model`) through host "
+            "`Pi RPC Bridge -> Google AI Ultra (Neon)` at `$0.00 USDC`."
+        ),
+    )
+    t_init_p.add_argument(
+        "--pi-organ-model",
+        dest="pi_organ_model",
+        default=None,
+        help="Optional model slug on `Pi RPC Bridge` under `google-ai-ultra` (default: 'gemini-4-neon'; accepts 'neon').",
+    )
+    t_init_p.add_argument(
+        "--epistemic-profile",
+        dest="epistemic_profile",
+        default=None,
+        choices=["everyday_human", "technical_creator"],
+        help="Persona epistemic register bandwidth ('everyday_human' for P01..P08 or 'technical_creator'; default: everyday_human).",
+    )
+    t_init_p.add_argument(
+        "--no-compass-in-vault",
+        dest="no_compass_in_vault",
+        action="store_true",
+        help="Keep Open-World Feed Compass strictly as lower-chamber internal routing reference without seeding it into `vault/`.",
+    )
+    t_init_p.add_argument(
         "--wake-at",
         dest="wake_at",
         default=None,
@@ -1049,6 +1086,31 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         choices=["disabled", "low", "auto"],
         help="Optional lower-chamber Executor System-1 reasoning mode override.",
+    )
+    t_rel_p.add_argument(
+        "--executor-pi-rpc",
+        dest="executor_pi_rpc",
+        action="store_true",
+        help="Switch lower-chamber Executor (`executor_model`) to host `Pi RPC Bridge -> Google AI Ultra (Neon)` (`$0.00 USDC`).",
+    )
+    t_rel_p.add_argument(
+        "--governor-pi-rpc",
+        dest="governor_pi_rpc",
+        action="store_true",
+        help="Switch `AutonomicWorldGovernor` (`governor_model`) to host `Pi RPC Bridge -> Google AI Ultra (Neon)` (`$0.00 USDC`).",
+    )
+    t_rel_p.add_argument(
+        "--pi-organ-model",
+        dest="pi_organ_model",
+        default=None,
+        help="Optional model slug on `Pi RPC Bridge` under `google-ai-ultra` (default: 'gemini-4-neon').",
+    )
+    t_rel_p.add_argument(
+        "--epistemic-profile",
+        dest="epistemic_profile",
+        default=None,
+        choices=["everyday_human", "technical_creator"],
+        help="Optional persona epistemic register bandwidth override ('everyday_human' | 'technical_creator').",
     )
     t_rel_p.add_argument(
         "--subconscious-mode",
@@ -1861,12 +1923,26 @@ def _cmd_run(args: argparse.Namespace, paths: DataPaths) -> int:
         if (cfg.executor_model is not None or cfg.scout_model is not None or bool(args.mock))
         else primary
     )
+    governor = (
+        _build_configured_llm_adapter(
+            cfg.effective_governor_model,
+            cfg=cfg,
+            paths=paths,
+            force_mock=bool(args.mock),
+            default_role="governor",
+            receipts_log_path=paths.x402_receipts_jsonl,
+            waystation_client=shared_ws,
+        )
+        if (cfg.governor_model is not None and not bool(args.mock))
+        else None
+    )
     runner = HarnessRunner(
         paths=paths,
         config=cfg,
         primary_adapter=primary,
         mirror_adapter=mirror,
         executor_adapter=executor,
+        governor_adapter=governor,
     )
     if args.once:
         res = _run_async(runner.run_single_cycle(wake_trigger=args.wake_trigger))
@@ -2297,6 +2373,10 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             mirror_model_override=args.mirror_model,
             scout_model_override=args.scout_model,
             executor_model_override=args.executor_model,
+            executor_pi_rpc=bool(args.executor_pi_rpc),
+            governor_pi_rpc=bool(args.governor_pi_rpc),
+            pi_organ_model=args.pi_organ_model,
+            epistemic_profile=args.epistemic_profile,
             executor_backend=args.executor_backend,
             executor_reasoning_mode=args.executor_reasoning,
             principal_inference_mode=args.principal_mode,
@@ -2310,6 +2390,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             max_outbound_mails_per_cycle=args.max_outbound_mails_per_cycle,
             initial_wakeup_utc=args.wake_at,
             seed_genesis_pack=not bool(args.no_seed_pack),
+            include_compass_in_vault=not bool(args.no_compass_in_vault),
             temperament_override=args.temperament,
             frequency_hz=args.freq,
             sample_rate_hz=args.sample_rate,
@@ -2333,6 +2414,12 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
                         "waystation_url": loaded_cfg.waystation_url,
                         "waystation_topup_tranche_usd": loaded_cfg.waystation_topup_tranche_usd,
                         "waystation_low_watermark_usd": loaded_cfg.waystation_low_watermark_usd,
+                        "organ_billing_split": loaded_cfg.resolve_organ_billing_split(),
+                        "epistemic_profile": loaded_cfg.epistemic_profile,
+                        "executor_provider": loaded_cfg.effective_executor_model.provider,
+                        "executor_model": loaded_cfg.effective_executor_model.model,
+                        "governor_provider": loaded_cfg.effective_governor_model.provider,
+                        "governor_model": loaded_cfg.effective_governor_model.model,
                         "payment_wallet_address": receipt.payment_wallet_address,
                         "payment_network": receipt.payment_network,
                         "payment_asset": receipt.payment_asset,
@@ -2658,6 +2745,10 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             sleep_trigger_ceiling_tokens=args.sleep_trigger_ceiling_tokens,
             waystation_topup_tranche_usd=args.waystation_topup_tranche_usd,
             max_outbound_mails_per_cycle=args.max_outbound_mails_per_cycle,
+            executor_pi_rpc=bool(args.executor_pi_rpc),
+            governor_pi_rpc=bool(args.governor_pi_rpc),
+            pi_organ_model=args.pi_organ_model,
+            epistemic_profile=args.epistemic_profile,
             executor_reasoning_mode=args.executor_reasoning,
             subconscious_mode=args.subconscious_mode,
             external_fetch_max_bytes=args.external_fetch_max_bytes,
@@ -2739,6 +2830,19 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             if (cfg.executor_model is not None or cfg.scout_model is not None or bool(args.mock))
             else primary
         )
+        governor = (
+            _build_configured_llm_adapter(
+                cfg.effective_governor_model,
+                cfg=cfg,
+                paths=paths,
+                force_mock=bool(args.mock),
+                default_role="governor",
+                receipts_log_path=paths.x402_receipts_jsonl,
+                waystation_client=shared_ws,
+            )
+            if (cfg.governor_model is not None and not bool(args.mock))
+            else None
+        )
         runner = TravelerRunner(
             paths=paths,
             config=cfg,
@@ -2747,6 +2851,7 @@ def _cmd_traveler(args: argparse.Namespace, paths: DataPaths) -> int:
             mirror_adapter=mirror,
             scout_adapter=executor,
             executor_adapter=executor,
+            governor_adapter=governor,
             verbose=bool(args.verbose),
         )
         if args.exit_on_sleep:
@@ -2986,6 +3091,19 @@ def _cmd_traveler_watch(args: argparse.Namespace) -> int:
             if (w_cfg.executor_model is not None or w_cfg.scout_model is not None or bool(args.mock))
             else primary
         )
+        governor = (
+            _build_configured_llm_adapter(
+                w_cfg.effective_governor_model,
+                cfg=w_cfg,
+                paths=w_paths,
+                force_mock=bool(args.mock),
+                default_role="governor",
+                receipts_log_path=w_paths.x402_receipts_jsonl,
+                waystation_client=shared_ws,
+            )
+            if (w_cfg.governor_model is not None and not bool(args.mock))
+            else None
+        )
         return TravelerRunner(
             paths=w_paths,
             config=w_cfg,
@@ -2994,6 +3112,7 @@ def _cmd_traveler_watch(args: argparse.Namespace) -> int:
             mirror_adapter=mirror,
             scout_adapter=executor,
             executor_adapter=executor,
+            governor_adapter=governor,
             verbose=bool(args.verbose),
         )
 

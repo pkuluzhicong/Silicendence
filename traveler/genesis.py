@@ -459,16 +459,16 @@ def seed_traveler_genesis_pack(
     traveler_id: str,
     persona_seed_hex: str,
     temperament_override: str | None = None,
+    include_compass_in_vault: bool = True,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Idempotently ingest Genesis Temperament & Residual Persona Card and Open-World Feed Compass into read-only `vault/`."""
+    """Idempotently ingest Genesis Temperament & Residual Persona Card (and optionally Open-World Feed Compass) into read-only `vault/`."""
     temperament = roll_genesis_temperament(
         persona_seed_hex,
         traveler_id=traveler_id,
         temperament_override=temperament_override,
     )
     temperament_md = render_genesis_temperament_card(temperament)
-    compass_md = render_open_world_feed_compass()
 
     ingester = VaultIngester(vault_dir)
     temp_res = ingester.ingest_routed_text(
@@ -479,14 +479,20 @@ def seed_traveler_genesis_pack(
         now=now,
         no_holdout_split=True,
     )
-    compass_res = ingester.ingest_routed_text(
-        compass_md,
-        title=OPEN_WORLD_COMPASS_TITLE,
-        source_type=OPEN_WORLD_COMPASS_SOURCE_TYPE,
-        tags=OPEN_WORLD_COMPASS_TAGS,
-        now=now,
-        no_holdout_split=True,
-    )
+    compass_id: str | None = None
+    compass_created = False
+    if include_compass_in_vault:
+        compass_md = render_open_world_feed_compass()
+        compass_res = ingester.ingest_routed_text(
+            compass_md,
+            title=OPEN_WORLD_COMPASS_TITLE,
+            source_type=OPEN_WORLD_COMPASS_SOURCE_TYPE,
+            tags=OPEN_WORLD_COMPASS_TAGS,
+            now=now,
+            no_holdout_split=True,
+        )
+        compass_id = compass_res.item_id
+        compass_created = compass_res.created
     return {
         "temperament": temperament,
         "temperament_summary": temperament.summary(),
@@ -494,8 +500,8 @@ def seed_traveler_genesis_pack(
         "temperament_prototype_id": temperament.prototype_id,
         "temperament_fragment_id": temp_res.item_id,
         "temperament_created": temp_res.created,
-        "compass_fragment_id": compass_res.item_id,
-        "compass_created": compass_res.created,
+        "compass_fragment_id": compass_id,
+        "compass_created": compass_created,
     }
 
 

@@ -87,6 +87,21 @@ _IPV4_RE = re.compile(
     r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))"
     r"(?![0-9A-Za-z.])"
 )
+_LAN_BRIDGE_URL_RE = re.compile(
+    r"\bhttps?://"
+    r"(?:"
+    r"(?:"
+    r"10(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}"
+    r"|192\.168(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){2}"
+    r"|172\.(?:1[6-9]|2\d|3[01])(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){2}"
+    r"|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){2}"
+    r"|[A-Za-z0-9._-]+\.local"
+    r")(?::\d{2,5})?"
+    r"|(?:127\.0\.0\.1|0\.0\.0\.0|localhost):18445\b"
+    r"|(?:127\.0\.0\.1|0\.0\.0\.0|localhost)(?::\d{2,5})?(?=/v1/sessions\b)"
+    r")",
+    flags=re.IGNORECASE,
+)
 _LOCAL_PATH_RE = re.compile(
     r"(?:/Users/[A-Za-z0-9._-]+(?:/[^\s\"'`<>)\]},]*)?"
     r"|/home/[A-Za-z0-9._-]+(?:/[^\s\"'`<>)\]},]*)?"
@@ -1119,6 +1134,98 @@ class WireTranscriptLogger:
             },
         )
 
+    def log_pi_rpc_call(
+        self,
+        *,
+        cycle_id: int | None = None,
+        role: str = "organ",
+        bridge_url: str = "",
+        pi_provider: str = "google-ai-ultra",
+        model: str = "",
+        thinking_level: str = "minimal",
+        system_prompt: str = "",
+        pi_system_prompt: str = "",
+        messages: Sequence[Any] = (),
+        compiled_prompt: str = "",
+        images: Sequence[Any] | None = None,
+        tool_names: Sequence[str] | None = None,
+        params: Mapping[str, Any] | None = None,
+        raw_response_text: str = "",
+        response_text: str = "",
+        tool_calls: Sequence[Mapping[str, Any]] | None = None,
+        usage: Mapping[str, Any] | None = None,
+        cost_usd: float = 0.0,
+    ) -> Path:
+        """Record a lossless `PiRpcLLMAdapter.complete(...)` wire transaction (`cost_usd=0.0`)."""
+        cid = self.default_cycle_id if cycle_id is None else max(0, int(cycle_id))
+        clean_sys = _scrub_string_for_wire(str(system_prompt or ""))
+        clean_pi_sys = _scrub_string_for_wire(str(pi_system_prompt or system_prompt or ""))
+        serialized_msgs = [_serialize_turn_or_dict(m) for m in messages]
+        clean_compiled = _scrub_string_for_wire(str(compiled_prompt or ""))
+
+        wire_sha = _canonical_json_sha256({"system_prompt": clean_sys, "messages": serialized_msgs})
+        pi_wire_sha = _canonical_json_sha256({"pi_system_prompt": clean_pi_sys, "compiled_prompt": clean_compiled})
+        compiled_sha = _sha256_utf8(clean_compiled)
+
+        req_anchor_id = f"G0_PI_REQ_SYS:{_sha256_utf8(clean_sys)[:12]}"
+        sys_ref, sys_drift_full, sys_drift_diff = self._encode_system_prompt_ref(
+            cid,
+            req_anchor_id,
+            clean_sys,
+            role_hint=f"pi_rpc_request_system_prompt:{role}",
+        )
+        pi_anchor_id = f"G0_PI_WIRE_SYS:{_sha256_utf8(clean_pi_sys)[:12]}"
+        pi_sys_ref, pi_sys_drift_full, pi_sys_drift_diff = self._encode_system_prompt_ref(
+            cid,
+            pi_anchor_id,
+            clean_pi_sys,
+            role_hint=f"pi_rpc_wire_system_prompt:{role}",
+        )
+
+        image_tags: list[str] = []
+        for img in images or ():
+            if isinstance(img, Mapping):
+                image_tags.append(
+                    summarize_image_ref(
+                        str(img.get("data") or ""),
+                        mime_type=str(img.get("mimeType") or img.get("mime_type") or "image/png"),
+                    )
+                )
+            elif isinstance(img, (bytes, bytearray, str)):
+                image_tags.append(summarize_image_ref(img))
+
+        rec: dict[str, Any] = {
+            "kind": "pi_rpc_call",
+            "role": str(role or "organ"),
+            "bridge_url": _scrub_string_for_wire(str(bridge_url or "")),
+            "pi_provider": str(pi_provider or "google-ai-ultra"),
+            "model": str(model or ""),
+            "thinking_level": str(thinking_level or "minimal"),
+            "wire_sha256": wire_sha,
+            "pi_wire_sha256": pi_wire_sha,
+            "prompt_sha256": compiled_sha,
+            "prompt_bytes": _byte_len_utf8(clean_compiled),
+            "system_ref": sys_ref,
+            "pi_system_ref": pi_sys_ref,
+            "messages": serialized_msgs,
+            "compiled_prompt": clean_compiled,
+            "images": image_tags,
+            "tool_names": [str(t) for t in (tool_names or ())],
+            "params": dict(params or {}),
+            "raw_response_text": _scrub_string_for_wire(str(raw_response_text or "")),
+            "response_text": _scrub_string_for_wire(str(response_text or "")),
+            "tool_calls": [scrub_wire_value(dict(tc)) for tc in (tool_calls or ())],
+            "usage": dict(usage or {}),
+            "cost_usd": round(float(cost_usd), 9),
+        }
+        if sys_drift_full is not None:
+            rec["system_prompt"] = sys_drift_full
+            rec["system_drift_diff"] = sys_drift_diff
+        if pi_sys_drift_full is not None:
+            rec["pi_system_prompt"] = pi_sys_drift_full
+            rec["pi_system_drift_diff"] = pi_sys_drift_diff
+        return self._append(cid, rec)
+
     def _deduplicate_mirror_vault_fragments(self, cid: int, user_content: str) -> tuple[str, list[dict[str, Any]]]:
         """Replace already-anchored unchanged static `vault/` fragments in Mirror Section 3 with `<VAULT_FRAGMENT_REF ... />`."""
         m_sec3 = _MIRROR_PACKET_SECTION3_RE.search(user_content)
@@ -1598,6 +1705,77 @@ def reconstruct_exact_prompt_from_delta_log(
                     "verified_sha256": True,
                 }
             )
+            continue
+
+        if kind == "pi_rpc_call":
+            sys_txt = _resolve_system_prompt(rec)
+            if "pi_system_prompt" in rec and rec["pi_system_prompt"] is not None and (
+                not isinstance(rec.get("pi_system_ref"), Mapping)
+                or not bool(rec["pi_system_ref"].get("verified_identical", True))
+            ):
+                pi_sys_txt = str(rec["pi_system_prompt"])
+            elif isinstance(rec.get("pi_system_ref"), Mapping):
+                pi_aid = str(rec["pi_system_ref"].get("id") or "")
+                if pi_aid not in anchors:
+                    raise ValueError(f"Missing prefix_anchor definition for {pi_aid!r}")
+                pi_sys_txt = str(anchors[pi_aid]["content"])
+            else:
+                pi_sys_txt = sys_txt
+
+            full_msgs = [dict(m) for m in (rec.get("messages") or ())]
+            compiled_txt = str(rec.get("compiled_prompt") or "")
+            actual_wsha = _canonical_json_sha256({"system_prompt": sys_txt, "messages": full_msgs})
+            exp_wsha = str(rec.get("wire_sha256") or "")
+            actual_pi_wsha = _canonical_json_sha256(
+                {"pi_system_prompt": pi_sys_txt, "compiled_prompt": compiled_txt}
+            )
+            exp_pi_wsha = str(rec.get("pi_wire_sha256") or "")
+            actual_psha = _sha256_utf8(compiled_txt)
+            exp_psha = str(rec.get("prompt_sha256") or "")
+
+            if verify_sha256:
+                if exp_wsha and actual_wsha != exp_wsha:
+                    raise ValueError(
+                        f"pi_rpc_call (cycle={cid}, role={rec.get('role')}) wire_sha256 mismatch: "
+                        f"reconstructed={actual_wsha} != wire={exp_wsha}"
+                    )
+                if exp_pi_wsha and actual_pi_wsha != exp_pi_wsha:
+                    raise ValueError(
+                        f"pi_rpc_call (cycle={cid}, role={rec.get('role')}) pi_wire_sha256 mismatch: "
+                        f"reconstructed={actual_pi_wsha} != wire={exp_pi_wsha}"
+                    )
+                if exp_psha and actual_psha != exp_psha:
+                    raise ValueError(
+                        f"pi_rpc_call (cycle={cid}, role={rec.get('role')}) prompt_sha256 mismatch: "
+                        f"reconstructed={actual_psha} != wire={exp_psha}"
+                    )
+
+            reconstructed_calls.append(
+                {
+                    "kind": "pi_rpc_call",
+                    "cycle_id": cid,
+                    "role": rec.get("role"),
+                    "bridge_url": rec.get("bridge_url"),
+                    "pi_provider": rec.get("pi_provider"),
+                    "model": rec.get("model"),
+                    "thinking_level": rec.get("thinking_level"),
+                    "system_prompt": sys_txt,
+                    "pi_system_prompt": pi_sys_txt,
+                    "messages": full_msgs,
+                    "prompt": compiled_txt,
+                    "prompt_bytes": _byte_len_utf8(compiled_txt),
+                    "prompt_sha256": actual_psha,
+                    "raw_response_text": str(rec.get("raw_response_text") or ""),
+                    "response_text": str(rec.get("response_text") or ""),
+                    "tool_calls": list(rec.get("tool_calls") or ()),
+                    "cost_usd": float(rec.get("cost_usd", 0.0)),
+                    "verified_sha256": (
+                        ((not exp_wsha) or actual_wsha == exp_wsha)
+                        and ((not exp_pi_wsha) or actual_pi_wsha == exp_pi_wsha)
+                        and ((not exp_psha) or actual_psha == exp_psha)
+                    ),
+                }
+            )
 
     return reconstructed_calls
 
@@ -1680,7 +1858,7 @@ def _extract_sensitive_literals_from_instance(data_dir: Path) -> tuple[list[str]
 
             cfg = yaml.safe_load(cfg_p.read_text(encoding="utf-8")) or {}
             _add_host_from_url(str(cfg.get("waystation_url") or ""))
-            for key in ("primary_model", "mirror_model", "executor_model", "scout_model"):
+            for key in ("primary_model", "mirror_model", "executor_model", "scout_model", "governor_model"):
                 spec = cfg.get(key)
                 if isinstance(spec, Mapping):
                     _add_host_from_url(str(spec.get("base_url") or ""))
@@ -1781,6 +1959,7 @@ def redact_transcript_text(
         return "<REDACTED_WALLET>"
 
     out = _EVM_ADDR_RE.sub(_repl_evm_addr, out)
+    out = _LAN_BRIDGE_URL_RE.sub("http://<REDACTED_LAN_BRIDGE>", out)
 
     def _repl_ip(match: re.Match[str]) -> str:
         ip_val = match.group(1)
@@ -2042,7 +2221,12 @@ def _render_prefix_tree_delta_components(
     # ------------------------------------------------------------------
     # Tier 0: Voyage Static Genesis Anchor `G_0` (output verbatim ONCE)
     # ------------------------------------------------------------------
-    if "G0" in anchors or any(k in anchors for k in ("G0_CHAT_SYS", "G0_EXEC_SYS", "G0_MIRROR_SYS")):
+    pi_anchor_ids = sorted(k for k in anchors if k.startswith("G0_PI_"))
+    if (
+        "G0" in anchors
+        or any(k in anchors for k in ("G0_CHAT_SYS", "G0_EXEC_SYS", "G0_MIRROR_SYS"))
+        or bool(pi_anchor_ids)
+    ):
         tier0_lines.append("## Tier 0 · 航段静态创世锚 `G_0`（全卷仅完整输出 1 次，后续逐轮 SHA-256 字节级校验引用）")
         tier0_lines.append("")
         if "G0" in anchors:
@@ -2064,6 +2248,14 @@ def _render_prefix_tree_delta_components(
                 tier0_lines.append(f"- **Anchor ID**: `{aux_id}` | **Bytes (UTF-8)**: `{aux['bytes']}` | **SHA-256**: `{aux['sha256']}`")
                 tier0_lines.append(_code_fence(str(aux["content"]), "text"))
                 tier0_lines.append("")
+        for pi_aid in pi_anchor_ids:
+            p_aux = anchors[pi_aid]
+            tier0_lines.append(f"### `{pi_aid}` — `PiRpcLLMAdapter` System / JSON 工具契约静态锚")
+            tier0_lines.append(
+                f"- **Anchor ID**: `{pi_aid}` | **Bytes (UTF-8)**: `{p_aux['bytes']}` | **SHA-256**: `{p_aux['sha256']}`"
+            )
+            tier0_lines.append(_code_fence(str(p_aux["content"]), "text"))
+            tier0_lines.append("")
 
     commits = _discover_cycle_commits(instance_dir)
     prev_mem_text: str | None = None
@@ -2150,26 +2342,59 @@ def _render_prefix_tree_delta_components(
             lines.append(_code_fence(p_content, "text"))
             lines.append("")
 
-        # Group contiguous `executor_chat` steps sharing `(workspace, dispatch)` into a single Tier-2 Session-Delta block
+        # Group contiguous `executor_chat` steps (and any paired `pi_rpc_call` transport records) sharing `(workspace, dispatch)`
+        paired_pi_for_exec_idx: dict[int, Mapping[str, Any]] = {}
+        consumed_pi_indices: set[int] = set()
+        for k_idx in range(len(call_recs) - 1):
+            r_cur = call_recs[k_idx]
+            r_nxt = call_recs[k_idx + 1]
+            if (
+                str(r_cur.get("kind") or "") == "pi_rpc_call"
+                and str(r_nxt.get("kind") or "") == "executor_chat"
+                and r_cur.get("wire_sha256")
+                and r_cur.get("wire_sha256") == r_nxt.get("wire_sha256")
+            ):
+                paired_pi_for_exec_idx[k_idx + 1] = r_cur
+                consumed_pi_indices.add(k_idx)
+
         idx = 0
         wire_seq = 0
         while idx < len(call_recs):
+            if idx in consumed_pi_indices:
+                idx += 1
+                continue
             rec = call_recs[idx]
             kind = str(rec.get("kind") or "unknown")
 
             if kind == "executor_chat":
                 ws = rec.get("workspace")
                 disp = rec.get("dispatch")
-                group: list[Mapping[str, Any]] = [rec]
+                group_pairs: list[tuple[Mapping[str, Any], Mapping[str, Any] | None]] = [
+                    (rec, paired_pi_for_exec_idx.get(idx))
+                ]
                 j = idx + 1
-                while (
-                    j < len(call_recs)
-                    and str(call_recs[j].get("kind") or "") == "executor_chat"
-                    and call_recs[j].get("workspace") == ws
-                    and call_recs[j].get("dispatch") == disp
-                ):
-                    group.append(call_recs[j])
-                    j += 1
+                while j < len(call_recs):
+                    if j in consumed_pi_indices:
+                        if (
+                            j + 1 < len(call_recs)
+                            and str(call_recs[j + 1].get("kind") or "") == "executor_chat"
+                            and call_recs[j + 1].get("workspace") == ws
+                            and call_recs[j + 1].get("dispatch") == disp
+                        ):
+                            group_pairs.append((call_recs[j + 1], paired_pi_for_exec_idx.get(j + 1)))
+                            j += 2
+                            continue
+                        break
+                    if (
+                        str(call_recs[j].get("kind") or "") == "executor_chat"
+                        and call_recs[j].get("workspace") == ws
+                        and call_recs[j].get("dispatch") == disp
+                    ):
+                        group_pairs.append((call_recs[j], paired_pi_for_exec_idx.get(j)))
+                        j += 1
+                        continue
+                    break
+                group = [gp[0] for gp in group_pairs]
                 wire_seq += 1
                 first_step = group[0]
                 model = str(first_step.get("model") or "")
@@ -2197,7 +2422,7 @@ def _render_prefix_tree_delta_components(
                 lines.append(f"- **Tool Schemas**: `{first_step.get('tool_names') or []}`")
                 lines.append("")
 
-                for st_rec in group:
+                for st_rec, paired_pi in group_pairs:
                     st_no = st_rec.get("step")
                     st_usage = st_rec.get("usage") or {}
                     st_cost = float(st_rec.get("cost_usd", 0.0))
@@ -2208,6 +2433,24 @@ def _render_prefix_tree_delta_components(
                         f"`completion_tokens={st_usage.get('completion_tokens', 0)}`, "
                         f"`cost_usd={st_cost:.6f}`, `wire_sha256={str(st_rec.get('wire_sha256') or '')[:16]}...`)"
                     )
+                    if paired_pi is not None:
+                        pi_sr = paired_pi.get("pi_system_ref")
+                        pi_sr_tag = (
+                            format_prefix_ref_tag(
+                                str(pi_sr.get("id") or "G0_PI_WIRE_SYS"),
+                                sha256=str(pi_sr.get("sha256") or ""),
+                                byte_len=int(pi_sr.get("bytes", 0)),
+                                verified_identical=bool(pi_sr.get("verified_identical", True)),
+                            )
+                            if isinstance(pi_sr, Mapping)
+                            else "inline"
+                        )
+                        lines.append(
+                            f"- **Pi RPC Transport Envelope**: `bridge={paired_pi.get('bridge_url')}` | "
+                            f"`provider={paired_pi.get('pi_provider')}` | `model={paired_pi.get('model')}` | "
+                            f"`thinking={paired_pi.get('thinking_level')}` | "
+                            f"`prompt_sha256={paired_pi.get('prompt_sha256')}` | `pi_sys={pi_sr_tag}`"
+                        )
                     if st_rec.get("initial_messages") is not None:
                         lines.append("**本轮派遣起始输入 `messages`（跨派遣已折叠历史 + 当前指令）**：")
                         lines.append(_code_fence(json.dumps(st_rec["initial_messages"], ensure_ascii=False, indent=2), "json"))
@@ -2226,6 +2469,8 @@ def _render_prefix_tree_delta_components(
                         "response_text": st_rec.get("response_text") or "",
                         "tool_calls": st_rec.get("tool_calls") or [],
                     }
+                    if paired_pi is not None and paired_pi.get("raw_response_text") != ex_out["response_text"]:
+                        ex_out["pi_raw_response_text"] = paired_pi.get("raw_response_text") or ""
                     if st_rec.get("tool_results"):
                         ex_out["tool_results"] = st_rec["tool_results"]
                     lines.append("**下室模型输出、工具调用与本步回执（全卷仅出现 1 次）**：")
@@ -2395,6 +2640,44 @@ def _render_prefix_tree_delta_components(
                 if rec.get("projection_xml"):
                     lines.append("**剥离标量后呈交工作区的 `<sensory_projection>` XML 原文**：")
                     lines.append(_code_fence(str(rec["projection_xml"]), "xml"))
+                lines.append("")
+
+            elif kind == "pi_rpc_call":
+                role_lbl = rec.get("role") or "organ"
+                prov = rec.get("pi_provider") or "google-ai-ultra"
+                b_url = rec.get("bridge_url") or ""
+                lines.append(
+                    f"### [Wire #{wire_seq}] `pi_rpc_call` "
+                    f"(role=`{role_lbl}`, provider=`{prov}`, model=`{model}`, bridge=`{b_url}`, ts=`{ts}`)"
+                )
+                lines.append("")
+                if isinstance(rec.get("pi_system_ref"), Mapping):
+                    psr = rec["pi_system_ref"]
+                    lines.append(
+                        "- **Pi Wire System Prefix**: "
+                        + format_prefix_ref_tag(
+                            str(psr.get("id") or "G0_PI_WIRE_SYS"),
+                            sha256=str(psr.get("sha256") or ""),
+                            byte_len=int(psr.get("bytes", 0)),
+                            verified_identical=bool(psr.get("verified_identical", True)),
+                        )
+                    )
+                    if not bool(psr.get("verified_identical", True)):
+                        lines.append(_code_fence(str(rec.get("pi_system_prompt") or ""), "text"))
+                lines.append(f"- **Tool Schemas**: `{rec.get('tool_names') or []}`")
+                lines.append(
+                    f"- **Usage / Zero-Cost Ledger**: `{json.dumps({'usage': rec.get('usage'), 'cost_usd': rec.get('cost_usd'), 'prompt_sha256': rec.get('prompt_sha256'), 'wire_sha256': rec.get('wire_sha256')}, ensure_ascii=False)}`"
+                )
+                lines.append("")
+                lines.append("**发往 Pi RPC Bridge 的完整消息原文**：")
+                lines.append(_code_fence(str(rec.get("compiled_prompt") or ""), "text"))
+                lines.append("**Pi RPC 原始返回与结构化解析结果**：")
+                pi_out_obj = {
+                    "raw_response_text": rec.get("raw_response_text") or "",
+                    "parsed_content": rec.get("response_text") or "",
+                    "tool_calls": rec.get("tool_calls") or [],
+                }
+                lines.append(_code_fence(json.dumps(pi_out_obj, ensure_ascii=False, indent=2), "json"))
                 lines.append("")
 
             elif kind == "cross_model_mirror":

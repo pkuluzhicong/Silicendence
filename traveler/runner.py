@@ -34,6 +34,7 @@ from harness.ambient import (
 from harness.config import (
     DEFAULT_TRAVELER_CREED_PATH,
     VALID_AWAKENING_STANCES,
+    VALID_EPISTEMIC_PROFILES,
     VALID_EXECUTOR_BACKENDS,
     VALID_EXECUTOR_REASONING_MODES,
     VALID_PAYMENT_RAILS,
@@ -42,6 +43,7 @@ from harness.config import (
     VALID_WORKSPACE_ARCHITECTURE_MODES,
     DataPaths,
     HarnessConfig,
+    build_pi_rpc_model_spec,
     build_waystation_model_spec,
     build_x402_model_spec,
     default_waystation_executor_model,
@@ -75,6 +77,7 @@ from harness.governor import (
     AutonomicWorldGovernor,
     GovernorCycleTelemetry,
     count_frontier_seed_items,
+    detect_persona_ooc_or_agent_drift,
     is_offline_mocked_llm_adapter,
 )
 from harness.ledger import MetabolicLedger, parse_utc_iso
@@ -87,6 +90,7 @@ from harness.llm import (
     RawCompletionResponse,
     RawCompletionUnsupportedError,
     ToolSpec,
+    build_llm_adapter,
     compute_usage_cost_usd,
     resolve_reflective_reasoning_effort,
     resolve_wake_reasoning_effort,
@@ -137,6 +141,7 @@ from harness.signer import (
     sign_detached_payload,
 )
 from harness.somatic import (
+    AutonomicProprioception,
     CycleExternalFetchQuotaTracker,
     CycleSensoryBudget,
     SomaticReadings,
@@ -737,7 +742,7 @@ class TravelerCycleWorkspace(CycleWorkspace):
 _TRAVELER_READ_WORKSPACE_TOOL = ToolSpec(
     name="read_workspace_state",
     description=(
-        "Read current `MEMORY.md`, `FRONTIER.md`, `HOMECOMING.md`, `inbox` "
+        "Read current `MEMORY.md`, `FRONTIER.md`, `SCRATCHPAD.md`, `HOMECOMING.md`, `inbox` "
         "(supports optional `offset`/`limit` pagination), or `cycle_notes`."
     ),
     input_schema={
@@ -745,7 +750,7 @@ _TRAVELER_READ_WORKSPACE_TOOL = ToolSpec(
         "properties": {
             "target": {
                 "type": "string",
-                "enum": ["MEMORY.md", "FRONTIER.md", "HOMECOMING.md", "inbox", "cycle_notes"],
+                "enum": ["MEMORY.md", "FRONTIER.md", "SCRATCHPAD.md", "HOMECOMING.md", "inbox", "cycle_notes"],
             },
             "offset": {"type": "integer", "default": 0},
             "limit": {"type": "integer", "default": 10},
@@ -1338,10 +1343,11 @@ class TravelerToolGateway:
 
     def _handle_read_workspace_state(self, args: dict[str, Any]) -> ToolDispatchResult:
         target = str(args.get("target", "")).strip()
-        if target in ("MEMORY.md", "FRONTIER.md", "HOMECOMING.md"):
+        if target in ("MEMORY.md", "FRONTIER.md", "SCRATCHPAD.md", "HOMECOMING.md"):
             file_map = {
                 "MEMORY.md": (self.paths.memory_md, self.config.max_memory_chars),
                 "FRONTIER.md": (self.paths.frontier_md, self.config.max_frontier_chars),
+                "SCRATCHPAD.md": (self.paths.scratchpad_md, self.config.max_scratchpad_chars),
                 "HOMECOMING.md": (self.paths.homecoming_md, self.runtime_config.max_homecoming_chars),
             }
             p, limit = file_map[target]
@@ -1350,7 +1356,7 @@ class TravelerToolGateway:
             known_ids = {e.id for e in self.vault_reader.list_index()}
             eff = (
                 count_effective_memory_chars(content, known_vault_ids=known_ids, current_cycle_id=self.workspace.cycle_id)
-                if target != "FRONTIER.md"
+                if target not in ("FRONTIER.md", "SCRATCHPAD.md")
                 else len(content)
             )
             return ToolDispatchResult(
@@ -1949,14 +1955,17 @@ class TravelerToolGateway:
         if precheck is not None:
             return ToolDispatchResult(ok=False, tool_name="commit_sleep_and_schedule", payload=precheck)
 
+        clear_scratch = True if args.get("clear_scratchpad") is None else bool(args.get("clear_scratchpad"))
         self.workspace.pending_sleep_proposal = SleepCommitProposal(
             commit_msg=commit_msg,
             duration_s=duration_s,
             intention=intention,
             next_wakeup_utc=explicit_wakeup_utc,
+            clear_scratchpad=clear_scratch,
         )
         self.workspace.record_action(
-            f"commit_sleep_and_schedule(duration_s={duration_s}, next_wakeup_utc={computed_next_wakeup_utc!r})"
+            f"commit_sleep_and_schedule(duration_s={duration_s}, next_wakeup_utc={computed_next_wakeup_utc!r}, "
+            f"clear_scratchpad={clear_scratch})"
         )
         return ToolDispatchResult(
             ok=True,
@@ -1966,6 +1975,7 @@ class TravelerToolGateway:
                 "duration_s": duration_s,
                 "next_wakeup_utc": computed_next_wakeup_utc,
                 "intention": intention,
+                "clear_scratchpad": clear_scratch,
             },
             triggered_sleep_commit=True,
         )
@@ -2013,6 +2023,10 @@ def initialize_traveler_data_dir(
     mirror_model_override: str | None = None,
     scout_model_override: str | None = None,
     executor_model_override: str | None = None,
+    executor_pi_rpc: bool = False,
+    governor_pi_rpc: bool = False,
+    pi_organ_model: str | None = None,
+    epistemic_profile: str | None = None,
     executor_backend: str | None = None,
     executor_reasoning_mode: str | None = None,
     principal_inference_mode: str | None = None,
@@ -2028,6 +2042,7 @@ def initialize_traveler_data_dir(
     max_outbound_mails_per_cycle: int | None = None,
     initial_wakeup_utc: str | None = None,
     seed_genesis_pack: bool = True,
+    include_compass_in_vault: bool = True,
     temperament_override: str | None = None,
     frequency_hz: int = DEFAULT_SDR_FREQ_HZ,
     sample_rate_hz: int = DEFAULT_SDR_SAMPLE_RATE_HZ,
@@ -2272,6 +2287,39 @@ def initialize_traveler_data_dir(
         if paths.config_file.is_file():
             update_preplaced_config_creed = True
 
+    if executor_pi_rpc:
+        pi_exec_spec = build_pi_rpc_model_spec(
+            pi_organ_model,
+            role="executor",
+            base_url=None,
+            api_key_env="SILICENDENCE_PI_BRIDGE_TOKEN",
+        )
+        base_cfg = replace(base_cfg, scout_model=pi_exec_spec, executor_model=pi_exec_spec)
+        if paths.config_file.is_file():
+            update_preplaced_config_creed = True
+
+    if governor_pi_rpc:
+        pi_gov_spec = build_pi_rpc_model_spec(
+            pi_organ_model,
+            role="governor",
+            base_url=None,
+            api_key_env="SILICENDENCE_PI_BRIDGE_TOKEN",
+        )
+        base_cfg = replace(base_cfg, governor_model=pi_gov_spec)
+        if paths.config_file.is_file():
+            update_preplaced_config_creed = True
+
+    if epistemic_profile and str(epistemic_profile).strip():
+        clean_ep = str(epistemic_profile).strip().lower()
+        if clean_ep not in VALID_EPISTEMIC_PROFILES:
+            raise ValueError(
+                f"epistemic_profile must be one of {sorted(VALID_EPISTEMIC_PROFILES)} (got {epistemic_profile!r})"
+            )
+        if base_cfg.epistemic_profile != clean_ep:
+            base_cfg = replace(base_cfg, epistemic_profile=clean_ep)
+            if paths.config_file.is_file():
+                update_preplaced_config_creed = True
+
     if executor_backend and executor_backend.strip():
         clean_backend = executor_backend.strip().lower()
         if clean_backend not in VALID_EXECUTOR_BACKENDS:
@@ -2484,6 +2532,7 @@ def initialize_traveler_data_dir(
             traveler_id=charter.traveler_id,
             persona_seed_hex=genesis_receipt.persona_seed_hex,
             temperament_override=temperament_override,
+            include_compass_in_vault=bool(include_compass_in_vault),
             now=now_dt,
         )
         init_info["temperament_summary"] = str(pack_info["temperament_summary"])
@@ -2798,6 +2847,10 @@ def relaunch_traveler(
     sleep_trigger_ceiling_tokens: int | None = None,
     waystation_topup_tranche_usd: float | None = None,
     max_outbound_mails_per_cycle: int | None = None,
+    executor_pi_rpc: bool = False,
+    governor_pi_rpc: bool = False,
+    pi_organ_model: str | None = None,
+    epistemic_profile: str | None = None,
     executor_reasoning_mode: str | None = None,
     subconscious_mode: str | None = None,
     external_fetch_max_bytes: int | None = None,
@@ -3006,6 +3059,32 @@ def relaunch_traveler(
         cfg_changed = True
     if max_outbound_mails_per_cycle is not None:
         cfg = replace(cfg, max_outbound_mails_per_cycle=int(max_outbound_mails_per_cycle))
+        cfg_changed = True
+    if executor_pi_rpc:
+        pi_exec_spec = build_pi_rpc_model_spec(
+            pi_organ_model,
+            role="executor",
+            base_url=None,
+            api_key_env="SILICENDENCE_PI_BRIDGE_TOKEN",
+        )
+        cfg = replace(cfg, scout_model=pi_exec_spec, executor_model=pi_exec_spec)
+        cfg_changed = True
+    if governor_pi_rpc:
+        pi_gov_spec = build_pi_rpc_model_spec(
+            pi_organ_model,
+            role="governor",
+            base_url=None,
+            api_key_env="SILICENDENCE_PI_BRIDGE_TOKEN",
+        )
+        cfg = replace(cfg, governor_model=pi_gov_spec)
+        cfg_changed = True
+    if epistemic_profile is not None and str(epistemic_profile).strip():
+        clean_ep = str(epistemic_profile).strip().lower()
+        if clean_ep not in VALID_EPISTEMIC_PROFILES:
+            raise ValueError(
+                f"epistemic_profile must be one of {sorted(VALID_EPISTEMIC_PROFILES)} (got {epistemic_profile!r})"
+            )
+        cfg = replace(cfg, epistemic_profile=clean_ep)
         cfg_changed = True
     if executor_reasoning_mode is not None and str(executor_reasoning_mode).strip():
         clean_exec_r = str(executor_reasoning_mode).strip().lower()
@@ -3555,11 +3634,32 @@ class TravelerRunner:
             resolved_exec_adapter = primary_adapter
         self.executor_adapter = resolved_exec_adapter
         self.scout_adapter = scout_adapter or resolved_exec_adapter
-        self._explicit_governor_adapter = governor_adapter is not None
-        self.governor_adapter = governor_adapter if governor_adapter is not None else primary_adapter
+        if governor_adapter is not None:
+            self._explicit_governor_adapter = True
+            self.governor_adapter = governor_adapter
+        elif config.governor_model is not None:
+            if isinstance(primary_adapter, MockLLMAdapter):
+                self._explicit_governor_adapter = False
+                self.governor_adapter = MockLLMAdapter(
+                    spec=config.effective_governor_model,
+                    default_role="governor",
+                )
+            else:
+                self._explicit_governor_adapter = True
+                self.governor_adapter = build_llm_adapter(
+                    config.effective_governor_model,
+                    default_role="governor",
+                    keystore_dir=paths.keystore_dir,
+                    payment_rail=config.payment_rail,
+                    waystation_url=config.waystation_url,
+                )
+        else:
+            self._explicit_governor_adapter = False
+            self.governor_adapter = primary_adapter
         self._injected_executor_harness = executor_harness
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.sleep_hook = sleep_hook
+        self._virtual_linger_offset_s: float = 0.0
         self.rng = rng
         self._gate_rng = gate_rng if gate_rng is not None else rng
         self.dropoff_transport = dropoff_transport
@@ -3582,7 +3682,7 @@ class TravelerRunner:
         )
 
         seen_adapter_ids: set[int] = set()
-        for adapter in (self.primary_adapter, self.mirror_adapter, self.executor_adapter, self.scout_adapter):
+        for adapter in (self.primary_adapter, self.mirror_adapter, self.executor_adapter, self.scout_adapter, self.governor_adapter):
             if id(adapter) in seen_adapter_ids:
                 continue
             seen_adapter_ids.add(id(adapter))
@@ -3671,8 +3771,30 @@ class TravelerRunner:
     def _now(self) -> datetime:
         dt = self.clock()
         if dt.tzinfo is None:
-            return dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        if self._virtual_linger_offset_s > 0.0:
+            return dt + timedelta(seconds=self._virtual_linger_offset_s)
+        return dt
+
+    async def _advance_or_wait_linger_slice(self, slice_s: float) -> None:
+        if slice_s <= 0.0:
+            return
+        before_dt = self._now()
+        adv_fn = getattr(self.clock, "advance", None)
+        if self.sleep_hook is not None:
+            await self.sleep_hook(float(slice_s))
+            if self._now() <= before_dt and callable(adv_fn):
+                adv_fn(float(slice_s))
+            elif self._now() <= before_dt:
+                self._virtual_linger_offset_s += float(slice_s)
+        elif callable(adv_fn):
+            adv_fn(float(slice_s))
+        elif is_offline_mocked_llm_adapter(self.primary_adapter):
+            self._virtual_linger_offset_s += float(slice_s)
+        else:
+            await asyncio.sleep(float(slice_s))
 
     def _emit_verbose(
         self,
@@ -3986,7 +4108,12 @@ class TravelerRunner:
             except Exception:
                 head_cycle_id = state.cycle_id
 
-        self.git_repo.rollback_files_to_head(["MEMORY.md", "FRONTIER.md", "HOMECOMING.md"])
+        rollback_targets = (
+            ["MEMORY.md", "FRONTIER.md", "HOMECOMING.md", "SCRATCHPAD.md"]
+            if unclean
+            else ["MEMORY.md", "FRONTIER.md", "HOMECOMING.md"]
+        )
+        self.git_repo.rollback_files_to_head(rollback_targets)
         state.mode = "SLEEP"
         state.cycle_id = head_cycle_id
         state.in_progress_cycle_id = None
@@ -4045,6 +4172,8 @@ class TravelerRunner:
         uncompacted_tokens: int,
         now_utc: datetime,
         cycle_sensory_budget: CycleSensoryBudget | None = None,
+        autonomic_proprioception_override: AutonomicProprioception | None = None,
+        silence_wake_proprioception: bool = False,
     ) -> SomaticReadings:
         last_sleep_dt = parse_utc_iso(state.last_sleep_at)
         elapsed_s = max(0.0, (now_utc - last_sleep_dt).total_seconds())
@@ -4052,6 +4181,11 @@ class TravelerRunner:
         eff_max_cycles = self._effective_max_cycles(state)
         eff_deadline = self._effective_return_deadline_utc(state)
         leg_no = max(1, int(state.voyage_leg))
+        scratch_chars = (
+            len(self.paths.scratchpad_md.read_text(encoding="utf-8"))
+            if self.paths.scratchpad_md.is_file()
+            else 0
+        )
         id_epoch = 0
         pay_epoch = 0
         if self.paths.keystore_genesis_receipt.is_file():
@@ -4068,6 +4202,23 @@ class TravelerRunner:
             reserve_floor_usd=self.charter.homing_reserve_floor_usd,
             active_cycle_id=cycle_id,
         )
+        cyc_pressure = float(int(cycle_id)) / float(max(1, eff_max_cycles))
+        rem_to_dl_s = max(0.0, (parse_utc_iso(eff_deadline) - now_utc).total_seconds())
+        dl_urgent = rem_to_dl_s < 7200.0
+        if cyc_pressure < 0.80 and (eff_max_cycles - int(cycle_id)) >= 2 and not dl_urgent:
+            exp_progress_str = (
+                f"leg {leg_no} | cycle {int(cycle_id)}/{eff_max_cycles} | "
+                f"ample time, free pace (return window {eff_deadline[:10]})"
+            )
+        else:
+            exp_progress_str = f"leg {leg_no} | cycle {int(cycle_id)}/{eff_max_cycles} | deadline {eff_deadline}"
+
+        resolved_prop: AutonomicProprioception | None = None
+        if self.config.governor_enabled:
+            if autonomic_proprioception_override is not None and autonomic_proprioception_override.is_visible:
+                resolved_prop = autonomic_proprioception_override
+            elif not silence_wake_proprioception:
+                resolved_prop = state.visibility_policy.proprioception_for_cycle(cycle_id)
         return SomaticReadings(
             mode=mode,
             now_utc=now_utc,
@@ -4087,18 +4238,17 @@ class TravelerRunner:
             sleep_trigger_ceiling_tokens=self.config.sleep_trigger_ceiling_tokens,
             memory_md_chars=self._effective_memory_chars(cycle_id),
             memory_md_char_limit=self.config.max_memory_chars,
+            scratchpad_md_chars=scratch_chars,
+            scratchpad_md_char_limit=self.config.max_scratchpad_chars,
+            organ_billing_split=self.config.resolve_organ_billing_split(),
             preferred_daily_wake_utc=self.runtime_config.preferred_daily_wake_utc,
             sleep_bounds_s=(int(self.config.min_sleep_duration_s), int(self.config.max_sleep_duration_s)),
-            expedition_progress=f"leg {leg_no} | cycle {int(cycle_id)}/{eff_max_cycles} | deadline {eff_deadline}",
+            expedition_progress=exp_progress_str,
             substrate_anchor=build_substrate_anchor(
                 identity_epoch=id_epoch,
                 payment_key_epoch=pay_epoch,
             ),
-            autonomic_proprioception=(
-                state.visibility_policy.proprioception_for_cycle(cycle_id)
-                if self.config.governor_enabled
-                else None
-            ),
+            autonomic_proprioception=resolved_prop,
             cycle_sensory_budget=cycle_sensory_budget,
         )
 
@@ -4881,8 +5031,9 @@ class TravelerRunner:
             and self.config.governor_enabled
             and not is_offline_mocked_llm_adapter(self.governor_adapter)
         ):
-            can_gen_gov = self.ledger.preview_balance(self._now()) > (
-                self.charter.homing_reserve_floor_usd + 0.03
+            can_gen_gov = (
+                self.governor_adapter.spec.provider.strip().lower() == "pi_rpc"
+                or self.ledger.preview_balance(self._now()) > (self.charter.homing_reserve_floor_usd + 0.03)
             )
             if can_gen_gov:
                 proto_id_gen = str(self.charter.persona_prototype_id or "").strip().upper()
@@ -5084,6 +5235,18 @@ class TravelerRunner:
                 if len(day_trace_entries) > 8:
                     del day_trace_entries[:-8]
 
+        cycle_executor_style_override = ""
+        cycle_wake_proprioception_silenced = False
+        mid_wake_override_proprioception: AutonomicProprioception | None = None
+        recent_avatar_turns: list[str] = []
+        mid_wake_pulses_used = 0
+        last_mid_wake_pulse_turn = -99
+        lingers_used_in_cycle = 0
+
+        def _on_traveler_scratchpad_updated(_chars: int) -> None:
+            nonlocal cycle_wake_proprioception_silenced
+            cycle_wake_proprioception_silenced = True
+
         def _make_traveler_executor() -> ExecutorHarness:
             return build_executor_harness(
                 paths=self.paths,
@@ -5102,11 +5265,17 @@ class TravelerRunner:
                 cycle_fetch_quota=cycle_fetch_quota,
                 waystation_client=getattr(self.executor_adapter, "waystation_client", None)
                 or getattr(self.primary_adapter, "waystation_client", None),
+                epistemic_profile=self.config.epistemic_profile,
+                style_override_getter=lambda: cycle_executor_style_override,
+                on_scratchpad_update=_on_traveler_scratchpad_updated,
                 clock=self._now,
             )
 
         if self._injected_executor_harness is not None:
             self._injected_executor_harness.bind_cycle_fetch_quota(cycle_fetch_quota)
+            if use_workspace_tree_cycle and isinstance(self._injected_executor_harness, BuiltinExecutorHarness):
+                self._injected_executor_harness._style_override_getter = lambda: cycle_executor_style_override
+                self._injected_executor_harness._on_scratchpad_update = _on_traveler_scratchpad_updated
         executor: ExecutorHarness = (
             self._injected_executor_harness
             if self._injected_executor_harness is not None
@@ -5149,6 +5318,84 @@ class TravelerRunner:
             else self.config.primary_model.max_output_tokens
         )
 
+        async def _maybe_run_traveler_mid_wake_pulse(*, active_ws_for_pulse: Any, did_dispatch: bool) -> None:
+            nonlocal llm_calls, mid_wake_pulses_used, last_mid_wake_pulse_turn
+            nonlocal cycle_executor_style_override, mid_wake_override_proprioception, pending_trusted_envelope
+            if not self.config.governor_enabled:
+                return
+            if mid_wake_pulses_used >= self.config.max_mid_wake_governor_pulses:
+                return
+            if (wake_turns - last_mid_wake_pulse_turn) < self.config.mid_wake_governor_min_step_gap:
+                return
+            drift_sig = detect_persona_ooc_or_agent_drift(
+                recent_avatar_turns,
+                self.config.epistemic_profile,
+                dispatches_in_cycle=(executor_dispatches if did_dispatch else 0),
+                routine_cadence_dispatches=self.config.mid_wake_governor_routine_cadence_dispatches,
+            )
+            if not drift_sig.triggered:
+                return
+            can_pulse_llm = (
+                self.governor_adapter.spec.provider.strip().lower() == "pi_rpc"
+                or self.ledger.preview_balance(self._now()) > (self.charter.homing_reserve_floor_usd + 0.02)
+            )
+            pulse_out = await self.governor.run_mid_wake_homeostasis_pulse(
+                recent_user_turns=recent_avatar_turns,
+                epistemic_profile=self.config.epistemic_profile,
+                prototype_id=str(self.charter.persona_prototype_id or "").strip().upper(),
+                drift_signal=drift_sig,
+                gate_network=gate_net,
+                active_workspace=active_ws_for_pulse,
+                passive_feed_pool=live_feed_pool,
+                rng=self.rng,
+                allow_llm=can_pulse_llm,
+            )
+            if pulse_out.used_llm and pulse_out.usage.total_tokens > 0:
+                llm_calls += 1
+                p_cost = compute_usage_cost_usd(self.governor_adapter.spec, pulse_out.usage)
+                self.ledger.settle(
+                    now=self._now(),
+                    real_api_cost_usd=p_cost,
+                    prompt_tokens=pulse_out.usage.prompt_tokens,
+                    completion_tokens=pulse_out.usage.completion_tokens,
+                    model=pulse_out.model or self.governor_adapter.spec.model,
+                    cycle_id=cycle_id,
+                )
+            mid_wake_pulses_used += 1
+            last_mid_wake_pulse_turn = wake_turns
+            if pulse_out.executor_style_override:
+                cycle_executor_style_override = pulse_out.executor_style_override
+            if pulse_out.proprioception.is_visible:
+                mid_wake_override_proprioception = pulse_out.proprioception
+            if pulse_out.peripheral_cues_xml:
+                pending_trusted_envelope = (
+                    f"{pending_trusted_envelope}\n\n{pulse_out.peripheral_cues_xml}"
+                    if pending_trusted_envelope
+                    else pulse_out.peripheral_cues_xml
+                )
+            self._append_cycle_log(
+                cycle_log_path,
+                "mid_wake_homeostasis_pulse",
+                {
+                    "turn": wake_turns,
+                    "pulse_index": mid_wake_pulses_used,
+                    "trigger_reason": pulse_out.trigger_reason,
+                    "matched_markers": list(drift_sig.matched_markers),
+                    "used_llm": pulse_out.used_llm,
+                    "shifted_drives": {k: round(v, 6) for k, v in pulse_out.shifted_drives.items()},
+                    "distraction_cue": pulse_out.distraction_cue,
+                    "proprioception_note": pulse_out.proprioception.note,
+                },
+            )
+            self._emit_verbose(
+                "MID-WAKE-GOVERNOR",
+                (
+                    f"turn={wake_turns} pulse={mid_wake_pulses_used}/{self.config.max_mid_wake_governor_pulses} "
+                    f"reason={pulse_out.trigger_reason} markers={list(drift_sig.matched_markers)} "
+                    f"used_llm={pulse_out.used_llm} note={pulse_out.proprioception.note!r}"
+                ),
+            )
+
         try:
             while workspace.mode == "WAKE":
                 if wake_turns >= self.config.max_wake_turns:
@@ -5178,6 +5425,8 @@ class TravelerRunner:
                         outbound_mails_sent=workspace.mails_sent_in_cycle,
                         outbound_mails_limit=max_outbound_mails,
                     ),
+                    autonomic_proprioception_override=mid_wake_override_proprioception,
+                    silence_wake_proprioception=cycle_wake_proprioception_silenced,
                 )
 
                 turn_envelopes: list[str] = []
@@ -5195,6 +5444,7 @@ class TravelerRunner:
                         self.vault_reader,
                         referenced_ids=workspace.referenced_vault_ids,
                         rng=self.rng,
+                        epistemic_profile=self.config.epistemic_profile,
                     )
                     if cues_xml:
                         turn_envelopes.append(cues_xml)
@@ -5408,6 +5658,8 @@ class TravelerRunner:
                                 "pi_theta": pi_log,
                                 "semantic_probs": sem_log,
                                 "posterior_probs": post_log,
+                                "sovereign_exit_triggered": bool(tree_out.sovereign_exit_triggered),
+                                "inline_phase_exit": tree_out.inline_phase_exit,
                                 "shared_prefix_byte_len": tree_out.shared_prefix_byte_len,
                                 "llm_calls_made": tree_out.llm_calls_made,
                             },
@@ -5509,7 +5761,193 @@ class TravelerRunner:
                                 )
                                 break
 
+                        if tree_out.inline_phase_exit == "LINGER":
+                            linger_ws = (
+                                live_workspace_registry.get(tree_out.selected_handle)
+                                or live_workspace_registry.active_workspaces()[0]
+                            )
+                            consecutive_idle_wake_ticks = 0
+                            requested_s = max(180, min(1200, int(tree_out.inline_linger_seconds or 300)))
+                            linger_utt = tree_out.utterance.strip() or f"[桌边歇脚 {int(round(requested_s / 60.0))} 分钟]"
+                            if lingers_used_in_cycle >= self.config.max_lingers_per_cycle:
+                                cap_reply = (
+                                    f"[桌边小憩提示: 本周期已歇脚 {lingers_used_in_cycle}/{self.config.max_lingers_per_cycle} 次，"
+                                    "今日歇脚次数已满（0 Token 消耗）；可继续手头兴致或直接选择 SLEEP 合眼休息。]"
+                                )
+                                linger_ws.consecutive_empty_or_error_turns += 1
+                                linger_ws.append_exchange(
+                                    avatar_utterance=linger_utt,
+                                    assistant_reply=cap_reply,
+                                    max_turns=self.config.max_turns_per_workspace_context,
+                                    cycle_id=cycle_id,
+                                    receipt_line="桌边小憩次数已满（未再等待）",
+                                )
+                                _append_traveler_day_trace(linger_ws.handle, linger_ws.title, "桌边小憩次数已满，未再等待")
+                                continue
+
+                            lingers_used_in_cycle += 1
+                            rem_s = float(requested_s)
+                            elapsed_linger_s = 0.0
+                            early_wake_reason = ""
+                            arrived_mail_preview = ""
+                            linger_envelopes: list[str] = []
+                            while rem_s > 0.0:
+                                step_s = min(60.0, rem_s)
+                                await self._advance_or_wait_linger_slice(step_s)
+                                elapsed_linger_s += step_s
+                                rem_s -= step_s
+
+                                if state.beacon_sources:
+                                    try:
+                                        b_linger = await self.beacon_poller.poll(
+                                            state.beacon_sources,
+                                            last_beacon_seq=state.last_beacon_seq,
+                                        )
+                                    except Exception:
+                                        b_linger = None
+                                    if b_linger is not None and b_linger.accepted is not None:
+                                        acc_b = b_linger.accepted
+                                        state.last_beacon_seq = acc_b.beacon.seq
+                                        state.last_beacon_signal = acc_b.beacon.signal
+                                        if acc_b.beacon.home_email:
+                                            state.parent_contact_email = acc_b.beacon.home_email
+                                        if acc_b.beacon.dropoff_url:
+                                            state.dropoff_url = acc_b.beacon.dropoff_url
+                                        linger_envelopes.append(acc_b.trusted_xml)
+                                        if acc_b.beacon.signal == "RECALL_HOME":
+                                            homing_reason = "recall_home_beacon"
+                                            workspace.mode = "HOMING"
+                                            early_wake_reason = "recall_home_beacon"
+                                            break
+                                        if acc_b.beacon.signal == "TORPOR":
+                                            workspace.requested_torpor_reason = f"homing_beacon:seq-{state.last_beacon_seq}"
+                                            workspace.mode = "TORPOR"
+                                            early_wake_reason = "torpor_beacon"
+                                            break
+
+                                try:
+                                    raw_new_mail = await self.mail_driver.fetch_unread()
+                                except Exception:
+                                    raw_new_mail = []
+                                if raw_new_mail:
+                                    linger_batch = process_inbound_emails(
+                                        raw_new_mail,
+                                        pk_home=self.charter.pk_home,
+                                        last_directive_seq=state.last_directive_seq,
+                                    )
+                                    state.last_directive_seq = linger_batch.new_last_directive_seq
+                                    for d_env in linger_batch.verified_directives:
+                                        d_obj = d_env.directive
+                                        if d_obj.action == "rotate_parent_email" and d_obj.new_email:
+                                            state.parent_contact_email = d_obj.new_email
+                                        elif d_obj.action == "update_beacon_urls" and d_obj.beacon_urls:
+                                            state.beacon_sources = list(d_obj.beacon_urls)
+                                        elif d_obj.action == "update_dropoff_url" and d_obj.dropoff_url:
+                                            state.dropoff_url = d_obj.dropoff_url
+                                        elif d_obj.action == "recall_home":
+                                            homing_reason = "recall_home_directive"
+                                            workspace.mode = "HOMING"
+                                            early_wake_reason = "recall_home_directive"
+                                        elif d_obj.action == "enter_torpor":
+                                            workspace.requested_torpor_reason = f"home_directive:seq-{state.last_directive_seq}"
+                                            workspace.mode = "TORPOR"
+                                            early_wake_reason = "torpor_directive"
+                                        linger_envelopes.append(d_env.trusted_xml)
+                                    if linger_batch.sanitized_letters:
+                                        inbound_letters.extend(linger_batch.sanitized_letters)
+                                        first_ltr = linger_batch.sanitized_letters[0]
+                                        arrived_mail_preview = (
+                                            f" 刚收到新来信《{first_ltr.subject}》（From: {first_ltr.from_addr}）："
+                                            f"{first_ltr.sanitized_body[:500]}"
+                                        )
+                                        linger_envelopes.append(
+                                            f"[信箱新信提醒（小憩期间送达）]{arrived_mail_preview}"
+                                        )
+                                        if not early_wake_reason:
+                                            early_wake_reason = f"inbound_mail({len(linger_batch.sanitized_letters)})"
+                                    if early_wake_reason or linger_envelopes:
+                                        if not early_wake_reason:
+                                            early_wake_reason = "home_directive"
+                                        break
+
+                            if linger_envelopes:
+                                joined_l_env = "\n\n".join(linger_envelopes)
+                                pending_trusted_envelope = (
+                                    f"{pending_trusted_envelope}\n\n{joined_l_env}"
+                                    if pending_trusted_envelope
+                                    else joined_l_env
+                                )
+
+                            now_after_linger_iso = format_utc_iso(self._now())
+                            if early_wake_reason:
+                                linger_reply = (
+                                    f"[桌边小憩 {int(round(elapsed_linger_s))} 秒后提前醒神"
+                                    f"（原因: {early_wake_reason}，当前时间 {now_after_linger_iso}，"
+                                    f"本轮已歇 {lingers_used_in_cycle}/{self.config.max_lingers_per_cycle} 次，"
+                                    f"0 Token 消耗）。{arrived_mail_preview}]"
+                                )
+                                trace_linger = f"桌边小憩 {int(round(elapsed_linger_s))}s 后提前醒神（{early_wake_reason}）"
+                            else:
+                                linger_mins = max(1, int(round(elapsed_linger_s / 60.0)))
+                                linger_reply = (
+                                    f"[已在桌边安静歇脚 {linger_mins} 分钟（{int(round(elapsed_linger_s))}s），"
+                                    f"当前时间 {now_after_linger_iso}（本轮已歇 {lingers_used_in_cycle}/{self.config.max_lingers_per_cycle} 次，"
+                                    "0 Token 消耗）。]"
+                                )
+                                trace_linger = f"桌边安静歇脚 {linger_mins} 分钟（0 Token）"
+
+                            linger_ws.last_yield_score = 0.72
+                            linger_ws.consecutive_empty_or_error_turns = 0
+                            linger_ws.append_exchange(
+                                avatar_utterance=linger_utt,
+                                assistant_reply=linger_reply,
+                                max_turns=self.config.max_turns_per_workspace_context,
+                                cycle_id=cycle_id,
+                                receipt_line=trace_linger,
+                            )
+                            workspace.record_action(
+                                f"workspace_linger[{linger_ws.handle}](requested_s={requested_s}, "
+                                f"elapsed_s={int(round(elapsed_linger_s))}, early_wake={early_wake_reason or 'none'})"
+                            )
+                            _append_traveler_day_trace(linger_ws.handle, linger_ws.title, trace_linger)
+                            self._append_cycle_log(
+                                cycle_log_path,
+                                "workspace_linger",
+                                {
+                                    "turn": wake_turns,
+                                    "workspace": linger_ws.handle,
+                                    "requested_s": requested_s,
+                                    "elapsed_s": int(round(elapsed_linger_s)),
+                                    "early_wake_reason": early_wake_reason or None,
+                                    "now_utc": now_after_linger_iso,
+                                    "lingers_used_in_cycle": lingers_used_in_cycle,
+                                },
+                            )
+                            self._emit_verbose(
+                                "WORKSPACE-LINGER",
+                                (
+                                    f"turn={wake_turns} workspace={linger_ws.handle} requested={requested_s}s "
+                                    f"elapsed={int(round(elapsed_linger_s))}s early_wake={early_wake_reason or 'none'} "
+                                    f"now={now_after_linger_iso}"
+                                ),
+                            )
+                            gate_net.record_step_outcome(
+                                StepDriveOutcome(
+                                    activity="leisure",
+                                    yield_score=0.72,
+                                    satisfied_closure=True,
+                                    cognitive_fatigue=sensors["cognitive_fatigue"],
+                                    sensory_quota_ratio=cycle_fetch_quota.remaining / float(max(1, cycle_fetch_quota.limit)),
+                                ),
+                                prev_sensors=sensors,
+                            )
+                            if workspace.mode != "WAKE":
+                                break
+                            continue
+
                         if tree_out.inline_phase_exit == "CLOSE":
+                            cycle_wake_proprioception_silenced = True
+                            mid_wake_override_proprioception = None
                             close_ws = (
                                 live_workspace_registry.get(tree_out.selected_handle)
                                 or live_workspace_registry.active_workspaces()[0]
@@ -5746,6 +6184,7 @@ class TravelerRunner:
                                 {"mode": workspace.mode, "workspace": active_ws.handle, "tool": "send_traveler_mail", "ok": m_res.ok},
                             )
                             if m_res.ok:
+                                cycle_wake_proprioception_silenced = True
                                 mail_trace_tail = (
                                     "信箱进入单周期冷却"
                                     if workspace.mails_sent_in_cycle >= max_outbound_mails
@@ -5819,6 +6258,8 @@ class TravelerRunner:
                             active_wake_exertion_tokens += 40
                             uncompacted_tokens = max(latest_branch_net_tokens, active_wake_exertion_tokens)
                             peak_uncompacted_tokens = max(peak_uncompacted_tokens, uncompacted_tokens)
+                            recent_avatar_turns.append(utt)
+                            await _maybe_run_traveler_mid_wake_pulse(active_ws_for_pulse=active_ws, did_dispatch=False)
                             continue
 
                         if executor_dispatches >= self.config.executor_max_dispatches_per_cycle:
@@ -6224,6 +6665,10 @@ class TravelerRunner:
                             ),
                             prev_sensors=sensors,
                         )
+                        if mail_sent_in_exec or any(t in ("update_scratchpad", "send_home_mail") for t in exec_res.tools_used):
+                            cycle_wake_proprioception_silenced = True
+                        recent_avatar_turns.append(utt)
+                        await _maybe_run_traveler_mid_wake_pulse(active_ws_for_pulse=active_ws, did_dispatch=True)
                         continue
 
                 if use_native:
@@ -7011,6 +7456,16 @@ class TravelerRunner:
                 f"\n本轮清醒期随手札记（共 {len(workspace.cycle_notes)} 条）：\n"
                 f"{rendered_notes}"
             )
+        scratchpad_block = ""
+        if self.paths.scratchpad_md.is_file():
+            raw_scratchpad = self.paths.scratchpad_md.read_text(encoding="utf-8")
+            if raw_scratchpad.strip():
+                scratchpad_block = (
+                    f"\n--- 本轮跨窗草稿板 SCRATCHPAD.md（只读参考，{len(raw_scratchpad)} / {self.config.max_scratchpad_chars} 字符；"
+                    "入睡提交后默认自动清空归零） ---\n"
+                    f"{sanitize_untrusted_text(raw_scratchpad)[: self.config.max_scratchpad_chars]}"
+                )
+        combined_notes_and_scratchpad = f"{notes_block}{scratchpad_block}"
 
         if workspace.mode == "HOMING" or homing_reason is not None:
             ws_sweep_homing = live_workspace_registry.sweep_idle_and_prune_tombstones(
@@ -7046,7 +7501,7 @@ class TravelerRunner:
                 uncompacted_tokens=uncompacted_tokens,
                 llm_calls=llm_calls,
                 wake_ws_digest_block=wake_ws_digest_block,
-                notes_block=notes_block,
+                notes_block=combined_notes_and_scratchpad,
                 wake_metrics=wake_endurance_metrics,
             )
 
@@ -7095,7 +7550,7 @@ class TravelerRunner:
             f"（`duration_s` 范围 [{self.config.min_sleep_duration_s}..{self.config.max_sleep_duration_s}]）。"
             f"{compaction_hint}"
             f"{wake_ws_digest_block}"
-            f"{notes_block}"
+            f"{combined_notes_and_scratchpad}"
         )
         if not history or history[-1].role in ("assistant", "tool"):
             uncompacted_tokens += _estimate_text_tokens(sleep_intro)
@@ -7487,8 +7942,9 @@ class TravelerRunner:
                 ),
                 frontier_active_item_count=count_frontier_seed_items(cur_front_txt),
             )
-            can_gov_llm = self.ledger.preview_balance(self._now()) > (
-                self.charter.homing_reserve_floor_usd + 0.03
+            can_gov_llm = (
+                self.governor_adapter.spec.provider.strip().lower() == "pi_rpc"
+                or self.ledger.preview_balance(self._now()) > (self.charter.homing_reserve_floor_usd + 0.03)
             )
             gov_out = await self.governor.run_post_sleep_homeostasis(
                 theta=state.neuromod_params,
@@ -7590,6 +8046,9 @@ class TravelerRunner:
                 **wake_endurance_metrics,
             },
         )
+
+        if resting_mode == "SLEEP" and bool(getattr(final_prop, "clear_scratchpad", True)) and self.paths.scratchpad_md.exists():
+            self.paths.scratchpad_md.unlink(missing_ok=True)
 
         flags_str = ",".join(mirror_res.flags) if mirror_res.flags else "none"
         git_msg = (
@@ -8075,6 +8534,9 @@ class TravelerRunner:
                 **(wake_metrics or {}),
             },
         )
+
+        if self.paths.scratchpad_md.exists():
+            self.paths.scratchpad_md.unlink(missing_ok=True)
 
         flags_str = ",".join(mirror_res.flags) if mirror_res.flags else "none"
         final_commit_msg = (

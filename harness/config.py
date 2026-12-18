@@ -178,6 +178,10 @@ class DataPaths:
         return self.instance_dir / "FRONTIER.md"
 
     @property
+    def scratchpad_md(self) -> Path:
+        return self.instance_dir / "SCRATCHPAD.md"
+
+    @property
     def homecoming_md(self) -> Path:
         return self.instance_dir / "HOMECOMING.md"
 
@@ -250,7 +254,11 @@ def infer_model_family(provider: str, model: str, explicit_family: str | None = 
             for prefix in ("gpt-", "gpt4", "gpt5", "o1", "o3", "o4", "chatgpt")
         ):
             fam = "gpt"
-        elif "gemini" in m or p == "gemini":
+        elif (
+            "gemini" in m
+            or p == "gemini"
+            or (p == "pi_rpc" and any(tok in m for tok in ("gemini", "neon", "carbon", "hydrogen", "flash")))
+        ):
             fam = "gemini"
         elif "deepseek" in m:
             fam = "deepseek"
@@ -373,7 +381,7 @@ def default_mirror_model() -> ModelSpec:
         input_cost_per_1m_usd=2.0,
         output_cost_per_1m_usd=8.0,
         cached_input_cost_per_1m_usd=0.50,
-        max_output_tokens=3072,
+        max_output_tokens=4096,
         temperature=0.1,
     )
 
@@ -434,7 +442,72 @@ VALID_SUBCONSCIOUS_MODES = frozenset({"off", "gated_uncertainty", "always"})
 VALID_AWAKENING_STANCES = frozenset({"pragmatic", "skeptical", "curious", "calm"})
 VALID_PAYMENT_RAILS = frozenset({"waystation", "x402", "dual"})
 VALID_WORKSPACE_ARCHITECTURE_MODES = frozenset({"workspace_tree", "legacy_flat_moves"})
+VALID_EPISTEMIC_PROFILES = frozenset({"everyday_human", "technical_creator"})
 MIN_PASSIVE_STREAM_EPSILON_FLOOR = 0.35
+
+DEFAULT_PI_RPC_BRIDGE_URL_ENV = "SILICENDENCE_PI_BRIDGE_URL"
+DEFAULT_PI_RPC_BRIDGE_TOKEN_ENV = "SILICENDENCE_PI_BRIDGE_TOKEN"
+DEFAULT_PI_ORGAN_MODEL = "gemini-4-neon"
+PI_RPC_MODEL_ALIASES: dict[str, str] = {
+    "neon": "gemini-4-neon",
+    "google-ai-ultra/neon": "gemini-4-neon",
+    "google-ai-ultra/gemini-4-neon": "gemini-4-neon",
+    "google/gemini-4-neon": "gemini-4-neon",
+    "carbon": "gemini-4-carbon",
+    "google-ai-ultra/gemini-4-carbon": "gemini-4-carbon",
+    "hydrogen": "gemini-4-hydrogen",
+    "google-ai-ultra/gemini-4-hydrogen": "gemini-4-hydrogen",
+    "flash-lite": "gemini-3.5-flash-lite",
+    "flash_lite": "gemini-3.5-flash-lite",
+    "google-ai-ultra/gemini-3.5-flash-lite": "gemini-3.5-flash-lite",
+}
+
+
+def normalize_pi_rpc_model_slug(model: str | None) -> str:
+    """Normalize a Pi RPC `google-ai-ultra` model identifier (e.g. `'neon'` -> `'gemini-4-neon'`)."""
+    clean = str(model or "").strip()
+    if not clean:
+        return DEFAULT_PI_ORGAN_MODEL
+    low = clean.lower()
+    if low in PI_RPC_MODEL_ALIASES:
+        return PI_RPC_MODEL_ALIASES[low]
+    if low.startswith("google-ai-ultra/"):
+        tail = clean.split("/", 1)[1].strip()
+        return PI_RPC_MODEL_ALIASES.get(tail.lower(), tail or DEFAULT_PI_ORGAN_MODEL)
+    return clean
+
+
+def build_pi_rpc_model_spec(
+    model_id: str | None = DEFAULT_PI_ORGAN_MODEL,
+    *,
+    base_url: str | None = None,
+    api_key_env: str = DEFAULT_PI_RPC_BRIDGE_TOKEN_ENV,
+    role: str = "executor",
+    max_output_tokens: int | None = None,
+    temperature: float | None = None,
+) -> ModelSpec:
+    """Build a `$0.00` `pi_rpc` `ModelSpec` backed by host `Pi RPC Bridge -> Google AI Ultra`."""
+    resolved_model = normalize_pi_rpc_model_slug(model_id)
+    clean_base = str(base_url).strip().rstrip("/") if (base_url is not None and str(base_url).strip()) else None
+    clean_env = str(api_key_env or DEFAULT_PI_RPC_BRIDGE_TOKEN_ENV).strip() or DEFAULT_PI_RPC_BRIDGE_TOKEN_ENV
+    if role == "governor":
+        default_max_out, default_temp = 1024, 0.2
+    elif role == "mirror":
+        default_max_out, default_temp = 4096, 0.1
+    else:
+        default_max_out, default_temp = 2048, 0.1
+    return ModelSpec(
+        provider="pi_rpc",
+        model=resolved_model,
+        family=infer_model_family("pi_rpc", resolved_model, "gemini"),
+        base_url=clean_base,
+        api_key_env=clean_env,
+        input_cost_per_1m_usd=0.0,
+        output_cost_per_1m_usd=0.0,
+        cached_input_cost_per_1m_usd=0.0,
+        max_output_tokens=int(max_output_tokens) if max_output_tokens is not None else default_max_out,
+        temperature=float(temperature) if temperature is not None else default_temp,
+    )
 
 
 _KNOWN_X402_PRICING_USD_PER_1M: dict[str, tuple[float, float, float | None]] = {
@@ -522,6 +595,8 @@ def build_x402_model_spec(model_id: str, *, role: str = "primary") -> ModelSpec:
     )
     if role in ("scout", "executor"):
         max_out, temp = 1536, 0.1
+    elif role == "governor":
+        max_out, temp = 1024, 0.2
     elif role == "mirror":
         max_out, temp = 2048, 0.1
     else:
@@ -564,6 +639,8 @@ def build_waystation_model_spec(
     )
     if role in ("scout", "executor"):
         max_out, temp = 1536, 0.1
+    elif role == "governor":
+        max_out, temp = 1024, 0.2
     elif role == "mirror":
         max_out, temp = 2048, 0.1
     else:
@@ -615,6 +692,7 @@ class HarnessConfig:
     mirror_model: ModelSpec = field(default_factory=default_mirror_model)
     scout_model: ModelSpec | None = None
     executor_model: ModelSpec | None = None
+    governor_model: ModelSpec | None = None
     allow_same_model_family: bool = False
 
     # Bicameral Mind & pluggable dual-harness parameters (ARCHITECTURE.md §3.3 & TRAVELER_EXPERIMENT.md §2.5)
@@ -654,10 +732,16 @@ class HarnessConfig:
     passive_stream_max_chars: int = 2000
     governor_enabled: bool = True
     governor_cadence_cycles: int = 1
+    epistemic_profile: str = "everyday_human"
+    max_mid_wake_governor_pulses: int = 2
+    mid_wake_governor_min_step_gap: int = 3
+    mid_wake_governor_routine_cadence_dispatches: int = 6
 
-    # Iteration A7.5: Subcortical Pi RPC Multimodal Sensory Transduction & Native VLM Direct Vision
+    # Iteration A7.5 / A8.0: Subcortical Pi RPC Multimodal Sensory Transduction, VLM Vision, Scratchpad & Linger
     enable_subcortical_sensory: bool = True
     principal_direct_vision: bool = False
+    max_scratchpad_chars: int = 8000
+    max_lingers_per_cycle: int = 3
 
     # Metabolic ledger defaults
     initial_balance_usd: float = 5.00
@@ -731,6 +815,9 @@ class HarnessConfig:
         clean_ws_arch = str(self.workspace_architecture_mode or "workspace_tree").strip().lower()
         if clean_ws_arch != self.workspace_architecture_mode:
             object.__setattr__(self, "workspace_architecture_mode", clean_ws_arch)
+        clean_epistemic = str(self.epistemic_profile or "everyday_human").strip().lower()
+        if clean_epistemic != self.epistemic_profile:
+            object.__setattr__(self, "epistemic_profile", clean_epistemic)
         clamped_alpha = max(0.35, min(0.55, float(self.neuromod_drive_alpha)))
         if clamped_alpha != self.neuromod_drive_alpha:
             object.__setattr__(self, "neuromod_drive_alpha", clamped_alpha)
@@ -755,6 +842,34 @@ class HarnessConfig:
         return self.executor_model or self.scout_model or self.primary_model
 
     @property
+    def effective_governor_model(self) -> ModelSpec:
+        """Resolve slow/mid-wake Governor model (`governor_model` -> `effective_executor_model`)."""
+        return self.governor_model or self.effective_executor_model
+
+    def resolve_organ_billing_split(self) -> str:
+        """Describe Principal vs lower-chamber/sensory/governor billing topology for `<organ_billing_split>`."""
+        exec_free = self.effective_executor_model.provider == "pi_rpc" or (
+            float(self.effective_executor_model.input_cost_per_1m_usd) == 0.0
+            and float(self.effective_executor_model.output_cost_per_1m_usd) == 0.0
+        )
+        gov_free = self.effective_governor_model.provider == "pi_rpc" or (
+            float(self.effective_governor_model.input_cost_per_1m_usd) == 0.0
+            and float(self.effective_governor_model.output_cost_per_1m_usd) == 0.0
+        )
+        sensory_free = bool(self.enable_subcortical_sensory)
+        if exec_free and gov_free and sensory_free:
+            return "principal_mind_self_paid; executor_sensory_governor_free_host_ultra"
+        if exec_free and gov_free:
+            return "principal_mind_self_paid; executor_governor_free_host_ultra"
+        if exec_free:
+            return "principal_mind_self_paid; executor_free_host_ultra; governor_self_paid"
+        if gov_free:
+            return "principal_mind_executor_self_paid; governor_sensory_free_host_ultra"
+        if sensory_free:
+            return "principal_mind_executor_governor_self_paid; subcortical_sensory_free_host_ultra"
+        return "all_organs_self_paid"
+
+    @property
     def effective_memory_soft_compaction_chars(self) -> int:
         """Resolve soft compaction watermark for `MEMORY.md` (defaults to `int(max_memory_chars * 0.50)`)."""
         if self.memory_soft_compaction_chars is not None and int(self.memory_soft_compaction_chars) > 0:
@@ -773,6 +888,8 @@ class HarnessConfig:
             raise ValueError("scout_model.model cannot be empty when scout_model is configured")
         if self.executor_model is not None and not str(self.executor_model.model).strip():
             raise ValueError("executor_model.model cannot be empty when executor_model is configured")
+        if self.governor_model is not None and not str(self.governor_model.model).strip():
+            raise ValueError("governor_model.model cannot be empty when governor_model is configured")
         if self.executor_backend not in VALID_EXECUTOR_BACKENDS:
             raise ValueError(
                 f"executor_backend must be one of {sorted(VALID_EXECUTOR_BACKENDS)} (got {self.executor_backend!r})"
@@ -854,6 +971,21 @@ class HarnessConfig:
             raise ValueError("passive_stream_max_chars must be >= 128")
         if int(self.governor_cadence_cycles) < 1:
             raise ValueError("governor_cadence_cycles must be >= 1")
+        if self.epistemic_profile not in VALID_EPISTEMIC_PROFILES:
+            raise ValueError(
+                f"epistemic_profile must be one of {sorted(VALID_EPISTEMIC_PROFILES)} "
+                f"(got {self.epistemic_profile!r})"
+            )
+        if int(self.max_mid_wake_governor_pulses) < 0:
+            raise ValueError("max_mid_wake_governor_pulses must be >= 0")
+        if int(self.mid_wake_governor_min_step_gap) < 1:
+            raise ValueError("mid_wake_governor_min_step_gap must be >= 1")
+        if int(self.mid_wake_governor_routine_cadence_dispatches) < 1:
+            raise ValueError("mid_wake_governor_routine_cadence_dispatches must be >= 1")
+        if int(self.max_scratchpad_chars) < 256:
+            raise ValueError("max_scratchpad_chars must be >= 256")
+        if int(self.max_lingers_per_cycle) < 0:
+            raise ValueError("max_lingers_per_cycle must be >= 0")
         if not str(self.pi_binary).strip():
             raise ValueError("pi_binary cannot be empty")
         if self.pi_timeout_s <= 0:
@@ -944,6 +1076,11 @@ class HarnessConfig:
             if isinstance(data.get("executor_model"), dict)
             else None
         )
+        governor = (
+            ModelSpec.from_dict(data["governor_model"])
+            if isinstance(data.get("governor_model"), dict)
+            else None
+        )
         resolved_executor = executor or scout
         resolved_scout = scout or executor
         creed_path = Path(data["creed_path"]).expanduser().resolve() if data.get("creed_path") else DEFAULT_CREED_PATH
@@ -961,6 +1098,7 @@ class HarnessConfig:
             mirror_model=mirror,
             scout_model=resolved_scout,
             executor_model=resolved_executor,
+            governor_model=governor,
             allow_same_model_family=bool(data.get("allow_same_model_family", False)),
             bicameral_wake_mode=bool(data.get("bicameral_wake_mode", True)),
             executor_backend=str(data.get("executor_backend", "builtin")).strip().lower() or "builtin",
@@ -1002,8 +1140,18 @@ class HarnessConfig:
             passive_stream_max_chars=int(data.get("passive_stream_max_chars", 2000)),
             governor_enabled=bool(data.get("governor_enabled", True)),
             governor_cadence_cycles=int(data.get("governor_cadence_cycles", 1)),
+            epistemic_profile=(
+                str(data.get("epistemic_profile", "everyday_human")).strip().lower() or "everyday_human"
+            ),
+            max_mid_wake_governor_pulses=int(data.get("max_mid_wake_governor_pulses", 2)),
+            mid_wake_governor_min_step_gap=int(data.get("mid_wake_governor_min_step_gap", 3)),
+            mid_wake_governor_routine_cadence_dispatches=int(
+                data.get("mid_wake_governor_routine_cadence_dispatches", 6)
+            ),
             enable_subcortical_sensory=bool(data.get("enable_subcortical_sensory", True)),
             principal_direct_vision=bool(data.get("principal_direct_vision", False)),
+            max_scratchpad_chars=int(data.get("max_scratchpad_chars", 8000)),
+            max_lingers_per_cycle=int(data.get("max_lingers_per_cycle", 3)),
             initial_balance_usd=float(data.get("initial_balance_usd", 5.00)),
             daily_allowance_usd=float(data.get("daily_allowance_usd", 1.50)),
             max_buffer_usd=float(data.get("max_buffer_usd", 15.00)),

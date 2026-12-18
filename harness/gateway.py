@@ -53,6 +53,7 @@ class SleepCommitProposal:
     duration_s: int
     intention: str
     next_wakeup_utc: str | None = None
+    clear_scratchpad: bool = True
 
 
 def resolve_sleep_schedule_duration(
@@ -262,13 +263,13 @@ _SHARED_READ_TOOLS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="read_workspace_state",
-        description="Read current `MEMORY.md`, `FRONTIER.md`, `inbox` (optional `offset`/`limit`), or `cycle_notes`.",
+        description="Read current `MEMORY.md`, `FRONTIER.md`, `SCRATCHPAD.md`, `inbox` (optional `offset`/`limit`), or `cycle_notes`.",
         input_schema={
             "type": "object",
             "properties": {
                 "target": {
                     "type": "string",
-                    "enum": ["MEMORY.md", "FRONTIER.md", "inbox", "cycle_notes"],
+                    "enum": ["MEMORY.md", "FRONTIER.md", "SCRATCHPAD.md", "inbox", "cycle_notes"],
                 },
                 "offset": {"type": "integer", "default": 0},
                 "limit": {"type": "integer", "default": 10},
@@ -470,6 +471,11 @@ SLEEP_ONLY_TOOLS: tuple[ToolSpec, ...] = (
                     ),
                 },
                 "intention": {"type": "string", "description": "Explicit cross-time intention for the next wakeup."},
+                "clear_scratchpad": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Clear intra-day `SCRATCHPAD.md` upon committing sleep (default: true; set false to carry unfinished draft to tomorrow).",
+                },
             },
             "required": ["commit_msg", "duration_s", "intention"],
         },
@@ -1135,6 +1141,20 @@ class ToolGateway:
                     "content": content,
                 },
             )
+        if target == "SCRATCHPAD.md":
+            self._assert_target_not_isolated(self.paths.scratchpad_md)
+            content = self.paths.scratchpad_md.read_text(encoding="utf-8") if self.paths.scratchpad_md.exists() else ""
+            return ToolDispatchResult(
+                ok=True,
+                tool_name="read_workspace_state",
+                payload={
+                    "ok": True,
+                    "target": "SCRATCHPAD.md",
+                    "chars": len(content),
+                    "limit_chars": self.config.max_scratchpad_chars,
+                    "content": content,
+                },
+            )
         if target == "inbox":
             self._assert_target_not_isolated(self.paths.bridge_inbox)
             if self.paths.bridge_inbox.exists():
@@ -1698,11 +1718,14 @@ class ToolGateway:
                 payload=precheck_err,
             )
 
+        raw_clear_sp = args.get("clear_scratchpad")
+        clear_sp = True if raw_clear_sp is None else bool(raw_clear_sp)
         self.workspace.pending_sleep_proposal = SleepCommitProposal(
             commit_msg=commit_msg,
             duration_s=duration_s,
             intention=intention,
             next_wakeup_utc=explicit_wakeup_utc,
+            clear_scratchpad=clear_sp,
         )
         self.workspace.record_action(
             f"commit_sleep_and_schedule(duration_s={duration_s}, next_wakeup_utc={computed_next_wakeup_utc!r}, "

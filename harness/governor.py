@@ -15,13 +15,14 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import json
+import random
 import re
 from typing import Any
 from urllib.parse import quote_plus
 
 from harness.ambient import PassiveFeedPool, create_default_passive_feed_pool
 from harness.config import HarnessConfig, MIN_PASSIVE_STREAM_EPSILON_FLOOR
-from harness.context import TurnMessage
+from harness.context import ContextAssembler, TurnMessage
 from harness.external import ExternalFetchError, ExternalTextFetcher
 from harness.llm import (
     LLMAdapter,
@@ -31,6 +32,7 @@ from harness.llm import (
     resolve_reflective_reasoning_effort,
 )
 from harness.neuromodulation import (
+    NeuromodulatoryGateNetwork,
     NeuromodulatoryParams,
     apply_bounded_theta_delta,
     clamp_drive_affinity,
@@ -43,7 +45,7 @@ from harness.somatic import (
     AutonomicProprioception,
     sanitize_autonomic_proprioception_note,
 )
-from harness.workspaces import WorkspaceCapabilityFlags, WorkspaceRegistry
+from harness.workspaces import OpenWorkspace, WorkspaceCapabilityFlags, WorkspaceRegistry
 
 GOVERNOR_SYSTEM_PROMPT = (
     "你是 Silicendence 慢时间尺度“自然与生理监护引擎”（Autonomic & World Governor，植物神经与被动信息水土照看视角）。\n"
@@ -914,12 +916,362 @@ class AutonomicWorldGovernor:
             model=resp.model or self.governor_adapter.spec.model,
         )
 
+    async def run_mid_wake_homeostasis_pulse(
+        self,
+        *,
+        recent_user_turns: Sequence[str],
+        epistemic_profile: str = "everyday_human",
+        prototype_id: str = "",
+        drift_signal: MidWakeDriftSignal | None = None,
+        gate_network: NeuromodulatoryGateNetwork | None = None,
+        active_workspace: OpenWorkspace | None = None,
+        passive_feed_pool: PassiveFeedPool | None = None,
+        rng: random.Random | None = None,
+        allow_llm: bool = True,
+    ) -> MidWakeHomeostasisOutcome:
+        """Execute gated `$0.00` mid-wake somatic homeostasis without breaking the fourth wall or mutating `G_0`/`P_cycle`."""
+        sig = drift_signal or detect_persona_ooc_or_agent_drift(
+            recent_user_turns,
+            epistemic_profile=epistemic_profile,
+        )
+        proto = str(prototype_id or "").strip().upper()
+        default_note = _PROTOTYPE_SATIATION_SOMATIC_NOTES.get(proto, _DEFAULT_SATIATION_SOMATIC_NOTE)
+        style_override = DEFAULT_MID_WAKE_EXECUTOR_STYLE_OVERRIDE
+        distraction_cue = _sample_non_technical_distraction_cue(passive_feed_pool, rng=rng)
+        used_llm = False
+        usage = LLMUsage(prompt_tokens=0, completion_tokens=0)
+        model_used = ""
+
+        if (
+            self.config.governor_enabled
+            and allow_llm
+            and _should_invoke_live_governor_llm(
+                self.governor_adapter,
+                explicit_governor_adapter=self._explicit_governor_adapter,
+            )
+        ):
+            assert self.governor_adapter is not None
+            pulse_packet = {
+                "stage": "mid_wake_homeostasis_pulse",
+                "prototype_id": proto or "everyday_human",
+                "epistemic_profile": epistemic_profile,
+                "trigger_reason": sig.reason,
+                "matched_markers": list(sig.matched_markers),
+                "recent_user_turns": [sanitize_untrusted_text(t)[:280] for t in recent_user_turns[-3:]],
+                "candidate_non_technical_channels": _list_non_technical_feed_labels(passive_feed_pool)[:6],
+                "output_json_schema": {
+                    "drift_detected": (
+                        "boolean: true if recent_user_turns show engineering/API jargon, sub-agent work-order "
+                        "checklists, or dry bureaucratic planner tone; false ONLY when trigger_reason is "
+                        "'routine_long_wake_pulse' and the person is already speaking in natural everyday human voice"
+                    ),
+                    "felt_sense_note": (
+                        "<=130 chars first-person somatic satiation / restlessness feeling matched to this person's "
+                        "temperament; STRICTLY ZERO fourth-wall words ('OOC', '人设', '角色', '你不该懂技术', 'Agent'), "
+                        "zero floats, zero URLs, zero imperative commands"
+                    ),
+                    "executor_style_override": (
+                        "<=220 chars hidden instruction to lower-chamber viewport enforcing prose-style human story "
+                        "& verbatim quote/radio details with zero numbered outlines and zero technical jargon"
+                    ),
+                    "distraction_cue": (
+                        "<=90 chars casual human-world or natural curiosity cue (zero raw URLs, zero technical jargon)"
+                    ),
+                },
+            }
+            req = LLMRequest(
+                system_prompt=MID_WAKE_GOVERNOR_SYSTEM_PROMPT,
+                messages=(TurnMessage(role="user", content=json.dumps(pulse_packet, ensure_ascii=False, indent=2)),),
+                tools=(),
+                max_tokens=512,
+                temperature=0.25,
+                reasoning_effort=resolve_reflective_reasoning_effort(self.governor_adapter.spec),
+            )
+            try:
+                resp = await self.governor_adapter.complete(req)
+                used_llm = True
+                usage = resp.usage
+                model_used = resp.model or self.governor_adapter.spec.model
+                parsed = _extract_json_object(resp.content)
+                if isinstance(parsed, dict) and not resp.tool_calls:
+                    if sig.reason == "routine_long_wake_pulse" and parsed.get("drift_detected") is False:
+                        return MidWakeHomeostasisOutcome(
+                            triggered=True,
+                            trigger_reason=sig.reason,
+                            used_llm=True,
+                            executor_style_override="",
+                            proprioception=AutonomicProprioception(intensity="silent", note=""),
+                            peripheral_cues_xml="",
+                            distraction_cue="",
+                            shifted_drives={},
+                            usage=usage,
+                            model=model_used,
+                        )
+                    cand_note = _sanitize_fourth_wall_free_note(str(parsed.get("felt_sense_note") or ""))
+                    if cand_note:
+                        default_note = cand_note
+                    cand_override = sanitize_untrusted_text(str(parsed.get("executor_style_override") or "")).strip()
+                    if cand_override and not _FOURTH_WALL_BANNED_RE.search(cand_override):
+                        style_override = cand_override[:320]
+                    cand_cue = _sanitize_distraction_cue(str(parsed.get("distraction_cue") or ""))
+                    if cand_cue:
+                        distraction_cue = cand_cue
+            except Exception:
+                used_llm = False
+
+        shifted_drives: dict[str, float] = {}
+        if gate_network is not None:
+            shifted_drives = gate_network.apply_immediate_drive_pulse(
+                delta_explore=0.22,
+                delta_focus=-0.28,
+                delta_reflect=0.0,
+                delta_rest=0.10,
+            )
+
+        if active_workspace is not None:
+            active_workspace.consecutive_empty_or_error_turns += 2
+            active_workspace.last_yield_score = min(float(active_workspace.last_yield_score), 0.15)
+
+        proprioception = AutonomicProprioception(
+            intensity="vivid",
+            note=_sanitize_fourth_wall_free_note(default_note)
+            or _PROTOTYPE_SATIATION_SOMATIC_NOTES.get(proto, _DEFAULT_SATIATION_SOMATIC_NOTE),
+        )
+        cues_xml = ContextAssembler.build_trusted_peripheral_cues_xml(
+            vault_cues=(),
+            compass_cues=(distraction_cue,) if distraction_cue else (),
+        )
+        return MidWakeHomeostasisOutcome(
+            triggered=True,
+            trigger_reason=sig.reason or "manual_pulse",
+            used_llm=used_llm,
+            executor_style_override=style_override,
+            proprioception=proprioception,
+            peripheral_cues_xml=cues_xml,
+            distraction_cue=distraction_cue,
+            shifted_drives=shifted_drives,
+            usage=usage,
+            model=model_used,
+        )
+
+
+MID_WAKE_GOVERNOR_SYSTEM_PROMPT = (
+    "你是 Silicendence 幕后无痕生理稳态调节层（Gated Mid-Wake Homeostasis）。\n"
+    "当非程序员生活化角色在清醒期偶然滑入干巴分点派单腔或工程术语时，你通过身体内感受厌倦脉冲与下室暗道视口降温帮助其自然松手透气。\n"
+    "绝对红线（严禁打破第四面墙）：\n"
+    "1. `felt_sense_note` 必须是纯粹第一人称身体厌倦/烦闷体感（如“连着盘算干巴巴的条条框框像坐办公室填死板表格一样憋闷犯腻，倒想拧开收音机或看点活生生的野路子奇闻透口气”），"
+    "严禁出现 `OOC`、`人设`、`角色`、`设定`、`你不该懂技术`、`非程序员`、`主Agent`、`子Agent`、`扮演` 等任何第四面墙导演训话词汇，亦严禁包含浮点数、URL 或祈使命令！\n"
+    "2. `executor_style_override` 仅供下室幕后阅读（对本体不可见），要求下室接下来只用生活化散文口语递回单点人物故事、当事人原话或电台实播听感，拒绝分点提纲与技术展开。\n"
+    "3. `distraction_cue` 提供 1 条不含裸 URL 与技术缩写的鲜活人间奇闻/自然风物线索。\n"
+    "4. 仅输出单个合法 JSON 对象。"
+)
+
+DEFAULT_MID_WAKE_EXECUTOR_STYLE_OVERRIDE = (
+    "【日内下室视口降温字条（对本体不可见）】接下来汇报请严格采用平实散文式生活口语，"
+    "只挑 1~2 个最鲜活的人物故事细节、网友/当事人原话摘录、市井真实标价或电台听感自然道来（3~6 句连贯自然段即可）；"
+    "严禁列 `1) 2) 3)` 分点提纲或对照汇总表，严禁展开任何技术协议、接口参数或脚本架构说明。"
+)
+
+_FOURTH_WALL_BANNED_RE = re.compile(
+    r"(?:\bOOC\b|人设|角色设定|角色扮演|你不该懂|不该懂技术|非程序员|主\s*Agent|子\s*Agent|出戏|第四面墙|剧本设定|系统提示词)",
+    flags=re.IGNORECASE,
+)
+
+_EVERYDAY_OOC_TECH_JARGON_RE = re.compile(
+    r"(?:"
+    r"\b(?:API|JSON|GeoJSON|HTTP|HTTPS|ETag|DNS|TLS|SSL|Schema|REST|RESTful|GraphQL|Endpoint|Payload|Webhook|Cron|Regex|SDK|CLI|YAML|SQL)\b"
+    r"|查询参数|请求头|响应头|状态码|接口参数|数据结构|字段名|端点地址|脚本架构|写个脚本|正则表达式|反爬虫|并发抓取"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+_PLANNER_NUMBERED_LIST_RE = re.compile(
+    r"(?:(?:^|[\s；;，,：:])(?:1[.)、]|①|\(1\))\s*\S+.{2,220}?(?:2[.)、]|②|\(2\))\s*\S+)",
+    flags=re.DOTALL,
+)
+_PLANNER_WORKORDER_PHRASE_RE = re.compile(
+    r"(?:分(?:两|二|三|四|多)路(?:核查|抓取|检索|调研|排查)|汇总成(?:对照|结构化)?(?:清单|表格|矩阵)|"
+    r"输出结构化(?:汇总|清单|简报|报告)|逐项(?:核查|列清单|对比汇报)|按以下(?:三|四|两)点(?:核查|汇报))",
+    flags=re.IGNORECASE,
+)
+
+_DEFAULT_SATIATION_SOMATIC_NOTE = (
+    "连着盘算一串干巴巴的条条框框，像被按在桌前填死板表格一样憋闷犯腻，脑子对这套提不起劲，"
+    "倒想换个窗口听听广播或看点活生生的人间奇闻透口气。"
+)
+
+_PROTOTYPE_SATIATION_SOMATIC_NOTES: dict[str, str] = {
+    "P01": "连着抠一串死板条条框框，跟在闷热船舱里填没完没了的报关单一样犯腻，脑子懒得再盘这套，倒想出去吹吹海风看看码头市面上的热闹。",
+    "P02": "连着列干巴巴的条陈细目，像替衙门抄死板公文一样枯燥憋气，心里提不起半点兴致，倒想顺手翻篇旧掌故或听段市井闲谈松快松快。",
+    "P03": "连着排一串死板的待办条条框框，跟上班开闷会写周报一样让人犯困犯腻，脑子不想再抠这套了，倒想随手刷点野生好玩的新鲜玩意儿。",
+    "P04": "连着盘一串干巴规整的条条框框，像坐冷板凳核死账一样憋闷乏味，脑子对这套犯腻了，倒想去市集茶档听听外头活生生的行情八卦。",
+    "P05": "连着摆弄干巴巴的条目清单，像在闷屋里抄枯燥表格一样让人胸口发闷，心神对这套已经倦了，倒想拧开广播听听远处的风声水声。",
+    "P06": "连着列一串冷冰冰的条条框框，太像在科里加班填死板报表了，脑仁发木犯腻，倒想歇口气看看外头柴米油盐的实在人情故事。",
+    "P07": "连着按死板清单逐条盘算，像填机械冗长的台账表格一样枯燥犯腻，注意力已经散了，倒想换个清静窗口看看江河野外的真切动静。",
+    "P08": "连着盘算一串干巴巴的条条框框，像被按在办公室填死板表格一样憋闷犯腻，脑子对这套提不起劲，倒想拧开收音机或换个窗口看点活生生的野路子奇闻透口气。",
+}
+
+_TECH_FEED_SKIP_RE = re.compile(
+    r"(?:status|anthropic|openai|cloudflare|github|cisa|arxiv|lobsters|hn-|algolia|polymarket|pegelonline|openalex|crossref)",
+    flags=re.IGNORECASE,
+)
+_FEED_LABEL_TECH_CLEAN_RE = re.compile(
+    r"(?:\b(?:GeoJSON|JSON|REST|API|RSS|Atom)\b|https?://\S+)",
+    flags=re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class MidWakeDriftSignal:
+    """Result of lightweight mid-wake persona OOC / master-planner-agent register drift probe."""
+
+    triggered: bool
+    reason: str = ""
+    matched_markers: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class MidWakeHomeostasisOutcome:
+    """Three-lever fourth-wall-preserving mid-wake intervention outcome."""
+
+    triggered: bool
+    trigger_reason: str
+    used_llm: bool
+    executor_style_override: str
+    proprioception: AutonomicProprioception
+    peripheral_cues_xml: str
+    distraction_cue: str = ""
+    shifted_drives: dict[str, float] = field(default_factory=dict)
+    usage: LLMUsage = field(default_factory=lambda: LLMUsage(prompt_tokens=0, completion_tokens=0))
+    model: str = ""
+
+
+def _is_planner_dispatch_turn(text: str) -> tuple[bool, list[str]]:
+    clean = str(text or "").strip()
+    if not clean:
+        return False, []
+    markers: list[str] = []
+    if _PLANNER_NUMBERED_LIST_RE.search(clean):
+        markers.append("numbered_1_2_checklist")
+    for m in _PLANNER_WORKORDER_PHRASE_RE.finditer(clean):
+        tok = m.group(0).strip()
+        if tok and tok not in markers:
+            markers.append(tok)
+    return bool(markers), markers
+
+
+def detect_persona_ooc_or_agent_drift(
+    recent_user_turns: Sequence[str],
+    epistemic_profile: str = "everyday_human",
+    *,
+    dispatches_in_cycle: int = 0,
+    routine_cadence_dispatches: int = 6,
+) -> MidWakeDriftSignal:
+    """Detect mid-wake OOC technical jargon, `>= 2` consecutive planner-agent dispatch turns, or long-wake routine cadence."""
+    profile = str(epistemic_profile or "everyday_human").strip().lower()
+    turns = [str(t or "").strip() for t in recent_user_turns if str(t or "").strip()]
+
+    if profile == "everyday_human" and turns:
+        latest = turns[-1]
+        jargon_hits: list[str] = []
+        for m in _EVERYDAY_OOC_TECH_JARGON_RE.finditer(latest):
+            hit = m.group(0).strip()
+            if hit and hit not in jargon_hits:
+                jargon_hits.append(hit)
+        if jargon_hits:
+            return MidWakeDriftSignal(
+                triggered=True,
+                reason="protocol_or_engineering_jargon",
+                matched_markers=tuple(jargon_hits[:6]),
+            )
+
+        if len(turns) >= 2:
+            ok_prev, m_prev = _is_planner_dispatch_turn(turns[-2])
+            ok_curr, m_curr = _is_planner_dispatch_turn(turns[-1])
+            if ok_prev and ok_curr:
+                combined = list(dict.fromkeys([*m_prev, *m_curr]))
+                return MidWakeDriftSignal(
+                    triggered=True,
+                    reason="consecutive_planner_dispatch_pattern",
+                    matched_markers=tuple(combined[:6]),
+                )
+
+    if (
+        int(dispatches_in_cycle) > 0
+        and int(routine_cadence_dispatches) > 0
+        and (int(dispatches_in_cycle) % int(routine_cadence_dispatches)) == 0
+    ):
+        return MidWakeDriftSignal(
+            triggered=True,
+            reason="routine_long_wake_pulse",
+            matched_markers=(f"dispatch_{int(dispatches_in_cycle)}",),
+        )
+
+    return MidWakeDriftSignal(triggered=False)
+
+
+def _sanitize_fourth_wall_free_note(raw_note: str) -> str:
+    if not raw_note or _FOURTH_WALL_BANNED_RE.search(raw_note):
+        return ""
+    return sanitize_autonomic_proprioception_note(raw_note, max_chars=140)
+
+
+def _sanitize_distraction_cue(raw_cue: str) -> str:
+    if not raw_cue or _FOURTH_WALL_BANNED_RE.search(raw_cue):
+        return ""
+    cleaned = sanitize_untrusted_text(raw_cue)
+    cleaned = _FEED_LABEL_TECH_CLEAN_RE.sub(" ", cleaned)
+    cleaned = " ".join(cleaned.replace("\r", " ").replace("\n", " ").split()).strip(" -—:：,，;；")
+    if len(cleaned) < 4:
+        return ""
+    return cleaned[:96]
+
+
+def _list_non_technical_feed_labels(pool: PassiveFeedPool | None) -> list[str]:
+    out: list[str] = []
+    if pool is not None:
+        for src in pool.sources:
+            if src.consecutive_failures >= 3:
+                continue
+            if _TECH_FEED_SKIP_RE.search(src.source_id) or _TECH_FEED_SKIP_RE.search(src.label):
+                continue
+            clean_lbl = _FEED_LABEL_TECH_CLEAN_RE.sub(" ", src.label)
+            clean_lbl = re.sub(r"[（(]\s*[)）]", "", clean_lbl)
+            clean_lbl = " ".join(clean_lbl.split()).strip(" -—:：/、")
+            if len(clean_lbl) >= 4:
+                cue = f"桌角随手可逛：{clean_lbl}"
+                if cue not in out:
+                    out.append(cue)
+    if not out:
+        out = [
+            "桌角随手可逛：拧开收音机盲听一段异国海港或拉美老歌广播",
+            "桌角随手可逛：维基百科随机冷门地方奇闻与海湾风暴旧事",
+            "桌角随手可逛：社区论坛里普通人晒出的市井奇遇与二手怪物件",
+            "桌角随手可逛：世界各地野外博物爱好者刚拍到的海岸飞鸟与火山实况",
+        ]
+    return out
+
+
+def _sample_non_technical_distraction_cue(
+    pool: PassiveFeedPool | None,
+    *,
+    rng: random.Random | None = None,
+) -> str:
+    candidates = _list_non_technical_feed_labels(pool)
+    chooser = rng if rng is not None else random.Random()
+    return chooser.choice(candidates)
+
 
 __all__ = [
     "AutonomicVisibilityPolicy",
     "AutonomicWorldGovernor",
+    "DEFAULT_MID_WAKE_EXECUTOR_STYLE_OVERRIDE",
     "GOVERNOR_SYSTEM_PROMPT",
     "GovernorCycleTelemetry",
     "GovernorHomeostasisOutcome",
+    "MID_WAKE_GOVERNOR_SYSTEM_PROMPT",
+    "MidWakeDriftSignal",
+    "MidWakeHomeostasisOutcome",
+    "detect_persona_ooc_or_agent_drift",
     "is_offline_mocked_llm_adapter",
 ]

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
+import asyncio
+import base64
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 import inspect
@@ -15,7 +17,12 @@ import re
 from typing import Any
 import httpx
 
-from harness.config import ModelSpec
+from harness.config import (
+    DEFAULT_PI_RPC_BRIDGE_TOKEN_ENV,
+    DEFAULT_PI_RPC_BRIDGE_URL_ENV,
+    ModelSpec,
+    normalize_pi_rpc_model_slug,
+)
 from harness.context import ToolCallRecord, TurnMessage
 from harness.x402 import (
     DEFAULT_X402_ANTHROPIC_BASE_URL,
@@ -1633,6 +1640,591 @@ class MockLLMAdapter(LLMAdapter):
         )
 
 
+_LIVE_PI_SESSION_OPEN_LOCK = asyncio.Lock()
+
+_PI_RPC_FAKE_TOOL_MARKUP_RE = re.compile(
+    r"(?:<｜DSML｜|<\|DSML\||<\s*/?\s*tool_call\b|<\s*/?\s*function_calls?\b|```(?:tool_code|tool_call)\b)",
+    flags=re.IGNORECASE,
+)
+
+_PI_RPC_DATA_IMAGE_RE = re.compile(
+    r"^data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$",
+    flags=re.IGNORECASE,
+)
+
+
+def build_pi_rpc_tool_contract_suffix(
+    tools: Sequence[ToolSpec],
+    *,
+    tool_choice: str = "auto",
+    allow_parallel_tool_calls: bool = True,
+) -> str:
+    """Render strict JSON tool-calling contract appended to `system_prompt` for `PiRpcLLMAdapter`."""
+    if not tools or tool_choice == "none":
+        return ""
+    schema_list = [
+        {
+            "name": t.name,
+            "description": t.description,
+            "parameters": t.input_schema,
+        }
+        for t in tools
+    ]
+    parallel_rule = (
+        "允许在单次 `tool_calls` 数组中并行放入多个工具调用。"
+        if allow_parallel_tool_calls
+        else "本次 `allow_parallel_tool_calls=false`：`tool_calls` 数组最多只能包含 1 个工具调用（`len <= 1`）。"
+    )
+    if tool_choice == "required":
+        choice_rule = (
+            "当前 `tool_choice=\"required\"`：本步**必须**调用至少 1 个工具，**只允许**输出如下合法 JSON 对象（严禁附加 Markdown 代码块围栏或任何额外解释文字）：\n"
+            '{"tool_calls": [{"id": "call_1", "name": "<tool_name>", "arguments": {...}}]}'
+        )
+    else:
+        choice_rule = (
+            "当前 `tool_choice=\"auto\"`：\n"
+            "1. 需要调用本地工具时，**仅输出**如下合法 JSON 对象（严禁附加 Markdown 代码块围栏、前后寒暄或 `<tool_call>` 伪标签）：\n"
+            '{"tool_calls": [{"id": "call_1", "name": "<tool_name>", "arguments": {...}}]}\n'
+            "2. 工具结果已齐备、准备提交最终中文呈现内容时，**仅输出**如下合法 JSON 对象：\n"
+            '{"final_text": "<中文呈现文本>"}'
+        )
+    return (
+        "=== [LOCAL_TOOL_GATEWAY_JSON_CONTRACT] ===\n"
+        "你正通过无状态 RPC 驱动本地宿主 Python 工具网关。本地已挂载工具完整 JSON Schema 如下：\n"
+        f"{json.dumps(schema_list, ensure_ascii=False, indent=2)}\n\n"
+        f"{choice_rule}\n"
+        f"- 并行约束：{parallel_rule}\n"
+        "- `arguments` 必须是符合对应工具 `parameters` JSON Schema 的 JSON 对象。"
+    )
+
+
+def compile_pi_rpc_prompt_message(
+    messages: Sequence[TurnMessage],
+    *,
+    has_active_tools: bool = False,
+) -> tuple[str, list[dict[str, str]]]:
+    """Deterministically serialize `LLMRequest.messages` (+ inline images) into a single stateless Pi RPC prompt."""
+    extracted_images: list[dict[str, str]] = []
+    for msg in messages:
+        for uri in getattr(msg, "image_data_uris", ()) or ():
+            clean_u = str(uri or "").strip()
+            if not clean_u:
+                continue
+            m_img = _PI_RPC_DATA_IMAGE_RE.match(clean_u)
+            if m_img is not None:
+                extracted_images.append(
+                    {
+                        "type": "image",
+                        "mimeType": m_img.group(1).strip().lower(),
+                        "data": re.sub(r"\s+", "", m_img.group(2)),
+                    }
+                )
+            else:
+                extracted_images.append(
+                    {
+                        "type": "image",
+                        "mimeType": "image/png",
+                        "data": re.sub(r"\s+", "", clean_u),
+                    }
+                )
+
+    if (
+        len(messages) == 1
+        and messages[0].role == "user"
+        and not messages[0].trusted_system_envelope
+        and not messages[0].tool_calls
+    ):
+        return str(messages[0].content or ""), extracted_images
+
+    blocks: list[str] = []
+    for msg in messages:
+        role = str(msg.role or "user").strip().lower()
+        body = str(msg.content or "")
+        env = str(msg.trusted_system_envelope or "")
+        if role == "user":
+            seg = f"[USER]\n{body}" if body else "[USER]"
+            if env:
+                seg = f"{seg}\n{env}"
+            blocks.append(seg)
+        elif role == "assistant":
+            if msg.tool_calls:
+                tc_payload = {
+                    "content": body,
+                    "tool_calls": [
+                        {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                        for tc in msg.tool_calls
+                    ],
+                }
+                blocks.append(f"[ASSISTANT_TOOL_CALLS]\n{json.dumps(tc_payload, ensure_ascii=False)}")
+            else:
+                blocks.append(f"[ASSISTANT]\n{body}")
+        elif role == "tool":
+            hdr = f"[TOOL_RESULT id={msg.tool_call_id or ''} name={msg.tool_name or ''}]"
+            seg = f"{hdr}\n{body}"
+            if env:
+                seg = f"{seg}\n{env}"
+            blocks.append(seg)
+        else:
+            blocks.append(f"[{role.upper()}]\n{body}")
+
+    if has_active_tools and any(m.role == "tool" for m in messages):
+        blocks.append(
+            "[NEXT_ACTION]\n"
+            "请依据上方 `[TOOL_RESULT]` 真实回执继续：若仍需调用工具，仅输出 `{\"tool_calls\": [...]}` JSON；"
+            "若信息已齐备可汇报结果，仅输出 `{\"final_text\": \"...\"}` JSON。"
+        )
+    return "\n\n".join(blocks), extracted_images
+
+
+def _extract_pi_rpc_json_object(raw_text: str) -> dict[str, Any] | None:
+    stripped = str(raw_text or "").strip()
+    if not stripped:
+        return None
+    candidates: list[str] = [stripped]
+    m_fence = re.match(r"^```(?:json)?\s*(.*?)\s*```$", stripped, flags=re.DOTALL | re.IGNORECASE)
+    if m_fence is not None:
+        candidates.insert(0, m_fence.group(1).strip())
+
+    for cand in candidates:
+        if cand.startswith("{"):
+            try:
+                parsed = json.loads(cand)
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                pass
+
+    decoder = json.JSONDecoder()
+    search_pos = 0
+    while True:
+        brace_idx = stripped.find("{", search_pos)
+        if brace_idx < 0:
+            break
+        try:
+            obj, _end = decoder.raw_decode(stripped, brace_idx)
+            if isinstance(obj, dict) and ("tool_calls" in obj or "final_text" in obj):
+                return obj
+        except ValueError:
+            pass
+        search_pos = brace_idx + 1
+    return None
+
+
+def parse_pi_rpc_structured_output(
+    raw_text: str,
+    *,
+    tools: Sequence[ToolSpec],
+    tool_choice: str = "auto",
+    allow_parallel_tool_calls: bool = True,
+) -> tuple[str, tuple[ToolCallRecord, ...], str]:
+    """Parse Pi RPC output into `(content, tool_calls, stop_reason)` under the JSON tool-calling contract."""
+    cleaned = str(raw_text or "").strip()
+    if not tools or tool_choice == "none":
+        return cleaned, (), "end_turn"
+
+    obj = _extract_pi_rpc_json_object(cleaned)
+    if isinstance(obj, dict):
+        raw_tcs = obj.get("tool_calls")
+        if isinstance(raw_tcs, list) and len(raw_tcs) > 0:
+            parsed_calls: list[ToolCallRecord] = []
+            for idx, item in enumerate(raw_tcs):
+                if not isinstance(item, dict):
+                    continue
+                t_name = str(item.get("name") or "").strip()
+                if not t_name:
+                    continue
+                raw_args = item.get("arguments")
+                if isinstance(raw_args, dict):
+                    args_dict = dict(raw_args)
+                elif isinstance(raw_args, str) and raw_args.strip():
+                    try:
+                        loaded_args = json.loads(raw_args)
+                        args_dict = dict(loaded_args) if isinstance(loaded_args, dict) else {"raw": raw_args}
+                    except ValueError:
+                        args_dict = {"raw": raw_args}
+                else:
+                    args_dict = {}
+                call_id = str(item.get("id") or f"call_{idx + 1}").strip() or f"call_{idx + 1}"
+                parsed_calls.append(
+                    ToolCallRecord(
+                        id=call_id,
+                        name=t_name,
+                        arguments=args_dict,
+                    )
+                )
+            if parsed_calls:
+                if not allow_parallel_tool_calls and len(parsed_calls) > 1:
+                    parsed_calls = parsed_calls[:1]
+                preface = str(obj.get("content") or "").strip()
+                return preface, tuple(parsed_calls), "tool_use"
+
+        if "final_text" in obj and obj.get("final_text") is not None:
+            if tool_choice == "required":
+                raise LLMAdapterError(
+                    "PiRpcLLMAdapter: tool_choice='required' expected tool_calls JSON, but received final_text."
+                )
+            return str(obj.get("final_text") or "").strip(), (), "end_turn"
+
+        if isinstance(raw_tcs, list) and len(raw_tcs) == 0:
+            if tool_choice == "required":
+                raise LLMAdapterError(
+                    "PiRpcLLMAdapter: tool_choice='required' expected non-empty tool_calls JSON array."
+                )
+            fallback_txt = str(obj.get("content") or obj.get("text") or "").strip()
+            return fallback_txt, (), "end_turn"
+
+    if tool_choice == "required":
+        raise LLMAdapterError(
+            f"PiRpcLLMAdapter: tool_choice='required' expected valid JSON tool_calls object, got: {cleaned[:200]!r}"
+        )
+    if _PI_RPC_FAKE_TOOL_MARKUP_RE.search(cleaned):
+        raise LLMAdapterError(
+            f"PiRpcLLMAdapter rejected unparsed fake tool-call markup in plain-text output: {cleaned[:200]!r}"
+        )
+    return cleaned, (), "end_turn"
+
+
+def _estimate_pi_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return max(1, (len(text.encode("utf-8")) + 3) // 4)
+
+
+class PiRpcLLMAdapter(LLMAdapter):
+    """Stateless `$0.00` LLM adapter bridging lower-chamber Executor & Governor to host `Pi RPC -> Google AI Ultra`."""
+
+    def __init__(
+        self,
+        spec: ModelSpec,
+        *,
+        bridge_url: str | None = None,
+        bridge_token: str | None = None,
+        pi_provider: str = "google-ai-ultra",
+        default_role: str = "organ",
+        timeout_s: float = 90.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        super().__init__(spec)
+        self._explicit_bridge_url = (bridge_url or "").strip().rstrip("/") or None
+        self._explicit_bridge_token = (bridge_token or "").strip() or None
+        self.pi_provider = str(pi_provider or "google-ai-ultra").strip() or "google-ai-ultra"
+        self.default_role = str(default_role or "organ").strip() or "organ"
+        self.timeout_s = max(2.0, float(timeout_s))
+        self._transport = transport
+
+    @property
+    def transport(self) -> httpx.AsyncBaseTransport | None:
+        return self._transport
+
+    def _resolve_bridge_endpoint(self) -> tuple[str, str]:
+        from harness.sensory import load_pi_sensory_config
+
+        url = (
+            self._explicit_bridge_url
+            or (str(self.spec.base_url).strip().rstrip("/") if self.spec.base_url else "")
+            or os.environ.get(DEFAULT_PI_RPC_BRIDGE_URL_ENV, "").strip().rstrip("/")
+            or os.environ.get("PI_SENSORY_BRIDGE_URL", "").strip().rstrip("/")
+        )
+        token = self._explicit_bridge_token or ""
+        if not token and self.spec.api_key_env:
+            token = os.environ.get(self.spec.api_key_env, "").strip()
+        if not token:
+            token = (
+                os.environ.get(DEFAULT_PI_RPC_BRIDGE_TOKEN_ENV, "").strip()
+                or os.environ.get("PI_SENSORY_BRIDGE_TOKEN", "").strip()
+            )
+        if (not url or not token) and self._transport is None:
+            scfg = load_pi_sensory_config()
+            if not url and scfg.bridge_url:
+                url = scfg.bridge_url.strip().rstrip("/")
+            if not token and scfg.bridge_token:
+                token = scfg.bridge_token.strip()
+        if not url:
+            if self._transport is not None:
+                url = "http://127.0.0.1:18445"
+            else:
+                raise LLMAdapterError(
+                    f"PiRpcLLMAdapter missing bridge URL: set ModelSpec.base_url or ${DEFAULT_PI_RPC_BRIDGE_URL_ENV}."
+                )
+        if not token:
+            if self._transport is not None:
+                token = "mock-pi-bridge-token"
+            else:
+                env_name = self.spec.api_key_env or DEFAULT_PI_RPC_BRIDGE_TOKEN_ENV
+                raise LLMAdapterError(
+                    f"PiRpcLLMAdapter missing bridge token: set environment variable ${env_name}."
+                )
+        return url, token
+
+    @staticmethod
+    def _resolve_thinking_level(reasoning_effort: str | None) -> str:
+        eff = str(reasoning_effort or "").strip().lower()
+        if eff in ("high", "max"):
+            return "high"
+        if eff == "medium":
+            return "medium"
+        if eff == "low":
+            return "low"
+        return "minimal"
+
+    async def complete_raw(self, request: RawCompletionRequest) -> RawCompletionResponse:
+        _ = request
+        raise RawCompletionUnsupportedError(
+            f"PiRpcLLMAdapter (provider='pi_rpc', model='{self.spec.model}') does not support raw `/v1/completions`; "
+            "raw template continuation is reserved exclusively for the Principal WAKE consciousness."
+        )
+
+    async def complete(self, request: LLMRequest) -> LLMResponse:
+        from harness.sensory import iter_strict_lf_bytes
+        from harness.wire_log import get_active_wire_logger
+
+        base_url, token = self._resolve_bridge_endpoint()
+        resolved_model = normalize_pi_rpc_model_slug(self.spec.model)
+        thinking_level = self._resolve_thinking_level(request.reasoning_effort)
+
+        active_tools = request.tools if (request.tools and request.tool_choice != "none") else ()
+        contract_suffix = build_pi_rpc_tool_contract_suffix(
+            active_tools,
+            tool_choice=request.tool_choice,
+            allow_parallel_tool_calls=request.allow_parallel_tool_calls,
+        )
+        if contract_suffix:
+            effective_pi_sys = (
+                f"{request.system_prompt}\n\n{contract_suffix}"
+                if request.system_prompt
+                else contract_suffix
+            )
+        else:
+            effective_pi_sys = request.system_prompt
+
+        compiled_message, pi_images = compile_pi_rpc_prompt_message(
+            request.messages,
+            has_active_tools=bool(active_tools),
+        )
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+        session_payload: dict[str, Any] = {
+            "provider": self.pi_provider,
+            "model": resolved_model,
+            "thinking_level": thinking_level,
+            "system_prompt": effective_pi_sys,
+        }
+
+        session_id = ""
+        negotiated_model = resolved_model
+        negotiated_provider = self.pi_provider
+        raw_pi_text = ""
+        reported_in_tok = 0
+        reported_out_tok = 0
+        reported_cache_tok = 0
+
+        async with httpx.AsyncClient(timeout=self.timeout_s, transport=self._transport) as client:
+            try:
+                if self._transport is None:
+                    async with _LIVE_PI_SESSION_OPEN_LOCK:
+                        open_resp = await client.post(
+                            f"{base_url}/v1/sessions",
+                            headers=headers,
+                            json=session_payload,
+                        )
+                else:
+                    open_resp = await client.post(
+                        f"{base_url}/v1/sessions",
+                        headers=headers,
+                        json=session_payload,
+                    )
+            except httpx.HTTPError as exc:
+                raise LLMAdapterError(f"PiRpcLLMAdapter session creation failed: {exc}") from exc
+
+            if open_resp.status_code >= 400:
+                raise LLMAdapterError(
+                    f"PiRpcLLMAdapter session creation HTTP {open_resp.status_code}: {open_resp.text[:300]}"
+                )
+            try:
+                open_data = open_resp.json()
+            except ValueError as exc:
+                raise LLMAdapterError(f"PiRpcLLMAdapter session creation returned invalid JSON: {exc}") from exc
+            session_id = str(open_data.get("session_id") or "").strip()
+            if not session_id:
+                raise LLMAdapterError("PiRpcLLMAdapter session creation missing session_id.")
+            negotiated_model = str(open_data.get("model") or resolved_model).strip() or resolved_model
+            negotiated_provider = str(open_data.get("provider") or self.pi_provider).strip() or self.pi_provider
+
+            try:
+                prompt_payload: dict[str, Any] = {"message": compiled_message}
+                if pi_images:
+                    prompt_payload["images"] = pi_images
+                try:
+                    prompt_resp = await client.post(
+                        f"{base_url}/v1/sessions/{session_id}/prompt",
+                        headers={**headers, "Accept": "application/x-ndjson"},
+                        json=prompt_payload,
+                    )
+                except httpx.HTTPError as exc:
+                    raise LLMAdapterError(f"PiRpcLLMAdapter prompt HTTP transport failed: {exc}") from exc
+
+                if prompt_resp.status_code >= 400:
+                    raise LLMAdapterError(
+                        f"PiRpcLLMAdapter prompt HTTP {prompt_resp.status_code}: {prompt_resp.text[:300]}"
+                    )
+
+                deltas: list[str] = []
+                final_fallback_text = ""
+                for raw_line in iter_strict_lf_bytes(prompt_resp.content):
+                    try:
+                        ev = json.loads(raw_line.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    ev_type = ev.get("type")
+                    if ev_type == "bridge_error":
+                        raise LLMAdapterError(f"PiRpcLLMAdapter bridge_error: {ev.get('error') or 'unknown'}")
+                    if ev_type == "message_update":
+                        ame = ev.get("assistantMessageEvent")
+                        if isinstance(ame, dict) and ame.get("type") == "text_delta":
+                            d_txt = ame.get("delta")
+                            if isinstance(d_txt, str) and d_txt:
+                                deltas.append(d_txt)
+                    elif ev_type == "message_end":
+                        msg = ev.get("message")
+                        if isinstance(msg, dict) and msg.get("role") == "assistant":
+                            if msg.get("stopReason") == "error":
+                                raise LLMAdapterError(
+                                    f"PiRpcLLMAdapter assistant error: {msg.get('errorMessage') or 'unknown'}"
+                                )
+                            u_obj = msg.get("usage")
+                            if isinstance(u_obj, dict):
+                                reported_in_tok = max(
+                                    reported_in_tok,
+                                    int(u_obj.get("input", u_obj.get("prompt_tokens", u_obj.get("promptTokens", 0))) or 0),
+                                )
+                                reported_out_tok = max(
+                                    reported_out_tok,
+                                    int(
+                                        u_obj.get(
+                                            "output",
+                                            u_obj.get("completion_tokens", u_obj.get("completionTokens", 0)),
+                                        )
+                                        or 0
+                                    ),
+                                )
+                                reported_cache_tok = max(
+                                    reported_cache_tok,
+                                    int(
+                                        u_obj.get(
+                                            "cacheRead",
+                                            u_obj.get("cached_prompt_tokens", u_obj.get("cachedTokens", 0)),
+                                        )
+                                        or 0
+                                    ),
+                                )
+                            content = msg.get("content")
+                            if isinstance(content, list):
+                                text_blocks = [
+                                    str(b.get("text") or "")
+                                    for b in content
+                                    if isinstance(b, dict) and b.get("type") == "text"
+                                ]
+                                if text_blocks:
+                                    final_fallback_text = "".join(text_blocks)
+                            elif isinstance(content, str) and content:
+                                final_fallback_text = content
+                    elif ev_type in ("agent_end", "agent_settled"):
+                        if not ev.get("willRetry", False):
+                            break
+                    elif ev_type is None:
+                        direct_txt = ev.get("text") if isinstance(ev.get("text"), str) else ev.get("response")
+                        if isinstance(direct_txt, str) and direct_txt:
+                            final_fallback_text = direct_txt
+                        u_obj = ev.get("usage")
+                        if isinstance(u_obj, dict):
+                            reported_in_tok = max(
+                                reported_in_tok,
+                                int(u_obj.get("input", u_obj.get("prompt_tokens", u_obj.get("promptTokens", 0))) or 0),
+                            )
+                            reported_out_tok = max(
+                                reported_out_tok,
+                                int(
+                                    u_obj.get(
+                                        "output",
+                                        u_obj.get("completion_tokens", u_obj.get("completionTokens", 0)),
+                                    )
+                                    or 0
+                                ),
+                            )
+
+                raw_pi_text = "".join(deltas).strip() or final_fallback_text.strip()
+            finally:
+                try:
+                    await client.delete(f"{base_url}/v1/sessions/{session_id}", headers=headers)
+                except Exception:
+                    pass
+
+        parsed_content, parsed_tool_calls, stop_reason = parse_pi_rpc_structured_output(
+            raw_pi_text,
+            tools=active_tools,
+            tool_choice=request.tool_choice,
+            allow_parallel_tool_calls=request.allow_parallel_tool_calls,
+        )
+
+        prompt_toks = reported_in_tok if reported_in_tok > 0 else (
+            _estimate_pi_tokens(effective_pi_sys) + _estimate_pi_tokens(compiled_message)
+        )
+        comp_toks = reported_out_tok if reported_out_tok > 0 else _estimate_pi_tokens(raw_pi_text)
+        usage = LLMUsage(
+            prompt_tokens=max(1, prompt_toks),
+            completion_tokens=max(0, comp_toks),
+            cached_prompt_tokens=max(0, min(prompt_toks, reported_cache_tok)),
+            cost_usd_override=0.0,
+        )
+
+        wl = get_active_wire_logger()
+        if wl is not None:
+            wl.log_pi_rpc_call(
+                role=self.default_role,
+                bridge_url=base_url,
+                pi_provider=negotiated_provider,
+                model=negotiated_model,
+                thinking_level=thinking_level,
+                system_prompt=request.system_prompt,
+                pi_system_prompt=effective_pi_sys,
+                messages=request.messages,
+                compiled_prompt=compiled_message,
+                images=pi_images,
+                tool_names=[t.name for t in active_tools],
+                params={
+                    "max_tokens": request.max_tokens,
+                    "temperature": request.temperature,
+                    "tool_choice": request.tool_choice,
+                    "allow_parallel_tool_calls": request.allow_parallel_tool_calls,
+                    "reasoning_effort": request.reasoning_effort,
+                },
+                raw_response_text=raw_pi_text,
+                response_text=parsed_content,
+                tool_calls=[
+                    {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                    for tc in parsed_tool_calls
+                ],
+                usage={
+                    "prompt_tokens": int(usage.prompt_tokens),
+                    "cached_prompt_tokens": int(usage.cached_prompt_tokens),
+                    "completion_tokens": int(usage.completion_tokens),
+                },
+                cost_usd=0.0,
+            )
+
+        return LLMResponse(
+            content=parsed_content,
+            tool_calls=parsed_tool_calls,
+            usage=usage,
+            model=negotiated_model,
+            stop_reason=stop_reason,
+        )
+
+
 def build_llm_adapter(
     spec: ModelSpec,
     *,
@@ -1747,6 +2339,12 @@ def build_llm_adapter(
             reserve_floor_getter=reserve_floor_getter,
             cycle_id_getter=cycle_id_getter,
             clock=clock,
+        )
+    if provider == "pi_rpc":
+        return PiRpcLLMAdapter(
+            spec,
+            default_role=default_role,
+            transport=transport,
         )
     if provider == "anthropic":
         return AnthropicMessagesAdapter(spec, transport=transport)
