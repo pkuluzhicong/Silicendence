@@ -60,24 +60,24 @@
    * **出发封存冷种子与超时死手退币胶囊（`cold_seed_recovery.json`）**：`traveler init --refund-address <0x母港地址>` 按选定结算链（`--payment-chain polygon|base`）在 `seeds/seed-0000-genesis.json` 封存创世冷种子，并导出含 `chain_id`、`asset_address` 及 `validAfter = Unix(return_deadline_utc) + deadman_grace_s` 二进制面额死手票据的零私钥恢复胶囊；远端超时失联后，母港执行 `silicendence home claim-refund` 即可自动按票据所属链扫回链上剩余 `USDC` 并标记回退至创世冷种子。
    * **使命完成即时退币与驿站结清**：旅行者完成终局冷镜不再产生推理开销后，在签发 `homecoming_bundle.json` 前调用 `Waystation` `POST /v1/close-session` 封存驿站审计摘要，并由 `active_evm.key` 离线签发所属链 `validAfter = 0` 的即时全额退币凭证随归航包传回，母港立即可领回自托管钱包内全部剩余原生 `USDC`。
 
-### 2.4 低带宽心智架构：透明下室执行结算、昼夜定点闹钟（`next_wakeup_utc`）与五层上下文退出机制
-为避免旅行者在开放网络中沦为“高带宽 HTML 垃圾倾倒容器”或“无限膨胀的流水账仓库”，运行期将**透明工具带宽层**与**有进有出的五层上下文新陈代谢**协同组织：
+### 2.4 低带宽心智架构：主脑自费/辅器官 `Pi Neon` 免费托举、无状态纯净下室、日内草稿板与五层上下文退出机制
+为避免旅行者在开放网络中沦为“高带宽 HTML 垃圾倾倒容器”、“因算力扣费焦虑而不敢闲逛的苦力工蜂”或“无限膨胀的流水账仓库”，运行期将**主脑自费 / 辅器官免费托举的双层算力分工**、**无状态纯净下室**与**五层上下文新陈代谢**协同组织：
 
-1. **低带宽主心智与去客体化透明下室执行层（`harness/executor.py` & `traveler/scout.py`）**：
-   * **去角色称谓与主上下文脱噪隔离**：面向实例的所有提示词彻底摒弃“无我执事”等生造角色客体，使本体像真实人类使用电脑界面一样直接陈述意图（无需称呼对面）；主脑 `WAKE` 态不直接暴露原始 HTML 流，只读冲浪、社交刷帖、电台电视调谐与网页抓取由无长期跨夜记忆的下室执行层完成并递回客观简报（上限 `<= 3,200 chars`），同时**保留真实的商品标价、促销折扣、广告赞助信息与零工悬赏**；下室每次派遣结案后立即将中间原始巨型 `role="tool"` 网页载荷折叠退出会话（仅留简报与 URL/切片索引），避免日内多次查核滚雪球膨胀。
-   * **防 SSRF 逐跳校验与下室视网膜结构化压缩（`ExternalTextFetcher`）**：手动逐跳执行 `_validate_url(next_url)`（最多 `3` 跳，拦截私网及云元数据地址；允许经 `Ed25519` 签名访问白名单 `Waystation` 社交端点），将 `384 KiB` 流式缓冲无状态提纯至 `<= 12,000 chars`。
-2. **昼夜节律与定点唤醒闹钟（Circadian Wake-Time Scheduling）**：
-   * `traveler init` 支持 `--wake-at <ISO-8601>`、`--daily-wake-utc <HH:MM>` 及 `--min-sleep-s` / `--max-sleep-s`；`commit_sleep_and_schedule` 原生支持 `next_wakeup_utc` 定点闹钟。
-3. **五层上下文退出与热/冷记忆分层代谢**：
-   * 支持工作区日内即席合窗（`[决断: CLOSE]`，保护种子主窗 `origin=="seed"` 与唯一发信保底窗不归档下桌，仅清空当轮草稿并自动附带跨窗已核 `[已核出处: url (HTTP code); ...]`；`relaunch` 靠港自动恢复被归档的 `W1`）与跨周期闲置窗口 TTL 自动休眠；`FRONTIER.md`（上限 `2,500 chars`）严格执行结案/止损即删，只留活跃火种；当热 `MEMORY.md` 渐满时，允许在 `SLEEP` 期调用 `archive_episodic_memory` 将早期已翻篇的流水账封存入只读 `vault/episodes/`（`source_type="episodic_archive"`，平时 `0` Token 退出 `P_shared`，需要时随时经 `vault_search` 调阅）；入站信箱单周期直展设容量熔断上限以防外部邮件洪峰。
-   * **单次长清醒生理耐力与配置扩展（`25~45` 步 / `15~30` 分钟）**：`workspace_tree` 模式下基于首次调用的共享前缀基线与日内累计认知做功计算有效疲劳（初醒 `0%~1%` 清爽起步、随活动平滑单调爬升），`wake_freshness` 半衰期随 `executor_max_dispatches_per_cycle` 自适应拉长，早中盘（`fatigue < 0.30` 且 `quota_ratio >= 0.40`）防早熟入睡；`traveler init` / `traveler relaunch` 支持 `--max-wake-turns`、`--max-dispatches-per-cycle`、`--max-external-fetches-per-cycle`（同步写入 `config.yaml` 与 `traveler.yaml`）、`--sleep-trigger-ceiling-tokens`、`--waystation-topup-tranche-usd` 与 `--max-outbound-mails-per-cycle`。
+1. **主脑自费 `/v1/completions` 与 `Pi Google AI Ultra (Neon)` 零扣费下室/监护托举（`harness/llm.py`、`harness/executor.py` & `harness/governor.py`）**：
+   * **精准算力解耦与对本体透明交底**：全系统仅旅行者**本体主脑**（`WAKE` 桌面 `1-token logprobs` + 原生 `User` 槽续写，以及维持同一心智记忆分布的 `SLEEP`/`HOMING` 夜间整理）调用开源权重模型（如 `deepseek/deepseek-v4.1-flash-1214`）并从旅行者自有链上 `USDC` / `Waystation` 账本扣费（单步仅数毫美分）；而完全不依赖 `/v1/completions` 的**下室桌面执行引擎（`BuiltinExecutorHarness`）与慢时间尺度托举监护人（`AutonomicWorldGovernor`）**连同皮层下感官转导桥一并通过 `PiRpcLLMAdapter(provider="pi_rpc", model="neon")` 接入母港局域网 `Pi RPC Bridge -> Google AI Ultra (Gemini 4 Neon)` 免费订阅通道（**`$0.00 USDC` 计费**，全程写入 `logs/wire/` 无损卷宗），并在信条、`a_0` 初醒交底与 `<somatic_state>` 中向本体坦诚告知——使旅行者拥有旗舰级手脚与生物钟监护，且刷闲篇、听电台、随手查证零算力负罪感（仅受每日 `external_fetches_remaining` 注意力带宽约束）。
+   * **无状态纯净下室派遣、显式窗口工具栏与防 SSRF 视网膜压缩（`ExternalTextFetcher`）**：下室每次派遣均以全新无状态会话启动（仅附确定性本窗已核工具回执短注，杜绝跨派遣累积无工具纯文本回复造成“偷懒传染”；收尾综合步始终保留 `update_scratchpad` 与 `send_home_mail` 等零外网配额工具），并在每扇工作区头部明示当前已挂载工具清单；外部抓取手动逐跳执行 `_validate_url(next_url)`，将 `384 KiB` 流式缓冲无状态提纯至 `<= 12,000 chars` 并递回 `<= 3,200 chars` 客观简报。
+2. **昼夜节律、定点唤醒闹钟（`next_wakeup_utc`）、日内零消耗歇脚（`[决断: LINGER]`）与入睡主权**：
+   * `traveler init` 支持 `--wake-at <ISO-8601>`、`--daily-wake-utc <HH:MM>` 及 `--min-sleep-s` / `--max-sleep-s`；清醒期支持 `[决断: LINGER <3m..20m>]` 以 `$0.00` Token 推进物理时间并顺带轮询入站家书与灯塔信标；一旦本体主动做出 `SLEEP` / `HOMING` / `TORPOR` Top-1 决断，网关 `100%` 尊重本体主权直通切相，绝不由 $\pi_\theta$ 探索骰子反向强留熬夜。
+3. **跨窗随手草稿板（`SCRATCHPAD.md`）、五层上下文退出与热/冷记忆分层代谢**：
+   * 全 `WAKE` 窗口挂载 `0` 外网配额消耗的跨窗持久化草稿板 `instance/SCRATCHPAD.md`（上限 `<= 8,000 chars`，`SLEEP` 期只读辅助对账），配合工作区日内即席合窗（`[决断: CLOSE]`，保护种子主窗 `origin=="seed"` 与唯一发信保底窗不归档下桌，仅清空当轮对话并留存已核 URL 短出处）与跨周期闲置窗口 TTL 自动休眠；`FRONTIER.md`（上限 `2,500 chars`）严格执行结案/止损即删；当热 `MEMORY.md` 渐满时，在 `SLEEP` 期调用 `archive_episodic_memory` 将早期已翻篇流水封存入只读 `vault/episodes/`（平时 `0` Token 退出 `P_shared`，按需经 `vault_search` 调阅）。
+   * **单次长清醒生理耐力与配置扩展（`25~45` 步 / `15~30` 分钟）**：`workspace_tree` 模式下基于首次调用的共享前缀基线与日内累计认知做功计算有效疲劳（初醒 `0%~1%` 清爽起步），日内关键动作完成后即时静默过时的初醒 `<autonomic_proprioception>` 体感；`traveler init` / `traveler relaunch` 支持 `--max-wake-turns`、`--max-dispatches-per-cycle`、`--max-external-fetches-per-cycle`、`--sleep-trigger-ceiling-tokens`、`--waystation-topup-tranche-usd`、`--max-outbound-mails-per-cycle` 及 `--executor-pi-rpc` / `--governor-pi-rpc` 免费托举配置。
 
 ### 2.5 本体真人日常语感归位、非交换多工作区因果树、皮层下多模态预测感官桥（`Pi RPC`）与上下文树无损增量日志（[`docs/ARCHITECTURE.md` §3.3](ARCHITECTURE.md)）
-* **本体 `User` 槽 `100%` 真人口语归位与 `Assistant` 槽去客体化**：`u_0`（`User`）仅保留平实真人大白话初醒发问，将完整信条、宪章边界、感官转导原理与生理监护说明全部移入 `a_0`（`Assistant` 静态交底，一级缓存锁定，零“执事/仆人”角色扮演），并将 `u_1`、`u_wake`、入窗语及 `MEMORY.md` 种子彻底去术语化。
-* **非交换多工作区因果动力学（$W_a \to W_b \neq W_b \to W_a$）**：默认仅以 **`1` 个通用开放主桌面 `W1`** 极简起步，通过**日内第一人称亲历短痕 `<day_trace>`**、**有状态潜驱力递推**、**全周期跨窗共享外网抓取总配额**（`<cycle_sensory_budget>`）、偶遇流跨周期翻篇以及家书单周期冷却锁，使行动先后顺序真实改变认知/生理状态与外部可用窗口。
+* **本体 `User` 槽 `100%` 真人口语归位与 `Assistant` 槽去客体化**：`u_0`（`User`）仅保留平实真人大白话初醒发问，将完整信条、宪章边界、主脑自费/辅器官免费账本分工、感官转导原理与生理监护说明全部移入 `a_0`（`Assistant` 静态交底，一级缓存锁定，零角色扮演称谓），并将 `u_1`、`u_wake`、入窗语及 `MEMORY.md` 种子彻底去术语化。
+* **非交换多工作区因果动力学（$W_a \to W_b \neq W_b \to W_a$）**：默认仅以 **`1` 个通用开放主桌面 `W1`** 极简起步，通过**日内第一人称亲历短痕 `<day_trace>`**、**跨窗草稿板 `SCRATCHPAD.md`**、**有状态潜驱力递推**、**全周期跨窗共享外网抓取总配额**（`<cycle_sensory_budget>`）、偶遇流跨周期翻篇以及家书周期额度，使行动先后顺序真实改变认知/生理状态与外部可用窗口。
 * **皮层下分帧预测编码感官转导桥（`SensoryTransducer` + 局域网母港 `Pi RPC` 多模态补贴）与无损上下文树（Prefix-Tree Delta）Wire 日志**：
   * **认识论诚实的脑区职责解耦**：宿主将网络电台或本地 `SDRplay` 实收无线广播切为 `2~3` 段连续 `5s` 盲听音频切片（支持原生 `audio/wav` 直喂或声学帧卡回退），或将图文帖切为顺序视觉帧，经局域网 `Pi RPC Bridge` 执行**逐帧盲测预期 $\to$ 下一帧揭晓 $\to$ 预测误差提取**，向表层意识仅投射零分值、零工程术语的 `<sensory_projection>` 知觉轨迹，误差标量仅调制 [`NeuromodulatoryGateNetwork`](../harness/neuromodulation.py)；
-  * **以实际上下文树组织的无损增量日志与长航程自动无损分卷（`logs/wire/` & `export-context-transcript`）**：按 `G_0`（航段静态锚 1 次 + SHA-256 校验引用） $\to$ `P_cycle[c]`（周期初醒共享前缀 1 次 + `MEMORY.md` 增量 diff） $\to$ `Δ_branch / Session-Delta`（各轮工作区增量与多步工具追加尾帧）无损去重记录并导出实验卷宗，省去已验证传输翻译层的双份全文打印，历史已封存周期自动冷压缩；当多周期总字节超出 `--max-part-bytes`（默认 `2.4 MB`）时按完整周期边界自动切分为 `<stem>.part1.md`、`<stem>.part2.md`……（主卷保留完整 `Tier 0 G_0` 全文与全航段周期索引总表，主卷及每个子卷均独立通过零泄露正则自检）。
+  * **以实际上下文树组织的无损增量日志与长航程自动无损分卷（`logs/wire/` & `export-context-transcript`）**：按 `G_0`（航段静态锚 1 次 + SHA-256 校验引用） $\to$ `P_cycle[c]`（周期初醒共享前缀 1 次 + `MEMORY.md` 增量 diff） $\to$ `Δ_branch / Session-Delta`（各轮工作区增量与多步工具追加尾帧，完整覆盖 `Waystation` 与 `Pi RPC` 调用）无损去重记录并导出实验卷宗，省去已验证传输翻译层的双份全文打印，历史已封存周期自动冷压缩；当多周期总字节超出 `--max-part-bytes`（默认 `2.4 MB`）时按完整周期边界自动切分为 `<stem>.part1.md`、`<stem>.part2.md`……（主卷保留完整 `Tier 0 G_0` 全文与全航段周期索引总表，主卷及每个子卷均独立通过零泄露正则自检）。
 
 ---
 
@@ -138,7 +138,7 @@
    * 母港通过 `silicendence home verify-homecoming --bundle homecoming_bundle.json --expected-genesis-pubkey <pk_traveler_0>` 一键校验整条换钥证书链与终局签名。
 4. **双链余款清退（`silicendence home claim-refund`）、冷种子回退与试航透视日志（`--verbose`）**：
    * 母港通过 `silicendence home claim-refund` 原生支持 **Polygon PoS（`chainId=137`）与 Base（`chainId=8453`）** 两类终局清退（未显式传 `--rpc-url` 时自动按票据 `chain_id` 解析对应链默认公共 RPC）：① 传入正常归航的 `homecoming_bundle.json` 时，提取 `validAfter=0` 的即时退币凭证划回自托管钱包全部剩余原生 `USDC`；② 远端超时无响应时，传入出发时留存的本地 `cold_seed_recovery.json`，待区块时间跨过 `validAfter` 时间锁后自动按链上余额匹配二进制死手票据划回剩余 `USDC` 并回退归档至本地创世冷种子（支持通过 `--relayer-key-env` 直接在对应链 RPC 广播 `USDC.transferWithAuthorization` 交易，或输出标准 ABI Calldata 供钱包离线提交）。
-   * 试航阶段支持 `silicendence traveler run --verbose`，向终端与脱敏日志文件 `instance/logs/traveler-verbose.log` 实时输出双池余额对账（链上 `USDC` + `Waystation` 预付额度）、信标/邮件轮询、Prefix Cache 命中率、`Waystation` 分片预充/精确后扣费或 `x402` 逐笔报价与交易哈希、下室执事抓取明细、冷镜结论及休眠唤醒倒计时。
+   * 试航阶段支持 `silicendence traveler run --verbose`，向终端与脱敏日志文件 `instance/logs/traveler-verbose.log` 实时输出双池余额对账（链上 `USDC` + `Waystation` 预付额度）、信标/邮件轮询、Prefix Cache 命中率、`Waystation` 分片预充/精确后扣费或 `x402` 逐笔报价与交易哈希、下室执行层抓取明细、冷镜结论及休眠唤醒倒计时。
 5. **母港靠泊修整与多航段接力再出发（Port-of-Call Relaunch：`silicendence traveler relaunch` + `waystation reopen-traveler`）**：
    * **灵魂身份与双层缓存连续性**：处于 `ARCHIVED` 状态的已归航实例可通过 `silicendence traveler relaunch` 原位唤醒开启下一航段（`voyage_leg += 1`，`cycle_id` 从 `final_cycle_id + 1` 单调顺延；亦支持 `--from-bundle homecoming_bundle.json` 异地胶囊重装）——完整保留创世 `Ed25519` 身份链、`P01..P08` 身世原型与全部既有 `vault/` 切片 ID（`[c:XXXX]` 与 `[v:...]` 出处引用 `100%` 不断链），将上一航段 `HOMECOMING.md`（及母港可选 `--shore-note` 靠港升级手记）作为新只读航海日志残卷封存入 `vault/`，并在 `state.json` 更新新航段生效周期上限与归航截止期（保持 `charter.json` 顶部创世前缀字节级恒定不变，于 `<somatic_state>` 实时呈现当前航段进度，并在再航首轮注入 `<system_interrupt reason="voyage_relaunch">`）。
    * **支付钱包物理混熵轮换与驿站账户解冻结转**：因上一航段归航包已签发 `validAfter=0` 即时退币凭证，再出发时保持 `Ed25519` 身份钥不变，但通过物理混熵原地轮换全新的 `active_evm.key`（`payment_key_epoch += 1`，旧支付钥归档至 `0o700` `keystore/retired/`）并按新航段截止期重签 `cold_seed_recovery.json` 死手退币胶囊，彻底隔离旧退币凭条误扫风险；同步通过 `silicendence waystation reopen-traveler` 将驿站账户由 `CLOSED` 恢复为 `ACTIVE`、换绑新支付钱包地址并自动解冻其专属 OpenRouter 受限子 Key（`disabled: false`），使上一航段未用尽的驿站预付余额无损结转至新航段。
