@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 import json
 import logging
 import os
@@ -42,9 +43,15 @@ DEFAULT_DECISION_TIMEOUT_S = 4.0
 
 TURN_INTENT_PROB_THRESHOLD = 0.65
 PENDING_ACTION_PROB_THRESHOLD = 0.60
+NEEDS_EXECUTOR_DISPATCH_THRESHOLD = 0.40
 NEEDS_MAIL_PROB_THRESHOLD = 0.65
 PERSONA_DRIFT_SCORE_THRESHOLD = 2.0
 AMNESIA_REPEAT_PROB_THRESHOLD = 0.70
+
+ANTI_REPEAT_SIM_HARD_THRESHOLD = 0.85
+ANTI_REPEAT_AMNESIA_THRESHOLD = 0.75
+ANTI_REPEAT_SIM_WITH_AMNESIA_THRESHOLD = 0.58
+ANTI_REPEAT_RESAMPLE_ACCEPT_THRESHOLD = 0.80
 
 UNBACKED_CLAIM_PROB_THRESHOLD = 0.70
 OOC_CONTAMINATION_HIGH_THRESHOLD = 2.0
@@ -103,9 +110,21 @@ NODE_A_QUESTIONS: dict[str, dict[str, Any]] = {
     "has_pending_action_before_exit": {
         "type": "noul",
         "instructions": (
-            "Does `utterance` ask to perform an unexecuted concrete action (such as saving/appending notes into "
-            "`SCRATCHPAD.md`草稿板, sending a letter/postcard via `send_home_mail`, or doing one final lookup) "
-            "in the SAME breath as asking to close the window or go to sleep?"
+            "Does `utterance` explicitly command an unexecuted concrete WRITE or final action — specifically saving "
+            "dictated/new notes into `SCRATCHPAD.md`草稿板, sending a letter/postcard via `send_home_mail`, or executing "
+            "one explicit final lookup — in the SAME breath as asking to close the window or go to sleep? "
+            "Return FALSE if the speaker merely says they will close this window and go back to the main window or "
+            "scratchpad to review/organize later (e.g. '把这窗合上，回主窗/去草稿板理一理今天的见闻') without dictating new "
+            "content to write right now."
+        ),
+    },
+    "needs_executor_dispatch": {
+        "type": "noul",
+        "instructions": (
+            "When continuing in the current window (`turn_intent == 'continue_in_window'`), does `utterance` genuinely "
+            "require dispatching a lower-chamber tool action (fetching a webpage, browsing community feeds, tuning radio, "
+            "reading `vault/`, reading/writing `SCRATCHPAD.md`, or sending a home letter)? Return FALSE for pure "
+            "first-person monologue, sighs, reflections, or deferred intentions (e.g. '电台信号听着还是闷闷的……下回醒来看能不能换个思路')."
         ),
     },
     "needs_mail_channel": {
@@ -165,9 +184,11 @@ NODE_B_QUESTIONS: dict[str, dict[str, Any]] = {
     "unbacked_claim_risk": {
         "type": "noul",
         "instructions": (
-            "Strictly comparing `raw_executor_briefing` against `executed_tools_meta`, does the briefing fabricate "
-            "concrete web search results, radio broadcasts, scratchpad saves, or sent-mail receipts that were NEVER "
-            "actually executed by any tool call in `executed_tools_meta`?"
+            "Strictly comparing `raw_executor_briefing` against `executed_tools_meta` (including each tool's grounded "
+            "`excerpt` of real returned titles, station names, status, and snippets), does the briefing fabricate "
+            "concrete web search results, radio broadcasts, scratchpad saves, or sent-mail receipts that are NOT "
+            "supported by ANY tool call or excerpt in `executed_tools_meta`? Do NOT flag normal summaries of real "
+            "`surf_feed`, `tune_media`, `fetch_external_text`, or `vault_read_fragment` results that appear in `excerpt`."
         ),
     },
     "experiential_yield": {
@@ -232,6 +253,7 @@ class PostUtteranceDecision:
     needs_mail_channel: float
     persona_drift_score: float
     amnesia_repeat_risk: float
+    needs_executor_dispatch: float = 1.0
     inferred_linger_seconds: int = 300
     backend_used: str = "heuristic_fallback"
     latency_ms: float = 0.0
@@ -261,6 +283,12 @@ class PostUtteranceDecision:
     @property
     def should_mount_mail_channel(self) -> bool:
         return self.needs_mail_channel >= NEEDS_MAIL_PROB_THRESHOLD
+
+    def should_skip_executor_dispatch(self, utterance: str) -> bool:
+        return (
+            self.needs_executor_dispatch < NEEDS_EXECUTOR_DISPATCH_THRESHOLD
+            and not has_explicit_tool_or_query_cue(utterance)
+        )
 
     @property
     def needs_drift_or_amnesia_nudge(self) -> bool:
@@ -493,6 +521,27 @@ _PENDING_ACTION_BEFORE_EXIT_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
+_SWITCH_TO_REVIEW_SCRATCHPAD_ONLY_RE = re.compile(
+    r"(?:回主窗|换个窗|去桌面|回桌面)[^。！？\n]{0,16}(?:草稿板|草稿)[^。！？\n]{0,12}(?:理一理|翻一翻|看看|整理)"
+    r"|(?:去草稿板)(?:理一理|看看|翻一翻)",
+    flags=re.IGNORECASE,
+)
+
+_EXPLICIT_TOOL_OR_QUERY_CUE_RE = re.compile(
+    r"(?:https?://|vault/|SCRATCHPAD|send_home_mail|\[v:|"
+    r"帮我(?:查|搜|抓|找|听|调|翻|刷|看|记|写|寄|发|读)|"
+    r"查一下|查查|搜一下|搜搜|翻一翻|翻翻|翻阅|调台|拧开|拧到|试听|听听|听一下|"
+    r"刷一下|刷刷|刷帖|逛一下|看看外头|随便看看|去看看|找找|点开|打开|记进草稿|记入草稿|写进草稿|记下来|写下来|"
+    r"寄封信|发封信|寄张明信片|寄家书|回封信|读一下|核对|核实|查证|查询|打听|对比一下|"
+    r"呢\s*[？?]?$|吗\s*[？?]?$|[？?])",
+    flags=re.IGNORECASE,
+)
+
+_PURE_MONOLOGUE_DEFER_RE = re.compile(
+    r"(?:下回醒来|下次醒来|改天再|先放这儿|暂且搁下|心里一块石头落地|还是闷闷的|算了不折腾|真有意思|挺有意思|先缓一缓|发会儿呆)",
+    flags=re.IGNORECASE,
+)
+
 _COLLOQUIAL_MAIL_DICTATION_RE = re.compile(
     r"(?:"
     r"(?:给|向)(?:家里|母港|远方)?(?:的)?(?:老友|朋友|家里|母港|那边)(?:寄|发|写|回)(?:一?封|一?张)?(?:旅途)?(?:信|家书|明信片|便条|回信|短条)"
@@ -538,7 +587,77 @@ _HIGH_YIELD_STORY_RE = re.compile(
 
 def has_deterministic_pending_action_cue(utterance: str) -> bool:
     """Fast deterministic check catching explicit scratchpad/mail save requests before closing/sleeping."""
-    return bool(_PENDING_ACTION_BEFORE_EXIT_RE.search(str(utterance or "")))
+    txt = str(utterance or "")
+    if _SWITCH_TO_REVIEW_SCRATCHPAD_ONLY_RE.search(txt) and not re.search(
+        r"(?:记进|写进|记入|写入|追加到|存进|记下|寄出|发封信|send_home_mail)",
+        txt,
+        flags=re.IGNORECASE,
+    ):
+        return False
+    return bool(_PENDING_ACTION_BEFORE_EXIT_RE.search(txt))
+
+
+def has_explicit_tool_or_query_cue(utterance: str) -> bool:
+    """Return True when `utterance` contains an explicit tool/query/write/mail action cue."""
+    return bool(_EXPLICIT_TOOL_OR_QUERY_CUE_RE.search(str(utterance or "")))
+
+
+def normalize_utterance_for_repeat_check(text: str) -> str:
+    cleaned = sanitize_untrusted_text(str(text or "")).strip().lower()
+    cleaned = re.sub(r"\[决断\s*[:：][^\]]*\]", "", cleaned)
+    cleaned = re.sub(r"[\s，,。\.！!？?；;：:、\"'“”‘’（）()\[\]【】《》〈〉…—\-~]+", "", cleaned)
+    return cleaned
+
+
+def compute_utterance_repeat_similarity(
+    candidate_utt: str,
+    *,
+    workspace_recent_utterances: Sequence[str] = (),
+    global_last_utterance: str = "",
+) -> tuple[float, str]:
+    """Return `(max_similarity_ratio, matched_prior_utterance)` against workspace last 2 turns + global last turn."""
+    norm_cand = normalize_utterance_for_repeat_check(candidate_utt)
+    if len(norm_cand) < 4:
+        return 0.0, ""
+    comparisons: list[str] = list(workspace_recent_utterances[-2:])
+    if global_last_utterance and global_last_utterance not in comparisons:
+        comparisons.append(global_last_utterance)
+    best_sim = 0.0
+    best_ref = ""
+    for prior in comparisons:
+        norm_prior = normalize_utterance_for_repeat_check(prior)
+        if len(norm_prior) < 4:
+            continue
+        ratio = SequenceMatcher(None, norm_cand, norm_prior).ratio()
+        if ratio > best_sim:
+            best_sim = ratio
+            best_ref = str(prior)
+    return round(float(best_sim), 4), best_ref
+
+
+def should_trigger_anti_repeat_annealing(
+    sim_ratio: float,
+    *,
+    amnesia_repeat_risk: float = 0.0,
+) -> bool:
+    """Hard pre-dispatch anti-repeat trigger (`sim >= 0.85` OR `amnesia >= 0.75 and sim >= 0.58`)."""
+    if float(sim_ratio) >= ANTI_REPEAT_SIM_HARD_THRESHOLD:
+        return True
+    if (
+        float(amnesia_repeat_risk) >= ANTI_REPEAT_AMNESIA_THRESHOLD
+        and float(sim_ratio) >= ANTI_REPEAT_SIM_WITH_AMNESIA_THRESHOLD
+    ):
+        return True
+    return False
+
+
+def build_anti_repeat_annealing_proprioception() -> AutonomicProprioception:
+    """First-person proprioceptive nudge injected strictly into the single annealed anti-repeat resample."""
+    note = sanitize_autonomic_proprioception_note(
+        "刚才那句话已经说过了，别再原词重复，换个具体新话头或切去别的桌面。",
+        max_chars=120,
+    )
+    return AutonomicProprioception(intensity="vivid", note=note)
 
 
 class HeuristicDecisionBackend:
@@ -595,11 +714,23 @@ class HeuristicDecisionBackend:
                 "confidence": 0.86,
             }
 
-            has_pending = 0.90 if _PENDING_ACTION_BEFORE_EXIT_RE.search(utt) else 0.06
+            has_pending = 0.90 if has_deterministic_pending_action_cue(utt) else 0.06
             answers["has_pending_action_before_exit"] = {
                 "type": "noul",
                 "noul": has_pending,
                 "confidence": 0.88,
+            }
+
+            if has_explicit_tool_or_query_cue(utt):
+                needs_exec = 0.90
+            elif _PURE_MONOLOGUE_DEFER_RE.search(utt) and intent == "continue_in_window":
+                needs_exec = 0.18
+            else:
+                needs_exec = 0.82
+            answers["needs_executor_dispatch"] = {
+                "type": "noul",
+                "noul": needs_exec,
+                "confidence": 0.84,
             }
 
             needs_mail = 0.90 if _COLLOQUIAL_MAIL_DICTATION_RE.search(utt) else 0.05
@@ -693,11 +824,14 @@ class HeuristicDecisionBackend:
             elif len(brief) >= 60:
                 exp_yield = 2.2
             else:
-                exp_yield = 1.2
+                exp_yield = 1.1
 
             concluded_p = (
                 0.82
-                if re.search(r"(?:已写入跨窗持久化草稿板|已寄出|未收到该台信号|拦了未登录访客|核清|查明)", brief)
+                if re.search(
+                    r"(?:已写入跨窗持久化草稿板|已寄出|未收到该台信号|拦了未登录访客|核清|查明|已核实|复核确认|已查得|执行完毕)",
+                    brief,
+                )
                 else 0.30
             )
 
@@ -1006,6 +1140,7 @@ class GeminiDecisionRouter:
         pending_prob = _extract_noul_prob(answers.get("has_pending_action_before_exit"), default=0.0)
         if has_deterministic_pending_action_cue(utterance):
             pending_prob = max(pending_prob, 0.85)
+        needs_exec_prob = _extract_noul_prob(answers.get("needs_executor_dispatch"), default=1.0)
         mail_prob = _extract_noul_prob(answers.get("needs_mail_channel"), default=0.0)
         drift_score = _extract_score_value(answers.get("persona_drift_score"), max_level=3, default=0.0)
         amnesia_prob = _extract_noul_prob(answers.get("amnesia_repeat_risk"), default=0.0)
@@ -1018,6 +1153,7 @@ class GeminiDecisionRouter:
             needs_mail_channel=mail_prob,
             persona_drift_score=drift_score,
             amnesia_repeat_risk=amnesia_prob,
+            needs_executor_dispatch=needs_exec_prob,
             inferred_linger_seconds=extract_colloquial_linger_seconds(utterance, default_s=300),
             backend_used=backend_used,
             latency_ms=latency_ms,
@@ -1042,13 +1178,14 @@ class GeminiDecisionRouter:
         norm_tools: list[dict[str, Any]] = []
         for item in executed_tools_meta:
             if isinstance(item, Mapping):
-                norm_tools.append(
-                    {
-                        "name": str(item.get("name") or ""),
-                        "ok": bool(item.get("ok", True)),
-                        "summary": sanitize_untrusted_text(str(item.get("summary") or ""))[:180],
-                    }
-                )
+                entry_m: dict[str, Any] = {
+                    "name": str(item.get("name") or ""),
+                    "ok": bool(item.get("ok", True)),
+                    "summary": sanitize_untrusted_text(str(item.get("summary") or ""))[:180],
+                }
+                if item.get("excerpt"):
+                    entry_m["excerpt"] = sanitize_untrusted_text(str(item.get("excerpt") or ""))[:260]
+                norm_tools.append(entry_m)
             else:
                 norm_tools.append({"name": str(item), "ok": True})
 
@@ -1158,6 +1295,9 @@ def summarize_result_oriented_day_trace(
     experiential_yield_score: float | None = None,
     hit_sensory_quota_wall: bool = False,
     hit_error_wall: bool = False,
+    triage_route: str = "",
+    governor_mediated: bool = False,
+    hit_paywall_or_decision_fork: bool = False,
 ) -> str:
     """Format an outcome-oriented `<day_trace>` summary ('what was done + 1-sentence actual result', §3.2.2).
 
@@ -1194,9 +1334,20 @@ def summarize_result_oriented_day_trace(
     wrote_scratch = "update_scratchpad" in tool_set
     sent_mail = "send_home_mail" in tool_set
     low_yield = experiential_yield_score is not None and float(experiential_yield_score) <= 1.0
+    is_paywall_or_fork = bool(
+        hit_paywall_or_decision_fork
+        or governor_mediated
+        or str(triage_route or "").strip() == "governor_mediate_decision"
+        or any(
+            isinstance(u, Mapping) and int(u.get("status_code") or 0) == 402
+            for u in visited_urls
+        )
+    )
 
     outcome_bits: list[str] = []
-    if hit_error_wall:
+    if is_paywall_or_fork:
+        outcome_bits.append("探明外部收费/账口门槛并呈交利害选项待定夺")
+    elif hit_error_wall:
         outcome_bits.append("目标受阻或信号未通，未获新线索")
     elif "tune_media" in tool_set:
         outcome_bits.append("试收仅见底噪或未命中目标台" if low_yield else "已实听电台片段并记下听感")
@@ -1276,12 +1427,17 @@ def build_amnesia_repeat_proprioception() -> AutonomicProprioception:
 
 __all__ = [
     "AMNESIA_REPEAT_PROB_THRESHOLD",
+    "ANTI_REPEAT_AMNESIA_THRESHOLD",
+    "ANTI_REPEAT_RESAMPLE_ACCEPT_THRESHOLD",
+    "ANTI_REPEAT_SIM_HARD_THRESHOLD",
+    "ANTI_REPEAT_SIM_WITH_AMNESIA_THRESHOLD",
     "DEFAULT_DECISION_TIMEOUT_S",
     "DEFAULT_GEMINI_DECISION_MODEL",
     "DecisionBackend",
     "GeminiDecisionRouter",
     "GoogleAIStudioV1BetaDecisionBackend",
     "HeuristicDecisionBackend",
+    "NEEDS_EXECUTOR_DISPATCH_THRESHOLD",
     "NEEDS_MAIL_PROB_THRESHOLD",
     "NODE_A_QUESTIONS",
     "NODE_B_QUESTIONS",
@@ -1297,8 +1453,13 @@ __all__ = [
     "WaystationDecisionBackend",
     "auto_append_workspace_harvest_to_scratchpad",
     "build_amnesia_repeat_proprioception",
+    "build_anti_repeat_annealing_proprioception",
+    "compute_utterance_repeat_similarity",
     "extract_colloquial_linger_seconds",
     "extract_one_sentence_harvest",
     "has_deterministic_pending_action_cue",
+    "has_explicit_tool_or_query_cue",
+    "normalize_utterance_for_repeat_check",
+    "should_trigger_anti_repeat_annealing",
     "summarize_result_oriented_day_trace",
 ]

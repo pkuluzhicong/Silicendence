@@ -295,6 +295,7 @@ class OrganSubsidizedEventRecord:
     organ_cost_nano_usd: int
     balance_after_nano_usd: int
     created_at_utc: str
+    organ_output_tokens: int = 0
     traveler_billed_cost_nano_usd: int = 0
 
     @property
@@ -415,6 +416,7 @@ class WaystationLedger:
                     requested_model TEXT NOT NULL,
                     response_model TEXT NOT NULL,
                     organ_input_tokens INTEGER NOT NULL DEFAULT 0,
+                    organ_output_tokens INTEGER NOT NULL DEFAULT 0,
                     organ_cost_nano_usd INTEGER NOT NULL DEFAULT 0,
                     balance_after_nano_usd INTEGER NOT NULL DEFAULT 0,
                     created_at_utc TEXT NOT NULL
@@ -459,6 +461,14 @@ class WaystationLedger:
                 conn.execute(
                     "UPDATE usage_events SET upstream_cost_nano_usd = cost_nano_usd "
                     "WHERE upstream_cost_nano_usd = 0 AND cost_nano_usd > 0;"
+                )
+            organ_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(organ_subsidized_events);").fetchall()
+            }
+            if "organ_output_tokens" not in organ_cols:
+                conn.execute(
+                    "ALTER TABLE organ_subsidized_events ADD COLUMN organ_output_tokens INTEGER NOT NULL DEFAULT 0;"
                 )
             conn.commit()
         finally:
@@ -900,10 +910,12 @@ class WaystationLedger:
         response_model: str,
         organ_input_tokens: int,
         organ_cost_nano_usd: int,
+        organ_output_tokens: int = 0,
         now: datetime | None = None,
     ) -> OrganSubsidizedEventRecord:
-        """Record a Mother-Port organ-subsidized call (`/v1/decisions`) with STRICTLY `$0.000000` personal deduction."""
+        """Record a Mother-Port organ-subsidized call (`/v1/decisions`, `/v1/sensory/audio`) with STRICTLY `$0.000000` personal deduction."""
         clean_in_tok = max(0, int(organ_input_tokens))
+        clean_out_tok = max(0, int(organ_output_tokens))
         clean_organ_cost = max(0, int(organ_cost_nano_usd))
         now_iso = format_utc_iso(now or datetime.now(timezone.utc))
         conn = self._connect()
@@ -920,8 +932,8 @@ class WaystationLedger:
                 """
                 INSERT INTO organ_subsidized_events (
                     traveler_id, endpoint, requested_model, response_model,
-                    organ_input_tokens, organ_cost_nano_usd, balance_after_nano_usd, created_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    organ_input_tokens, organ_output_tokens, organ_cost_nano_usd, balance_after_nano_usd, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     traveler_id,
@@ -929,6 +941,7 @@ class WaystationLedger:
                     str(requested_model),
                     str(response_model),
                     clean_in_tok,
+                    clean_out_tok,
                     clean_organ_cost,
                     int(traveler.balance_nano_usd),
                     now_iso,
@@ -943,6 +956,7 @@ class WaystationLedger:
                 requested_model=str(requested_model),
                 response_model=str(response_model),
                 organ_input_tokens=clean_in_tok,
+                organ_output_tokens=clean_out_tok,
                 organ_cost_nano_usd=clean_organ_cost,
                 balance_after_nano_usd=int(traveler.balance_nano_usd),
                 created_at_utc=now_iso,
@@ -1379,7 +1393,18 @@ class WaystationLedger:
                        COALESCE(SUM(organ_input_tokens), 0) AS sum_organ_in,
                        COALESCE(SUM(organ_cost_nano_usd), 0) AS sum_organ_cost
                   FROM organ_subsidized_events
-                 WHERE traveler_id = ?
+                 WHERE traveler_id = ? AND endpoint = '/v1/decisions'
+                """,
+                (traveler_id,),
+            ).fetchall()[0]
+            audio_organ_agg = conn.execute(
+                """
+                SELECT COUNT(*) AS organ_call_count,
+                       COALESCE(SUM(organ_input_tokens), 0) AS sum_organ_in,
+                       COALESCE(SUM(organ_output_tokens), 0) AS sum_organ_out,
+                       COALESCE(SUM(organ_cost_nano_usd), 0) AS sum_organ_cost
+                  FROM organ_subsidized_events
+                 WHERE traveler_id = ? AND endpoint = '/v1/sensory/audio'
                 """,
                 (traveler_id,),
             ).fetchall()[0]
@@ -1396,6 +1421,10 @@ class WaystationLedger:
         organ_calls = int(organ_agg["organ_call_count"]) if organ_agg is not None else 0
         organ_in_tok = int(organ_agg["sum_organ_in"]) if organ_agg is not None else 0
         organ_cost_nano = int(organ_agg["sum_organ_cost"]) if organ_agg is not None else 0
+        audio_calls = int(audio_organ_agg["organ_call_count"]) if audio_organ_agg is not None else 0
+        audio_in_tok = int(audio_organ_agg["sum_organ_in"]) if audio_organ_agg is not None else 0
+        audio_out_tok = int(audio_organ_agg["sum_organ_out"]) if audio_organ_agg is not None else 0
+        audio_cost_nano = int(audio_organ_agg["sum_organ_cost"]) if audio_organ_agg is not None else 0
 
         summary: dict[str, Any] = {
             "traveler_id": traveler.traveler_id,
@@ -1427,6 +1456,15 @@ class WaystationLedger:
                 "organ_input_tokens": organ_in_tok,
                 "organ_cost_nano_usd": organ_cost_nano,
                 "organ_cost_usd": round(nano_usd_to_usd_float(organ_cost_nano), 9),
+                "traveler_billed_cost_usd": 0.0,
+            },
+            "organ_subsidized_sensory_audio": {
+                "organ_subsidized": True,
+                "call_count": audio_calls,
+                "organ_input_tokens": audio_in_tok,
+                "organ_output_tokens": audio_out_tok,
+                "organ_cost_nano_usd": audio_cost_nano,
+                "organ_cost_usd": round(nano_usd_to_usd_float(audio_cost_nano), 9),
                 "traveler_billed_cost_usd": 0.0,
             },
             "recent_topup_tx_hashes": recent_tx,

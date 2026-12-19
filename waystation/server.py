@@ -59,6 +59,7 @@ from waystation.auth import (
     HDR_COST_USD,
     HDR_ORGAN_COST_USD,
     HDR_ORGAN_INPUT_TOKENS,
+    HDR_ORGAN_OUTPUT_TOKENS,
     HDR_ORGAN_SUBSIDIZED,
     HDR_UPSTREAM_COST_USD,
     WaystationAuthError,
@@ -101,6 +102,7 @@ DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_WAYSTATION_HOST = "127.0.0.1"
 DEFAULT_WAYSTATION_PORT = 8787
 MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB hard request body limit
+MAX_SENSORY_AUDIO_BODY_BYTES = 8 * 1024 * 1024  # 8 MiB limit for multi-turn native audio WAV payloads
 MAX_HTTP_HEADER_BYTES = 32 * 1024  # 32 KiB hard request header limit
 DEFAULT_MIN_TOPUP_USD = 0.01
 DEFAULT_MAX_TOPUP_USD = 10.00
@@ -114,6 +116,7 @@ OnchainBroadcasterFn = Callable[
 
 
 _DEEPSEEK_CHAT_BRIDGE_SPLIT_RE = re.compile(r"(<｜User｜>|<｜Assistant｜>)")
+_OPENROUTER_UPSTREAM_PROVIDER_ERR_RE = re.compile(r"Upstream error from ([A-Za-z0-9 _.-]{2,40}):")
 _CHATML_CHAT_BRIDGE_SPLIT_RE = re.compile(r"<\|im_start\|>(system|user|assistant)\n")
 
 _CHAT_BRIDGE_TRAVELER_SYSTEM_ANCHOR = (
@@ -454,6 +457,7 @@ WAYSTATION_DEFAULT_PRICING_USD_PER_1M: dict[str, tuple[float, float, float | Non
 }
 
 DEFAULT_DECISION_MODEL = "google/gemini-decision-2"
+DEFAULT_SENSORY_AUDIO_MODEL = "google/gemini-3.8-flash"
 DEFAULT_GOOGLE_AI_STUDIO_V1BETA_URL = "https://generativelanguage.googleapis.com/v1beta"
 _CHOICE_CATCHALL_KEYS = frozenset({"other", "none", "fallback", "unknown", "catch_all", "neither"})
 
@@ -938,13 +942,18 @@ class WaystationApp:
         clean_path, _, raw_query = raw_path_str.partition("?")
         clean_path = clean_path or "/"
 
-        if len(body) > self.max_body_bytes:
+        eff_max_body = (
+            max(self.max_body_bytes, MAX_SENSORY_AUDIO_BODY_BYTES)
+            if (clean_method == "POST" and clean_path == "/v1/sensory/audio")
+            else self.max_body_bytes
+        )
+        if len(body) > eff_max_body:
             return WaystationHTTPResponse.json_response(
                 413,
                 {
                     "error": "waystation_payload_too_large",
-                    "max_body_bytes": self.max_body_bytes,
-                    "message": f"Request body exceeds {self.max_body_bytes} bytes limit.",
+                    "max_body_bytes": eff_max_body,
+                    "message": f"Request body exceeds {eff_max_body} bytes limit.",
                 },
             )
 
@@ -971,6 +980,7 @@ class WaystationApp:
             ("POST", "/v1/completions"),
             ("POST", "/v1/chat/completions"),
             ("POST", "/v1/decisions"),
+            ("POST", "/v1/sensory/audio"),
             ("POST", "/v1/close-session"),
             ("GET", "/v1/social/catalog"),
             ("GET", "/v1/social/feed"),
@@ -1031,6 +1041,13 @@ class WaystationApp:
 
         if clean_method == "POST" and clean_path == "/v1/decisions":
             return await self._handle_decisions_proxy(
+                traveler,
+                body=body,
+                now_dt=now_dt,
+            )
+
+        if clean_method == "POST" and clean_path == "/v1/sensory/audio":
+            return await self._handle_sensory_audio_proxy(
                 traveler,
                 body=body,
                 now_dt=now_dt,
@@ -1394,23 +1411,39 @@ class WaystationApp:
                     upstream_payload.pop("stop", None)
                 bridged_native_to_chat = True
 
-        if (endpoint == "/v1/completions" or bridged_native_to_chat) and "openrouter.ai" in self.openrouter_base_url.lower():
-            raw_lp = upstream_payload.get("logprobs")
-            if isinstance(raw_lp, int) and not isinstance(raw_lp, bool):
-                if raw_lp > 0:
-                    upstream_payload["logprobs"] = True
-                    upstream_payload.setdefault("top_logprobs", max(1, min(20, int(raw_lp))))
-                else:
-                    upstream_payload["logprobs"] = False
-            if upstream_payload.get("logprobs") is True and not bridged_native_to_chat:
-                prov_obj = upstream_payload.get("provider")
-                if isinstance(prov_obj, dict):
-                    upstream_payload["provider"] = {**prov_obj, "require_parameters": True}
-                elif prov_obj is None:
-                    upstream_payload["provider"] = {"require_parameters": True}
-            if (
-                "reasoning" not in upstream_payload
-                and requested_model.lower() not in self._completions_reasoning_unsupported_models
+        low_req_model = requested_model.strip().lower()
+        is_deepseek_v3_non_reasoner = (
+            "deepseek" in low_req_model
+            and "v3" in low_req_model
+            and "r1" not in low_req_model
+            and "reasoner" not in low_req_model
+        )
+        if "openrouter.ai" in self.openrouter_base_url.lower():
+            if endpoint == "/v1/completions" or bridged_native_to_chat:
+                raw_lp = upstream_payload.get("logprobs")
+                if isinstance(raw_lp, int) and not isinstance(raw_lp, bool):
+                    if raw_lp > 0:
+                        upstream_payload["logprobs"] = True
+                        upstream_payload.setdefault("top_logprobs", max(1, min(20, int(raw_lp))))
+                    else:
+                        upstream_payload["logprobs"] = False
+                if upstream_payload.get("logprobs") is True and not bridged_native_to_chat:
+                    prov_obj = upstream_payload.get("provider")
+                    if isinstance(prov_obj, dict):
+                        upstream_payload["provider"] = {**prov_obj, "require_parameters": True}
+                    elif prov_obj is None:
+                        upstream_payload["provider"] = {"require_parameters": True}
+                if (
+                    "reasoning" not in upstream_payload
+                    and low_req_model not in self._completions_reasoning_unsupported_models
+                ):
+                    upstream_payload["reasoning"] = {"enabled": False}
+                    server_injected_reasoning = True
+            elif (
+                endpoint == "/v1/chat/completions"
+                and is_deepseek_v3_non_reasoner
+                and "reasoning" not in upstream_payload
+                and low_req_model not in self._completions_reasoning_unsupported_models
             ):
                 upstream_payload["reasoning"] = {"enabled": False}
                 server_injected_reasoning = True
@@ -1426,40 +1459,93 @@ class WaystationApp:
             "Content-Type": "application/json",
         }
 
+        is_openrouter = "openrouter.ai" in self.openrouter_base_url.lower()
+        max_provider_failovers = 2 if is_openrouter else 0
+        ignored_providers: list[str] = []
+        up_resp: httpx.Response | None = None
+        up_data: Any = None
+        response_model = requested_model
         try:
             async with httpx.AsyncClient(
                 timeout=self._upstream_timeout_s,
                 transport=self._upstream_transport,
             ) as client:
-                up_resp = await client.post(
-                    upstream_url,
-                    headers=upstream_headers,
-                    json=upstream_payload,
-                )
-                if (
-                    server_injected_reasoning
-                    and up_resp.status_code in (400, 422)
-                    and _mentions_reasoning_param(up_resp.text)
-                ):
-                    self._completions_reasoning_unsupported_models.add(requested_model.lower())
-                    upstream_payload.pop("reasoning", None)
+                for _failover_attempt in range(max_provider_failovers + 1):
                     up_resp = await client.post(
                         upstream_url,
                         headers=upstream_headers,
                         json=upstream_payload,
                     )
-                if (
-                    bridged_native_to_chat
-                    and up_resp.status_code in (400, 404, 422)
-                    and upstream_payload.get("logprobs") is True
-                ):
-                    upstream_payload.pop("logprobs", None)
-                    upstream_payload.pop("top_logprobs", None)
-                    up_resp = await client.post(
-                        upstream_url,
-                        headers=upstream_headers,
-                        json=upstream_payload,
-                    )
+                    if (
+                        server_injected_reasoning
+                        and up_resp.status_code in (400, 422)
+                        and _mentions_reasoning_param(up_resp.text)
+                    ):
+                        self._completions_reasoning_unsupported_models.add(requested_model.lower())
+                        upstream_payload.pop("reasoning", None)
+                        server_injected_reasoning = False
+                        up_resp = await client.post(
+                            upstream_url,
+                            headers=upstream_headers,
+                            json=upstream_payload,
+                        )
+                    if (
+                        bridged_native_to_chat
+                        and up_resp.status_code in (400, 404, 422)
+                        and upstream_payload.get("logprobs") is True
+                    ):
+                        upstream_payload.pop("logprobs", None)
+                        upstream_payload.pop("top_logprobs", None)
+                        up_resp = await client.post(
+                            upstream_url,
+                            headers=upstream_headers,
+                            json=upstream_payload,
+                        )
+
+                    # Detect unhealthy OpenRouter provider errors wrapped in 502/503/504 or HTTP 200 empty `choices`
+                    err_probe_text: str | None = None
+                    if up_resp.status_code in (502, 503, 504):
+                        err_probe_text = up_resp.text[:2000]
+                        up_data = None
+                    elif up_resp.status_code == 200:
+                        try:
+                            parsed_try = up_resp.json()
+                        except Exception:
+                            parsed_try = None
+                            up_data = None
+                        else:
+                            up_data = parsed_try
+                            if isinstance(parsed_try, dict):
+                                ch_try = parsed_try.get("choices")
+                                if not (isinstance(ch_try, list) and len(ch_try) > 0):
+                                    err_obj_try = parsed_try.get("error")
+                                    err_probe_text = (
+                                        json.dumps(err_obj_try, ensure_ascii=False)[:1000]
+                                        if err_obj_try is not None
+                                        else json.dumps(parsed_try, ensure_ascii=False)[:1000]
+                                    )
+                    else:
+                        up_data = None
+
+                    if is_openrouter and err_probe_text and len(ignored_providers) < max_provider_failovers:
+                        m_prov = _OPENROUTER_UPSTREAM_PROVIDER_ERR_RE.search(err_probe_text)
+                        if m_prov:
+                            bad_prov = m_prov.group(1).strip()
+                            if bad_prov and bad_prov not in ignored_providers:
+                                ignored_providers.append(bad_prov)
+                                existing_prov = upstream_payload.get("provider")
+                                upstream_payload["provider"] = {
+                                    **(existing_prov if isinstance(existing_prov, dict) else {}),
+                                    "ignore": list(ignored_providers),
+                                    "allow_fallbacks": True,
+                                }
+                                logger.warning(
+                                    "Waystation %s OpenRouter failover: ignoring unhealthy provider %r and retrying",
+                                    endpoint,
+                                    bad_prov,
+                                )
+                                continue
+                    break
         except httpx.HTTPError as exc:
             return WaystationHTTPResponse.json_response(
                 502,
@@ -1474,6 +1560,7 @@ class WaystationApp:
                 extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
             )
 
+        assert up_resp is not None
         if up_resp.status_code >= 400:
             safe_text = self._scrub_server_secrets(
                 up_resp.text[:2000],
@@ -1496,14 +1583,15 @@ class WaystationApp:
                 extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
             )
 
-        try:
-            up_data = up_resp.json()
-        except Exception as exc:
-            return WaystationHTTPResponse.json_response(
-                502,
-                {"error": "waystation_upstream_invalid_json", "message": f"Invalid upstream JSON: {exc}"},
-                extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
-            )
+        if up_data is None:
+            try:
+                up_data = up_resp.json()
+            except Exception as exc:
+                return WaystationHTTPResponse.json_response(
+                    502,
+                    {"error": "waystation_upstream_invalid_json", "message": f"Invalid upstream JSON: {exc}"},
+                    extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+                )
         if not isinstance(up_data, dict):
             return WaystationHTTPResponse.json_response(
                 502,
@@ -1523,6 +1611,31 @@ class WaystationApp:
                     "response_model": response_model,
                     "message": str(exc),
                 },
+                extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+            )
+
+        choices_list = up_data.get("choices")
+        if not (isinstance(choices_list, list) and len(choices_list) > 0):
+            raw_err = up_data.get("error")
+            raw_err_str = (
+                json.dumps(raw_err, ensure_ascii=False)[:600]
+                if raw_err is not None
+                else json.dumps(up_data, ensure_ascii=False)[:600]
+            )
+            safe_err = self._scrub_server_secrets(
+                raw_err_str,
+                traveler=traveler,
+                extra_secrets=(openrouter_key,),
+            )
+            logger.warning(
+                "Waystation %s upstream returned HTTP 200 without choices (model=%s): %s",
+                endpoint,
+                requested_model,
+                safe_err,
+            )
+            return WaystationHTTPResponse.json_response(
+                502,
+                {"error": "waystation_upstream_empty_choices", "message": safe_err},
                 extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
             )
 
@@ -2031,6 +2144,304 @@ class WaystationApp:
             extra_headers=resp_headers,
         )
 
+    @staticmethod
+    def _convert_openai_messages_to_gemini_audio_payload(
+        messages: list[dict[str, Any]],
+        *,
+        temperature: float,
+        max_tokens: int,
+    ) -> dict[str, Any]:
+        sys_parts: list[dict[str, Any]] = []
+        contents: list[dict[str, Any]] = []
+        for msg in messages:
+            if not isinstance(msg, Mapping):
+                continue
+            role = str(msg.get("role") or "user").strip().lower()
+            raw_content = msg.get("content")
+            parts: list[dict[str, Any]] = []
+            if isinstance(raw_content, str):
+                if raw_content:
+                    parts.append({"text": raw_content})
+            elif isinstance(raw_content, list):
+                for blk in raw_content:
+                    if not isinstance(blk, Mapping):
+                        continue
+                    btype = str(blk.get("type") or "").strip().lower()
+                    if btype == "text":
+                        txt = str(blk.get("text") or "")
+                        if txt:
+                            parts.append({"text": txt})
+                    elif btype == "input_audio":
+                        aud = blk.get("input_audio")
+                        if isinstance(aud, Mapping) and str(aud.get("data") or "").strip():
+                            fmt = str(aud.get("format") or "wav").strip().lower() or "wav"
+                            mime = f"audio/{'mpeg' if fmt == 'mp3' else fmt}"
+                            parts.append({"inlineData": {"mimeType": mime, "data": str(aud["data"]).strip()}})
+            if not parts:
+                continue
+            if role == "system":
+                sys_parts.extend(parts)
+            else:
+                g_role = "model" if role == "assistant" else "user"
+                contents.append({"role": g_role, "parts": parts})
+        payload: dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": {
+                "temperature": float(temperature),
+                "maxOutputTokens": int(max_tokens),
+            },
+        }
+        if sys_parts:
+            payload["systemInstruction"] = {"parts": sys_parts}
+        return payload
+
+    async def _handle_sensory_audio_proxy(
+        self,
+        traveler: TravelerAccountRecord,
+        *,
+        body: bytes,
+        now_dt: datetime,
+    ) -> WaystationHTTPResponse:
+        """Mother-Port organ-subsidized `POST /v1/sensory/audio` (`$0.000000 USDC` charged to Traveler personal balance)."""
+        try:
+            req_payload = json.loads(body.decode("utf-8"))
+        except Exception as exc:
+            return WaystationHTTPResponse.json_response(
+                400,
+                {"error": "waystation_invalid_json", "message": f"Malformed JSON payload: {exc}"},
+                extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+            )
+        if not isinstance(req_payload, dict):
+            return WaystationHTTPResponse.json_response(
+                400,
+                {"error": "waystation_invalid_json", "message": "Sensory audio payload must be a JSON object."},
+                extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+            )
+
+        messages = req_payload.get("messages")
+        if not isinstance(messages, list) or not messages:
+            return WaystationHTTPResponse.json_response(
+                400,
+                {"error": "waystation_invalid_messages", "message": "'messages' must be a non-empty JSON array."},
+                extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+            )
+
+        env_audio_model = os.environ.get("WAYSTATION_SENSORY_AUDIO_MODEL", "").strip()
+        requested_model = (
+            str(req_payload.get("model") or env_audio_model or DEFAULT_SENSORY_AUDIO_MODEL).strip()
+            or DEFAULT_SENSORY_AUDIO_MODEL
+        )
+        try:
+            eff_temp = max(0.0, min(1.5, float(req_payload.get("temperature", 0.2))))
+        except (TypeError, ValueError):
+            eff_temp = 0.2
+        try:
+            eff_max_tokens = max(32, min(2048, int(req_payload.get("max_tokens", 768))))
+        except (TypeError, ValueError):
+            eff_max_tokens = 768
+
+        organ_or_key = ""
+        organ_err_msg = ""
+        try:
+            organ_or_key = await self._resolve_organ_openrouter_key_optional(now_dt=now_dt)
+        except Exception as exc:
+            organ_err_msg = self._scrub_server_secrets(str(exc), traveler=traveler)
+        google_key = self._resolve_google_ai_studio_key_optional()
+        if not organ_or_key and not google_key:
+            return WaystationHTTPResponse.json_response(
+                503,
+                {
+                    "error": "waystation_organ_upstream_unconfigured",
+                    "message": organ_err_msg or "Waystation organ upstream API key is not configured.",
+                },
+                extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+            )
+
+        audio_timeout = min(45.0, self._upstream_timeout_s)
+        response_model = requested_model
+        upstream_driver = ""
+        reply_text = ""
+        in_tok = 0
+        out_tok = 0
+        cached_tok = 0
+        organ_cost_nano: int | None = None
+        up_status = 502
+        up_err_text = ""
+
+        if organ_or_key:
+            or_url = f"{self.openrouter_base_url}/chat/completions"
+            or_headers = {
+                "Authorization": f"Bearer {organ_or_key}",
+                "Content-Type": "application/json",
+            }
+            or_payload = {
+                "model": requested_model,
+                "messages": messages,
+                "temperature": eff_temp,
+                "max_tokens": eff_max_tokens,
+            }
+            try:
+                async with httpx.AsyncClient(timeout=audio_timeout, transport=self._upstream_transport) as client:
+                    or_resp = await client.post(or_url, headers=or_headers, json=or_payload)
+                up_status = or_resp.status_code
+                if or_resp.status_code < 400:
+                    parsed_or = or_resp.json()
+                    if isinstance(parsed_or, dict):
+                        choices = parsed_or.get("choices") or []
+                        if choices and isinstance(choices[0], Mapping):
+                            msg_obj = choices[0].get("message") or {}
+                            raw_c = msg_obj.get("content") if isinstance(msg_obj, Mapping) else ""
+                            if isinstance(raw_c, str):
+                                reply_text = raw_c.strip()
+                            elif isinstance(raw_c, list):
+                                reply_text = "".join(
+                                    str(b.get("text") or "")
+                                    for b in raw_c
+                                    if isinstance(b, Mapping) and b.get("type") == "text"
+                                ).strip()
+                        response_model = str(parsed_or.get("model") or requested_model)
+                        usage_obj = parsed_or.get("usage") if isinstance(parsed_or.get("usage"), Mapping) else {}
+                        in_tok = max(0, int(usage_obj.get("prompt_tokens", usage_obj.get("input_tokens", 0)) or 0))
+                        out_tok = max(0, int(usage_obj.get("completion_tokens", usage_obj.get("output_tokens", 0)) or 0))
+                        details = (
+                            usage_obj.get("prompt_tokens_details")
+                            if isinstance(usage_obj.get("prompt_tokens_details"), Mapping)
+                            else {}
+                        )
+                        cached_tok = max(0, int(details.get("cached_tokens", usage_obj.get("cached_tokens", 0)) or 0))
+                        raw_cost = usage_obj.get("cost") if usage_obj.get("cost") is not None else usage_obj.get("total_cost")
+                        if raw_cost is not None and not isinstance(raw_cost, bool):
+                            try:
+                                organ_cost_nano = usd_to_nano_usd(raw_cost)
+                            except (ValueError, InvalidOperation):
+                                organ_cost_nano = None
+                        if reply_text:
+                            upstream_driver = "openrouter_native_audio"
+                        else:
+                            up_err_text = "OpenRouter native audio response contained empty text."
+                else:
+                    up_err_text = self._scrub_server_secrets(
+                        or_resp.text[:1500],
+                        traveler=traveler,
+                        extra_secrets=(organ_or_key,),
+                    )
+            except Exception as exc:
+                up_err_text = self._scrub_server_secrets(
+                    f"OpenRouter native audio transport error: {exc}",
+                    traveler=traveler,
+                    extra_secrets=(organ_or_key,),
+                )
+
+        if not upstream_driver and google_key:
+            g_model = requested_model.split("/", 1)[-1] if "/" in requested_model else requested_model
+            g_url = f"{self.google_ai_studio_base_url}/models/{g_model}:generateContent"
+            g_headers = {
+                "x-goog-api-key": google_key,
+                "Content-Type": "application/json",
+            }
+            g_payload = self._convert_openai_messages_to_gemini_audio_payload(
+                messages,
+                temperature=eff_temp,
+                max_tokens=eff_max_tokens,
+            )
+            try:
+                async with httpx.AsyncClient(timeout=audio_timeout, transport=self._upstream_transport) as client:
+                    g_resp = await client.post(g_url, headers=g_headers, json=g_payload)
+                up_status = g_resp.status_code
+                if g_resp.status_code < 400:
+                    parsed_g = g_resp.json()
+                    if isinstance(parsed_g, dict):
+                        cands = parsed_g.get("candidates") or []
+                        if cands and isinstance(cands[0], Mapping):
+                            g_parts = ((cands[0].get("content") or {}).get("parts") or [])
+                            reply_text = "".join(
+                                str(p.get("text") or "") for p in g_parts if isinstance(p, Mapping)
+                            ).strip()
+                        g_usage = parsed_g.get("usageMetadata") if isinstance(parsed_g.get("usageMetadata"), Mapping) else {}
+                        in_tok = max(0, int(g_usage.get("promptTokenCount", 0) or 0))
+                        out_tok = max(0, int(g_usage.get("candidatesTokenCount", 0) or 0))
+                        cached_tok = max(0, int(g_usage.get("cachedContentTokenCount", 0) or 0))
+                        response_model = requested_model
+                        if reply_text:
+                            upstream_driver = "google_ai_studio_v1beta_audio"
+                        else:
+                            up_err_text = "Google AI Studio native audio response contained empty text."
+                else:
+                    up_err_text = self._scrub_server_secrets(
+                        g_resp.text[:1500],
+                        traveler=traveler,
+                        extra_secrets=(google_key,),
+                    )
+            except Exception as exc:
+                up_err_text = self._scrub_server_secrets(
+                    f"Google AI Studio native audio transport error: {exc}",
+                    traveler=traveler,
+                    extra_secrets=(google_key,),
+                )
+
+        if not upstream_driver:
+            return WaystationHTTPResponse.json_response(
+                up_status,
+                {
+                    "error": "waystation_sensory_audio_upstream_error",
+                    "message": up_err_text or "Native audio sensory upstream failed.",
+                },
+                extra_headers=self._balance_headers(traveler.balance_nano_usd, cost_nano_usd=0),
+            )
+
+        if organ_cost_nano is None:
+            organ_cost_nano = compute_fallback_nano_usd_cost(
+                response_model,
+                prompt_tokens=in_tok,
+                completion_tokens=out_tok,
+                cached_tokens=cached_tok,
+            )
+
+        organ_evt = self.ledger.record_organ_subsidized_usage(
+            traveler_id=traveler.traveler_id,
+            endpoint="/v1/sensory/audio",
+            requested_model=requested_model,
+            response_model=response_model,
+            organ_input_tokens=in_tok,
+            organ_output_tokens=out_tok,
+            organ_cost_nano_usd=organ_cost_nano,
+            now=now_dt,
+        )
+
+        out_payload: dict[str, Any] = {
+            "ok": True,
+            "text": reply_text,
+            "model": response_model,
+            "provider": "waystation_native_audio",
+            "upstream_driver": upstream_driver,
+            "usage": {
+                "prompt_tokens": int(organ_evt.organ_input_tokens),
+                "completion_tokens": int(organ_evt.organ_output_tokens),
+                "total_tokens": int(organ_evt.organ_input_tokens + organ_evt.organ_output_tokens),
+            },
+            "organ_subsidized": True,
+            "organ_input_tokens": int(organ_evt.organ_input_tokens),
+            "organ_output_tokens": int(organ_evt.organ_output_tokens),
+            "organ_cost_usd": organ_evt.organ_cost_usd,
+            "traveler_billed_cost_usd": 0.0,
+        }
+        resp_headers = {
+            **self._balance_headers(
+                organ_evt.balance_after_nano_usd,
+                cost_nano_usd=0,
+                upstream_cost_nano_usd=0,
+            ),
+            HDR_ORGAN_SUBSIDIZED: "true",
+            HDR_ORGAN_INPUT_TOKENS: str(int(organ_evt.organ_input_tokens)),
+            HDR_ORGAN_OUTPUT_TOKENS: str(int(organ_evt.organ_output_tokens)),
+            HDR_ORGAN_COST_USD: format_nano_usd(organ_evt.organ_cost_nano_usd),
+        }
+        return WaystationHTTPResponse.json_response(
+            200,
+            out_payload,
+            extra_headers=resp_headers,
+        )
+
     async def _handle_close_session(
         self,
         traveler: TravelerAccountRecord,
@@ -2115,6 +2526,12 @@ async def _read_http11_request(
         return "", "", {}, b"", 400
     method = parts[0].strip().upper()
     target_path = parts[1].strip()
+    clean_req_path = target_path.partition("?")[0] or "/"
+    eff_max_body_bytes = (
+        max(max_body_bytes, MAX_SENSORY_AUDIO_BODY_BYTES)
+        if (method == "POST" and clean_req_path == "/v1/sensory/audio")
+        else max_body_bytes
+    )
 
     headers: dict[str, str] = {}
     for ln in lines[1:]:
@@ -2149,7 +2566,7 @@ async def _read_http11_request(
                 if not more:
                     raise EOFError("Unexpected EOF reading chunk header")
                 buf.extend(more)
-                if len(buf) > max_body_bytes + 4096:
+                if len(buf) > eff_max_body_bytes + 4096:
                     raise OverflowError("Chunk header overflow")
             idx = buf.index(b"\r\n")
             out = bytes(buf[:idx])
@@ -2164,7 +2581,7 @@ async def _read_http11_request(
                 if chunk_len == 0:
                     await _read_line_crlf()
                     break
-                if len(body) + chunk_len > max_body_bytes:
+                if len(body) + chunk_len > eff_max_body_bytes:
                     return method, target_path, headers, b"", 413
                 await _ensure_bytes(chunk_len + 2)
                 body.extend(buf[:chunk_len])
@@ -2183,7 +2600,7 @@ async def _read_http11_request(
             return method, target_path, headers, b"", 400
         if content_len < 0:
             return method, target_path, headers, b"", 400
-        if content_len > max_body_bytes:
+        if content_len > eff_max_body_bytes:
             return method, target_path, headers, b"", 413
 
         while len(leftover) < content_len:
@@ -2194,7 +2611,7 @@ async def _read_http11_request(
             leftover.extend(more)
         return method, target_path, headers, bytes(leftover[:content_len]), None
 
-    if len(leftover) > max_body_bytes:
+    if len(leftover) > eff_max_body_bytes:
         return method, target_path, headers, b"", 413
     return method, target_path, headers, bytes(leftover), None
 

@@ -2214,7 +2214,7 @@ class WorkspaceTreeTurnOutcome:
     semantic_probs: dict[str, float]
     posterior_probs: dict[str, float]
     shared_prefix_byte_len: int
-    stage_a_response: RawCompletionResponse
+    stage_a_response: RawCompletionResponse | None = None
     stage_b_response: RawCompletionResponse | None = None
     subconscious_flash: str | None = None
     pre_subconscious_probs: dict[str, float] | None = None
@@ -2222,6 +2222,7 @@ class WorkspaceTreeTurnOutcome:
     inline_linger_seconds: int = 0
     had_explicit_directive: bool = False
     sovereign_exit_triggered: bool = False
+    sticky_continuation: bool = False
     _total_llm_calls: int = 1
 
     @property
@@ -2247,6 +2248,7 @@ async def execute_workspace_tree_wake_turn(
     external_fetches_remaining: int | None = None,
     outbound_mail_status: str = "ready",
     scratchpad_text: str = "",
+    sticky_continue_handle: str | None = None,
     rng: random.Random | None = None,
     raw_completer: RawCompleterFn | None = None,
     can_continue_after_call: Callable[[RawCompletionResponse], bool] | None = None,
@@ -2286,6 +2288,63 @@ async def execute_workspace_tree_wake_turn(
         if raw_completer is not None:
             return await raw_completer(req, label)
         return await primary_adapter.complete_raw(req)
+
+    # Sticky In-Window Continuation: skip redundant Stage-A `desk_select` when continuing inside active `W*`!
+    if sticky_continue_handle:
+        sticky_ws = workspace_registry.get(sticky_continue_handle)
+        if sticky_ws is not None and not sticky_ws.archived:
+            workspace_registry.current_active_handle = sticky_ws.handle
+            rendered_b = render_workspace_branch_prompt(
+                model_spec=primary_adapter.spec,
+                dialogue=dialogue,
+                bootstrap_text=bootstrap_text,
+                target_workspace=sticky_ws,
+                trailing_assistant_payload=trailing_assistant_payload,
+                prefill="",
+            )
+            stage_b_max_tokens = max(24, min(640, int(wake_max_tokens)))
+            stage_b_keyframes: tuple[str, ...] = ()
+            if (
+                bool(getattr(config, "principal_direct_vision", False))
+                and is_native_vlm_model(primary_adapter.spec.model)
+                and sticky_ws.dialogue_turns
+                and sticky_ws.dialogue_turns[-1].image_data_uris
+            ):
+                stage_b_keyframes = sticky_ws.dialogue_turns[-1].image_data_uris[:1]
+            req_b = RawCompletionRequest(
+                prompt=rendered_b.prompt,
+                max_tokens=stage_b_max_tokens,
+                temperature=config.primary_model.temperature,
+                stop=rendered_b.stop,
+                logprobs=None,
+                presence_penalty=0.25,
+                reasoning_effort="disabled",
+                image_data_uris=stage_b_keyframes,
+            )
+            resp_b = await _call_raw(req_b, f"workspace_{sticky_ws.handle}_sticky")
+            clean_utt = _clean_workspace_utterance(resp_b.text)
+            inline_exit, inline_linger_s, clean_utt = extract_explicit_workspace_directive(clean_utt)
+            return WorkspaceTreeTurnOutcome(
+                selected_handle=sticky_ws.handle,
+                spawned_new_workspace=None,
+                utterance=clean_utt,
+                desk_status_header=desk_header,
+                template_family=rendered_b.template_family,
+                sensors=sensors.as_dict(),
+                drives=dict(neuromod_out.drives),
+                prior_probs=prior_probs,
+                semantic_probs={sticky_ws.handle: 1.0},
+                posterior_probs={sticky_ws.handle: 1.0},
+                shared_prefix_byte_len=rendered_b.shared_prefix_byte_len,
+                stage_a_response=None,
+                stage_b_response=resp_b,
+                inline_phase_exit=inline_exit,
+                inline_linger_seconds=inline_linger_s,
+                had_explicit_directive=(inline_exit is not None),
+                sovereign_exit_triggered=False,
+                sticky_continuation=True,
+                _total_llm_calls=total_calls,
+            )
 
     async def _run_desk_flash() -> tuple[str, NativeUserSlotPrompt, RawCompletionResponse]:
         flash_prefill = f"{desk_header}\n[闪念: "
@@ -2532,7 +2591,8 @@ async def execute_workspace_tree_wake_turn(
         )
         resp_new = await _call_raw(req_new, "spawn_new_workspace")
         parsed_decl = parse_new_workspace_declaration(resp_new.text, is_traveler=is_traveler)
-        spawned_ws = workspace_registry.spawn_workspace(
+        existing_handles = {w.handle for w in workspace_registry.active_workspaces()}
+        target_new = workspace_registry.spawn_workspace(
             title=parsed_decl.title,
             capabilities=parsed_decl.capabilities,
             drive_affinity=parsed_decl.drive_affinity,
@@ -2541,8 +2601,9 @@ async def execute_workspace_tree_wake_turn(
             max_active_workspaces=config.max_active_workspaces,
             is_traveler=is_traveler,
         )
-        selected_handle = spawned_ws.handle
-        workspace_registry.current_active_handle = spawned_ws.handle
+        spawned_ws = None if target_new.handle in existing_handles else target_new
+        selected_handle = target_new.handle
+        workspace_registry.current_active_handle = target_new.handle
         clean_utt = _clean_workspace_utterance(parsed_decl.initial_utterance)
         return WorkspaceTreeTurnOutcome(
             selected_handle=selected_handle,
@@ -2629,6 +2690,50 @@ async def execute_workspace_tree_wake_turn(
     )
 
 
+async def resample_workspace_utterance_annealed(
+    *,
+    primary_adapter: LLMAdapter,
+    config: HarnessConfig,
+    dialogue: GenesisAwakeningDialogue,
+    bootstrap_text: str,
+    target_workspace: OpenWorkspace,
+    trailing_assistant_payload: str,
+    wake_max_tokens: int,
+    raw_completer: RawCompleterFn | None = None,
+    temperature: float = 0.65,
+    presence_penalty: float = 0.55,
+    frequency_penalty: float = 0.55,
+) -> tuple[str, str | None, int, bool, RawCompletionResponse]:
+    """Single annealed Stage-B resample (`temp=0.65, presence/frequency_penalty=0.55`) to break User-slot repeats."""
+    rendered_b = render_workspace_branch_prompt(
+        model_spec=primary_adapter.spec,
+        dialogue=dialogue,
+        bootstrap_text=bootstrap_text,
+        target_workspace=target_workspace,
+        trailing_assistant_payload=trailing_assistant_payload,
+        prefill="",
+    )
+    stage_b_max_tokens = max(24, min(640, int(wake_max_tokens)))
+    req_b = RawCompletionRequest(
+        prompt=rendered_b.prompt,
+        max_tokens=stage_b_max_tokens,
+        temperature=float(temperature),
+        stop=rendered_b.stop,
+        logprobs=None,
+        presence_penalty=float(presence_penalty),
+        frequency_penalty=float(frequency_penalty),
+        reasoning_effort="disabled",
+    )
+    label = f"workspace_{target_workspace.handle}_annealed_resample"
+    if raw_completer is not None:
+        resp_b = await raw_completer(req_b, label)
+    else:
+        resp_b = await primary_adapter.complete_raw(req_b)
+    clean_utt = _clean_workspace_utterance(resp_b.text)
+    inline_exit, inline_linger_s, clean_utt = extract_explicit_workspace_directive(clean_utt)
+    return clean_utt, inline_exit, inline_linger_s, (inline_exit is not None), resp_b
+
+
 __all__ = [
     "CHATML_STOP_SEQUENCES",
     "COLLOQUIAL_CHARTER_VERSION_V3",
@@ -2687,6 +2792,7 @@ __all__ = [
     "render_native_user_slot_prompt",
     "render_workspace_branch_prompt",
     "render_workspace_desk_hub_prompt",
+    "resample_workspace_utterance_annealed",
     "resolve_awakening_reaction",
     "resolve_sovereign_desk_selection",
     "reweight_move_probabilities",

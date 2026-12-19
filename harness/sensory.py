@@ -30,7 +30,7 @@ import shutil
 import struct
 import subprocess
 import sys
-from typing import Any
+from typing import Any, Protocol
 import wave
 from xml.sax.saxutils import escape as xml_escape
 import zlib
@@ -126,6 +126,89 @@ def scrub_subcortical_acoustic_jargon(text: str) -> str:
     for pattern, repl in _ACOUSTIC_JARGON_REPLACEMENTS:
         out = pattern.sub(repl, out)
     return out
+
+_SUBCORTICAL_NATIVE_AUDIO_SYSTEM_PROMPT = (
+    "你是人类的皮层下原生听觉区（Subcortical Native Auditory Cortex），正在盲听连续 5 秒的真实广播或电台原声切片。\n"
+    "铁律：你必须同时忠实听取并报告两类真实听觉信息：\n"
+    "1. 声音质感、配器鼓点律动、音色冷暖或无线电电流沙沙底噪；\n"
+    "2. 若有人声播报、谈话、新闻或演唱，请如实写出听到的语种/口音（如粤语、普通话、英语等）、"
+    "说话人语气节奏，以及听清的大致话题或原话词句片段（严禁编造没听清的字词）。\n"
+    "严禁猜测或编造电台台标与歌名；严禁使用任何信号工程术语（如频谱、Mel、RMS、包络等）；禁止寒暄。"
+)
+
+
+def resolve_ffmpeg_binary() -> str | None:
+    """Resolve `ffmpeg` binary including non-interactive macOS background paths (`~/.local/bin`, Homebrew)."""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    candidates = (
+        str(Path.home() / ".local/bin/ffmpeg"),
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        "/usr/bin/ffmpeg",
+    )
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+class NativeAudioSensoryBackend(Protocol):
+    """Protocol for native multimodal `input_audio` (`wav`) blind-listening backends."""
+
+    @property
+    def is_configured(self) -> bool: ...
+
+    async def chat_with_audio(
+        self,
+        *,
+        messages: Sequence[Mapping[str, Any]],
+        temperature: float = 0.2,
+        max_tokens: int = 768,
+    ) -> dict[str, Any]: ...
+
+
+class WaystationNativeAudioSensoryBackend:
+    """Mother-Port subsidized native `input_audio` (`wav`) backend via `Waystation POST /v1/sensory/audio`."""
+
+    def __init__(
+        self,
+        waystation_client: Any,
+        *,
+        model: str | None = None,
+        bearer_token: str | None = None,
+        timeout_s: float = 45.0,
+    ) -> None:
+        self.waystation_client = waystation_client
+        self.model = str(model).strip() if (model and str(model).strip()) else None
+        self.bearer_token = bearer_token
+        self.timeout_s = max(5.0, float(timeout_s))
+
+    @property
+    def is_configured(self) -> bool:
+        return self.waystation_client is not None and callable(
+            getattr(self.waystation_client, "post_sensory_audio", None)
+        )
+
+    async def chat_with_audio(
+        self,
+        *,
+        messages: Sequence[Mapping[str, Any]],
+        temperature: float = 0.2,
+        max_tokens: int = 768,
+    ) -> dict[str, Any]:
+        if not self.is_configured:
+            raise SensoryBridgeError("Waystation native audio sensory backend is not configured.")
+        return await self.waystation_client.post_sensory_audio(
+            messages=messages,
+            model=self.model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            bearer_token=self.bearer_token,
+            timeout_s=self.timeout_s,
+        )
+
 
 _SUBCORTICAL_VISUAL_SYSTEM_PROMPT = (
     "你是皮层下视觉预测编码转导回路（Subcortical Visual Transducer），不是聊天助手。"
@@ -640,7 +723,7 @@ class AcousticFrameRenderer:
                 pass
 
         # Compressed radio stream decode via `ffmpeg` if available on host
-        ffmpeg_bin = shutil.which("ffmpeg")
+        ffmpeg_bin = resolve_ffmpeg_binary()
         if not ffmpeg_bin:
             return [], self.target_sample_rate_hz
 
@@ -648,6 +731,7 @@ class AcousticFrameRenderer:
             proc = subprocess.run(
                 [
                     ffmpeg_bin,
+                    "-nostdin",
                     "-hide_banner",
                     "-loglevel",
                     "error",
@@ -669,12 +753,68 @@ class AcousticFrameRenderer:
         except (OSError, subprocess.SubprocessError):
             return [], self.target_sample_rate_hz
 
-        if proc.returncode != 0 or not proc.stdout:
-            return [], self.target_sample_rate_hz
-
-        pcm_raw = proc.stdout
+        pcm_raw = proc.stdout or b""
         count = len(pcm_raw) // 2
         if count <= 0:
+            return [], self.target_sample_rate_hz
+        decoded_duration_s = count / float(self.target_sample_rate_hz)
+        # Live MP3/AAC streams truncated at a byte cap routinely end with a partial frame,
+        # causing ffmpeg to emit >= 3s of clean PCM before exiting non-zero on EOF.
+        if proc.returncode != 0 and decoded_duration_s < 1.5:
+            return [], self.target_sample_rate_hz
+        ints = struct.unpack(f"<{count}h", pcm_raw[: count * 2])
+        return [v / 32768.0 for v in ints], self.target_sample_rate_hz
+
+    def decode_audio_url_via_ffmpeg(
+        self,
+        url: str,
+        *,
+        duration_s: float = 15.0,
+        timeout_s: float = 22.0,
+    ) -> tuple[list[float], int]:
+        """Pull & decode live HTTP/HLS radio URL into mono PCM (caller MUST SSRF-validate `url` first)."""
+        clean_url = str(url or "").strip()
+        if not clean_url.lower().startswith(("http://", "https://")):
+            return [], self.target_sample_rate_hz
+        ffmpeg_bin = resolve_ffmpeg_binary()
+        if not ffmpeg_bin:
+            return [], self.target_sample_rate_hz
+        dur_clamped = max(3.0, min(20.0, float(duration_s)))
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-rw_timeout",
+                    "12000000",
+                    "-t",
+                    f"{dur_clamped:.1f}",
+                    "-i",
+                    clean_url,
+                    "-ac",
+                    "1",
+                    "-ar",
+                    str(self.target_sample_rate_hz),
+                    "-f",
+                    "s16le",
+                    "pipe:1",
+                ],
+                capture_output=True,
+                check=False,
+                timeout=max(5.0, float(timeout_s)),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return [], self.target_sample_rate_hz
+
+        pcm_raw = proc.stdout or b""
+        count = len(pcm_raw) // 2
+        if count <= 0:
+            return [], self.target_sample_rate_hz
+        decoded_duration_s = count / float(self.target_sample_rate_hz)
+        if proc.returncode != 0 and decoded_duration_s < 1.5:
             return [], self.target_sample_rate_hz
         ints = struct.unpack(f"<{count}h", pcm_raw[: count * 2])
         return [v / 32768.0 for v in ints], self.target_sample_rate_hz
@@ -1426,12 +1566,15 @@ class SensoryTransducer:
         pi_client: PiRpcSensoryClient | None = None,
         frame_renderer: AcousticFrameRenderer | None = None,
         prefer_inline_audio: bool = False,
+        native_audio_backend: NativeAudioSensoryBackend | None = None,
     ) -> None:
         self.pi_client = pi_client if pi_client is not None else PiRpcSensoryClient()
         self.frame_renderer = frame_renderer if frame_renderer is not None else AcousticFrameRenderer()
         # Note: Pi CLI 1.9.0 `agent-session.js -> image-process.js` strips `audio/wav` (`image/*` schema allowlist),
-        # so default to 3-panel AcousticFrameRenderer PNG cards while allowing `prefer_inline_audio=True` with auto-fallback.
+        # so default to 3-panel AcousticFrameRenderer PNG cards when falling back to Pi RPC; native `input_audio`
+        # routes directly through `native_audio_backend` (Waystation `POST /v1/sensory/audio`).
         self.prefer_inline_audio = bool(prefer_inline_audio)
+        self.native_audio_backend = native_audio_backend
 
     @staticmethod
     def _build_dsp_fallback_audio_result(
@@ -1485,6 +1628,166 @@ class SensoryTransducer:
             keyframe_data_uri=keyframe_uri,
         )
 
+    async def _transduce_audio_via_native_backend(
+        self,
+        cards: Sequence[AcousticFrameCard],
+        *,
+        medium: str,
+        reveal_line: str,
+    ) -> SensoryProjectionResult:
+        """Same-session 3-beat native `input_audio` (`audio/wav`) blind listening for speech + music."""
+        backend = self.native_audio_backend
+        assert backend is not None
+
+        def _extract_reply_text(resp: Mapping[str, Any]) -> tuple[str, str, str]:
+            txt = str(resp.get("text") or "").strip()
+            if not txt:
+                choices = resp.get("choices") or []
+                if choices and isinstance(choices[0], Mapping):
+                    msg = choices[0].get("message") or {}
+                    if isinstance(msg, Mapping):
+                        txt = str(msg.get("content") or "").strip()
+            if not txt:
+                raise SensoryBridgeError("Native audio sensory backend returned empty text.")
+            prov = str(resp.get("provider") or "waystation_native_audio").strip() or "waystation_native_audio"
+            mdl = str(resp.get("model") or "google/gemini-3.8-flash").strip() or "google/gemini-3.8-flash"
+            return txt, prov, mdl
+
+        def _wav_user_msg(text_prompt: str, card: AcousticFrameCard) -> dict[str, Any]:
+            return {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": text_prompt},
+                    {"type": "input_audio", "input_audio": {"data": card.wav_base64, "format": "wav"}},
+                ],
+            }
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": _SUBCORTICAL_NATIVE_AUDIO_SYSTEM_PROMPT},
+        ]
+        audio_calls = 0
+        f1 = cards[0]
+        prompt_1 = (
+            "【第 1 拍原生盲听（0–5 秒真实广播/电台原声，已隐去任何台标与歌名）】\n"
+            "请以人耳亲耳听感，用 2~3 句自然鲜活的中文如实写下：\n"
+            "① 声音质感、配器鼓点律动、旋律冷暖或无线电沙沙底噪；\n"
+            "② 若听到人声播报、谈话或演唱，写出听到的语种/口音（如粤语、普通话、英语等）、说话人语气节奏，"
+            "以及听清的大致话题或词句片段（严禁编造没听清的字词，严禁猜测台标歌名）。\n"
+            "最后顺嘴说说你预期接下来第 2 拍（5–10 秒）会怎么往下走。"
+        )
+        messages.append(_wav_user_msg(prompt_1, f1))
+        resp_1 = await backend.chat_with_audio(messages=messages, temperature=0.2, max_tokens=768)
+        raw_1, used_provider, used_model = _extract_reply_text(resp_1)
+        audio_calls += 1
+        messages.append({"role": "assistant", "content": raw_1})
+        desc_1, _ = parse_and_strip_subcortical_eval(raw_1, medium=medium)
+
+        wire_frames: list[tuple[int, str, list[dict[str, str]], str]] = [
+            (1, prompt_1, [{"type": "audio", "data": f1.wav_base64, "mimeType": "audio/wav"}], raw_1)
+        ]
+        frames_done = 1
+        early_stopped = False
+        surprise = 0.45
+        resolution = 0.50
+        regime = "intriguing_twist"
+        narrative_parts = [f"[第 1 拍盲听] {desc_1}"]
+        keyframe_card = f1
+
+        if len(cards) >= 2:
+            f2 = cards[1]
+            prompt_2 = (
+                "【第 2 拍原生盲听揭晓（5–10 秒真实原声，仍隐去歌名台标）】\n"
+                "对比第 1 拍预期，先用 2~3 句自然中文写出声音变化（如有新听到的人声语种/口音、谈话话题/词句片段、歌词或乐器推进请如实写出，严禁编造），"
+                "再按以下标准判定类别：\n"
+                "- `bored_flat`（`\"continue\": false` 早停）：仅当确属缺乏音乐或语言信息量的死板机械循环或死寂时才选；\n"
+                "- `chaotic_noise`（`\"continue\": false` 早停）：纯静电嘶声或完全听不清的无线电杂音干扰；\n"
+                "- `aesthetic_groove`（`\"continue\": true`）：编曲连贯推进的乐曲，或有实质内容的电台人声播报/谈话；\n"
+                "- `intriguing_twist`（`\"continue\": true`）：转调、新乐器切入或话题/语气明显转折。\n"
+                "文中严禁写小数打分，最后另起一行只附内部 JSON：\n"
+                '{"regime":"bored_flat|chaotic_noise|intriguing_twist|aesthetic_groove","surprise":0.0,"resolution":0.0,"continue":true}'
+            )
+            messages.append(_wav_user_msg(prompt_2, f2))
+            resp_2 = await backend.chat_with_audio(messages=messages, temperature=0.2, max_tokens=768)
+            raw_2, used_provider, used_model = _extract_reply_text(resp_2)
+            audio_calls += 1
+            messages.append({"role": "assistant", "content": raw_2})
+            frames_done = 2
+            wire_frames.append(
+                (2, prompt_2, [{"type": "audio", "data": f2.wav_base64, "mimeType": "audio/wav"}], raw_2)
+            )
+            desc_2, eval_2 = parse_and_strip_subcortical_eval(raw_2, medium=medium)
+            surprise = float(eval_2["surprise"])
+            resolution = float(eval_2["resolution"])
+            regime = str(eval_2["regime"])
+            should_continue = bool(eval_2["continue"]) and regime not in ("bored_flat", "chaotic_noise")
+            narrative_parts.append(f"[第 2 拍对比] {desc_2}")
+            keyframe_card = f2
+
+            if not should_continue:
+                early_stopped = True
+                narrative_parts.append("[皮层下早停] 第 2 拍确属无内容机械循环或静电杂音，已提前拧走换台，未再消耗第 3 拍。")
+            elif len(cards) >= 3:
+                f3 = cards[2]
+                prompt_3 = (
+                    "【第 3 拍原生盲听收束（10–15 秒真实原声）】\n"
+                    "请用 2 句自然中文总结这段 15 秒广播最后如何推进、收束或留下余味"
+                    "（若有人声继续补充听清的语种与话题/词句片段，严禁编造，严禁写数字打分或 JSON）。"
+                )
+                messages.append(_wav_user_msg(prompt_3, f3))
+                resp_3 = await backend.chat_with_audio(messages=messages, temperature=0.2, max_tokens=512)
+                raw_3, used_provider, used_model = _extract_reply_text(resp_3)
+                audio_calls += 1
+                frames_done = 3
+                wire_frames.append(
+                    (3, prompt_3, [{"type": "audio", "data": f3.wav_base64, "mimeType": "audio/wav"}], raw_3)
+                )
+                desc_3, _ = parse_and_strip_subcortical_eval(raw_3, medium=medium)
+                narrative_parts.append(f"[第 3 拍收束] {desc_3}")
+
+        if reveal_line:
+            narrative_parts.append(f"[盲听后揭晓] {sanitize_untrusted_text(reveal_line)}")
+
+        qualitative_body = "\n".join(p for p in narrative_parts if p.strip())
+        xml = build_trusted_sensory_projection_xml(
+            qualitative_body=qualitative_body,
+            source="waystation_native_audio_subsidy",
+            frames_label=f"{frames_done}/{len(cards)}",
+            medium=medium,
+        )
+        wire_log = get_active_wire_logger()
+        if wire_log is not None:
+            for idx_f, (fi, pr_txt, media_list, raw_r) in enumerate(wire_frames):
+                is_last_f = idx_f == len(wire_frames) - 1
+                wire_log.log_subcortical_pi_sensory(
+                    medium=medium,
+                    provider=used_provider,
+                    model=used_model,
+                    frame_index=fi,
+                    total_frames=len(cards),
+                    prompt_text=pr_txt,
+                    images=media_list,
+                    raw_response=raw_r,
+                    projection_xml=xml if is_last_f else None,
+                    regime=regime if is_last_f else None,
+                    early_stopped=early_stopped if is_last_f else False,
+                )
+        return SensoryProjectionResult(
+            qualitative_text=qualitative_body,
+            projection_xml=xml,
+            surprise=surprise,
+            resolution=resolution,
+            regime=regime,
+            frames_processed=frames_done,
+            total_frames=len(cards),
+            early_stopped=early_stopped,
+            pi_calls_made=audio_calls,
+            provider_used=used_provider,
+            model_used=used_model,
+            medium=medium,
+            reveal_line=reveal_line,
+            keyframe_data_uri=f"data:image/png;base64,{keyframe_card.png_base64}",
+        )
+
     async def transduce_audio_pcm(
         self,
         samples: Sequence[float],
@@ -1493,17 +1796,34 @@ class SensoryTransducer:
         medium: str = "radio",
         reveal_line: str = "",
     ) -> SensoryProjectionResult:
-        """Render `3 x 5s` blind acoustic PNG cards and run same-session Pi RPC predictive transduction."""
+        """Split PCM into `3 x 5s` blind frames; prefer native `input_audio` ear, fall back to `Pi RPC` PNG cards."""
         cards = self.frame_renderer.render_frames_from_pcm(samples, sample_rate_hz=sample_rate_hz)
         if not cards:
             return self._build_dsp_fallback_audio_result(cards, medium=medium, reveal_line=reveal_line)
+
+        if (
+            self.native_audio_backend is not None
+            and self.native_audio_backend.is_configured
+            and cards[0].wav_bytes
+        ):
+            try:
+                return await self._transduce_audio_via_native_backend(
+                    cards,
+                    medium=medium,
+                    reveal_line=reveal_line,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Native audio ear backend failed; falling back to Pi RPC acoustic frame cards: %s",
+                    exc,
+                )
 
         if not self.pi_client.is_configured:
             return self._build_dsp_fallback_audio_result(
                 cards,
                 medium=medium,
                 reveal_line=reveal_line,
-                fallback_note="未配置 PI_SENSORY_BRIDGE_URL/TOKEN",
+                fallback_note="未配置原生音频通道或 PI_SENSORY_BRIDGE_URL/TOKEN",
             )
 
         def _card_attachment(card: AcousticFrameCard, *, use_audio: bool) -> list[dict[str, str]]:
@@ -1890,6 +2210,7 @@ __all__ = [
     "FORBIDDEN_ACOUSTIC_JARGON_MARKERS",
     "LocalRFBroadcastSample",
     "LocalRFBroadcastTuner",
+    "NativeAudioSensoryBackend",
     "PiRpcSensoryClient",
     "PiSensoryConfig",
     "PiSensorySessionHandle",
@@ -1897,10 +2218,12 @@ __all__ = [
     "SensoryProjectionResult",
     "SensoryTransducer",
     "VALID_SENSORY_REGIMES",
+    "WaystationNativeAudioSensoryBackend",
     "build_trusted_sensory_projection_xml",
     "encode_pcm_16k_wav",
     "iter_strict_lf_bytes",
     "load_pi_sensory_config",
     "parse_and_strip_subcortical_eval",
+    "resolve_ffmpeg_binary",
     "scrub_subcortical_acoustic_jargon",
 ]

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 from bridge.service import BridgeError, BridgeService
@@ -669,6 +670,44 @@ def execute_archive_episodic_memory_call(
             ),
         },
     )
+
+
+_INITIAL_FRONTIER_PLACEHOLDER_SUBSTRINGS: tuple[str, ...] = (
+    "白天刷社区热帖、拧开电台听真声，或是随便逛外头世界时，要是撞见什么让人心头一动的人情故事、地方旧闻或奇怪新鲜事，睡前随手留一两颗真让自己心痒的念想下次接着逛",
+    "白天刷社区热帖、拧开电台听真声",
+    "先去随身包（`vault/`）里翻翻留下的旧底片，挑几处有意思的老印象顺手核核看；要是哪条旧账查清了或撞上没电子化的硬墙，坦然止损翻篇就行，别把这本子当成清空就算交差的待办单",
+)
+
+
+def strip_initial_frontier_placeholders(content: str) -> str:
+    """Drop verbatim initial `FRONTIER.md` guidance bullets once genuine entries are written."""
+    raw = str(content or "")
+    lines = raw.splitlines()
+    kept_lines: list[str] = []
+    removed_any = False
+    for ln in lines:
+        s = ln.strip()
+        is_bullet = s.startswith(("- ", "* ", "• "))
+        is_placeholder = is_bullet and (
+            ("白天刷社区热帖" in s and "睡前随手留一两颗" in s and "下次接着逛" in s)
+            or ("先去随身包（`vault/`）里翻翻留下的旧底片" in s and "别把这本子当成清空就算交差的待办单" in s)
+        )
+        if is_placeholder:
+            removed_any = True
+            continue
+        kept_lines.append(ln)
+    if not removed_any:
+        return raw
+    # Only apply stripping if at least one genuine non-header bullet/entry remains
+    has_real_entry = any(
+        ln.strip() and not ln.strip().startswith("#")
+        for ln in kept_lines
+    )
+    if not has_real_entry:
+        return raw
+    cleaned = "\n".join(kept_lines)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return (cleaned + "\n") if raw.endswith("\n") else cleaned
 
 
 class ToolGateway:
@@ -1507,7 +1546,7 @@ class ToolGateway:
             )
 
         raw_content = str(args.get("content", ""))
-        clean_content = sanitize_untrusted_text(raw_content)
+        clean_content = strip_initial_frontier_placeholders(sanitize_untrusted_text(raw_content))
         measured_len = max(len(raw_content), len(clean_content))
         limit_chars = self.config.max_frontier_chars
 

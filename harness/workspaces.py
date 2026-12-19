@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 import re
 from typing import Any
 
@@ -99,6 +100,18 @@ def _strip_unbalanced_edge_book_brackets(text: str) -> str:
         while cur.endswith(right_b) and cur.count(right_b) > cur.count(left_b):
             cur = cur[: len(cur) - len(right_b)].rstrip()
     return cur
+
+
+_GENERIC_WORKSPACE_TITLE_SUFFIX_RE = re.compile(
+    r"(?:工作区|对话窗|观察窗|随探窗|随览窗|小窗|主窗|窗口|桌面|频道|窗|台)+$"
+)
+
+
+def _normalize_workspace_title_for_dedup(raw: str | None) -> str:
+    cleaned = _clean_workspace_title(raw, max_chars=MAX_WORKSPACE_TITLE_CHARS)
+    cleaned = re.sub(r"[\s《》〈〉「」『』\[\]()（）·•、,，。:：_-]+", "", cleaned).lower()
+    stripped = _GENERIC_WORKSPACE_TITLE_SUFFIX_RE.sub("", cleaned)
+    return stripped or cleaned
 
 
 def _clean_workspace_title(raw: str | None, *, max_chars: int = MAX_WORKSPACE_TITLE_CHARS) -> str:
@@ -215,6 +228,9 @@ class OpenWorkspace:
 
     # Cycle-local transient runtime fields (reset across SLEEP after consolidating receipts)
     dialogue_turns: list[TurnMessage] = field(default_factory=list)
+    folded_cycle_breadcrumbs: list[str] = field(default_factory=list)
+    _turn_pair_summaries: list[str] = field(default_factory=list)
+    _closing_note_recorded_this_cycle: bool = False
     cycle_dwell_turns: int = 0
     consecutive_empty_or_error_turns: int = 0
     last_yield_score: float = 0.0
@@ -252,12 +268,19 @@ class OpenWorkspace:
             content=f"来，看看「{self.title}」这边。",
         )
         toolbar_line = f"\n{self.capabilities.available_operations_toolbar()}"
-        note_line = f"\n上次留话：{self.last_note}" if self.last_note else ""
+        # Anti-repeat: render `上次留话` ONLY on the first entry into an empty window this cycle!
+        note_line = f"\n上次留话：{self.last_note}" if (self.last_note and len(self.dialogue_turns) == 0) else ""
+        breadcrumb_line = ""
+        if self.folded_cycle_breadcrumbs:
+            numbered = "；".join(f"{idx}) {item}" for idx, item in enumerate(self.folded_cycle_breadcrumbs[-5:], start=1))
+            breadcrumb_line = f"\n[本窗今日前序已办: {numbered}]"
         a_frame = TurnMessage(
             role="user",
-            content=f"[工作区 {self.handle} · {self.title}（{self.capabilities.badge()}）] 好，这边就绪。{self.opening_framing}{toolbar_line}{note_line}",
+            content=f"[工作区 {self.handle} · {self.title}（{self.capabilities.badge()}）] 好，这边就绪。{self.opening_framing}{toolbar_line}{note_line}{breadcrumb_line}",
         )
         return u_enter, a_frame
+
+    build_entry_exchange = opening_turn_pair
 
     def append_exchange(
         self,
@@ -299,20 +322,29 @@ class OpenWorkspace:
                 image_data_uris=kept_imgs,
             )
         )
-        pair_cap = max(2, int(max_turns))
-        if pair_cap % 2 != 0:
-            pair_cap += 1
+        raw_pair_summary = receipt_line or clean_u
+        if not raw_pair_summary:
+            env_snip = re.sub(r"<[^>]+>", " ", str(assistant_trusted_envelope or ""))
+            raw_pair_summary = clean_a or env_snip
+        pair_summary = _clean_single_line(raw_pair_summary, max_chars=100)
+        self._turn_pair_summaries.append(pair_summary)
+
+        # `max_turns` is counted in COMPLETE `(User, Assistant)` exchange pairs (`max_turns=6` -> `12` TurnMessages)!
+        pair_cap = max(2, int(max_turns)) * 2
         while len(self.dialogue_turns) > pair_cap:
-            # Trim oldest `(User, Assistant)` pair together to preserve strict alternation
             if len(self.dialogue_turns) >= 2:
                 del self.dialogue_turns[:2]
+                evicted_sum = self._turn_pair_summaries.pop(0) if self._turn_pair_summaries else ""
+                if evicted_sum:
+                    self.folded_cycle_breadcrumbs.append(evicted_sum[:100])
+                    if len(self.folded_cycle_breadcrumbs) > 5:
+                        del self.folded_cycle_breadcrumbs[:-5]
             else:
                 self.dialogue_turns.pop(0)
 
         self.cycle_dwell_turns += 1
         self.last_active_cycle = max(self.last_active_cycle, max(0, int(cycle_id)))
-        if clean_u:
-            self.last_note = _clean_single_line(clean_u, max_chars=MAX_WORKSPACE_LAST_NOTE_CHARS)
+        # Anti-repeat: DO NOT overwrite `self.last_note` on every turn; only update in `record_closing_note` or `reset_cycle_transients`.
         if receipt_line:
             clean_rcpt = _clean_single_line(receipt_line, max_chars=280)
             if clean_rcpt:
@@ -330,6 +362,7 @@ class OpenWorkspace:
         if not clean_note:
             return ""
         self.last_note = clean_note
+        self._closing_note_recorded_this_cycle = True
         self.last_active_cycle = max(self.last_active_cycle, max(0, int(cycle_id)))
         rcpt = _clean_single_line(f"收尾随想（{phase_exit}）：{closing_utterance}", max_chars=280)
         if rcpt:
@@ -386,8 +419,22 @@ class OpenWorkspace:
         return sanitize_untrusted_text(f"{prefix}{'; '.join(kept)}{suffix}")[:limit]
 
     def reset_cycle_transients(self) -> None:
-        """Clear intra-cycle raw dialogue turns & counters across SLEEP while keeping metadata & `last_note`."""
+        """Clear intra-cycle raw dialogue turns & counters across SLEEP while updating `last_note` from final progress."""
+        if not self._closing_note_recorded_this_cycle:
+            final_summary = ""
+            if self.dialogue_turns:
+                for msg in reversed(self.dialogue_turns):
+                    if msg.role == "assistant" and str(msg.content or "").strip():
+                        final_summary = str(msg.content).strip()
+                        break
+            if not final_summary and self.cycle_receipt_summary:
+                final_summary = self.cycle_receipt_summary[-1]
+            if final_summary:
+                self.last_note = _clean_single_line(final_summary, max_chars=MAX_WORKSPACE_LAST_NOTE_CHARS)
         self.dialogue_turns.clear()
+        self.folded_cycle_breadcrumbs.clear()
+        self._turn_pair_summaries.clear()
+        self._closing_note_recorded_this_cycle = False
         self.cycle_dwell_turns = 0
         self.consecutive_empty_or_error_turns = 0
         self.last_yield_score = 0.0
@@ -627,14 +674,31 @@ class WorkspaceRegistry:
         max_active_workspaces: int = 6,
         is_traveler: bool | None = None,
     ) -> OpenWorkspace:
-        """Allocate next clean handle (`W5`, ...) and auto-archive stalest non-protected derived workspace if exceeding cap."""
+        """Allocate next clean handle (`W5`, ...) or focus & reuse an existing active same-name/same-topic window."""
         eff_is_traveler = self.is_traveler if is_traveler is None else bool(is_traveler)
+        caps = capabilities if capabilities is not None else WorkspaceCapabilityFlags()
+        new_norm_title = _normalize_workspace_title_for_dedup(title)
+        if new_norm_title:
+            for existing in self.active_workspaces():
+                if existing.capabilities.allow_external_fetch != caps.allow_external_fetch:
+                    continue
+                ex_norm = _normalize_workspace_title_for_dedup(existing.title)
+                if not ex_norm:
+                    continue
+                same_or_close = new_norm_title == ex_norm or (
+                    len(new_norm_title) >= 4
+                    and len(ex_norm) >= 4
+                    and SequenceMatcher(None, new_norm_title, ex_norm).ratio() >= 0.90
+                )
+                if same_or_close:
+                    existing.last_active_cycle = max(existing.last_active_cycle, max(0, int(cycle_id)))
+                    self.current_active_handle = existing.handle
+                    return existing
+
         seq = self.next_handle_seq
         self.next_handle_seq += 1
         handle = f"W{seq}"
         ws_id = f"ws-{seq:03d}"
-
-        caps = capabilities if capabilities is not None else WorkspaceCapabilityFlags()
         if drive_affinity is not None:
             aff = clamp_drive_affinity(drive_affinity)
         elif not caps.allow_external_fetch and not caps.allow_vault_read:
@@ -1448,6 +1512,7 @@ __all__ = [
     "WorkspaceCapabilityFlags",
     "WorkspaceRegistry",
     "_clean_workspace_title",
+    "_normalize_workspace_title_for_dedup",
     "apply_manage_workspaces_tool_call",
     "create_default_seed_workspaces",
     "parse_new_workspace_declaration",

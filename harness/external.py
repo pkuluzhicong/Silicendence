@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import html
 import ipaddress
 import json
+import logging
 import re
 import socket
 from typing import Any
@@ -13,6 +15,8 @@ import xml.etree.ElementTree as ET
 import httpx
 
 from harness.sanitizer import contains_reserved_tags, sanitize_untrusted_text
+
+logger = logging.getLogger("silicendence.external")
 
 
 class ExternalFetchError(RuntimeError):
@@ -1437,14 +1441,44 @@ class ExternalTextFetcher:
         else:
             audio_clean.extend(raw_buf)
 
+        is_hls = (
+            "mpegurl" in content_type.lower()
+            or bytes(audio_clean[:64]).lstrip().startswith(b"#EXTM3U")
+        )
+        hls_segments_fetched = 0
+        if is_hls and 200 <= status_code < 400:
+            playlist_text = audio_clean.decode("utf-8", errors="replace")
+            try:
+                async with httpx.AsyncClient(
+                    timeout=sample_timeout,
+                    follow_redirects=False,
+                    transport=self.transport,
+                ) as hls_client:
+                    hls_bytes, hls_segments_fetched = await self._sample_hls_playlist_audio(
+                        hls_client,
+                        playlist_url=current_url,
+                        playlist_text=playlist_text,
+                        headers=headers,
+                        max_bytes=max(byte_cap, 1_048_576),
+                        wall_cap=wall_cap,
+                        t_start=t_start,
+                        depth=0,
+                    )
+                if hls_bytes:
+                    audio_clean = bytearray(hls_bytes)
+            except (httpx.HTTPError, ExternalFetchError) as exc:
+                logger.debug("HLS playlist segment sampling failed for %s: %s", current_url, exc)
+
         return {
-            "ok": 200 <= status_code < 400 and len(audio_clean) > 0,
+            "ok": 200 <= status_code < 400 and (len(audio_clean) > 0 or is_hls),
             "url": sanitize_untrusted_text(clean_url),
             "final_url": sanitize_untrusted_text(current_url),
             "status_code": status_code,
             "content_type": content_type,
-            "bytes_read": len(raw_buf),
+            "bytes_read": len(raw_buf) if not hls_segments_fetched else len(audio_clean),
             "audio_bytes": bytes(audio_clean),
+            "is_hls": is_hls,
+            "hls_segments_fetched": hls_segments_fetched,
             "icy_name": icy_name,
             "icy_genre": icy_genre,
             "icy_br": icy_br,
@@ -1452,6 +1486,137 @@ class ExternalTextFetcher:
             "icy_metaint": metaint_val,
             "stream_title": stream_title,
         }
+
+    async def _sample_hls_playlist_audio(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        playlist_url: str,
+        playlist_text: str,
+        headers: Mapping[str, str],
+        max_bytes: int,
+        wall_cap: float,
+        t_start: float,
+        depth: int = 0,
+    ) -> tuple[bytes, int]:
+        """Parse `#EXTM3U` master/media playlist with hop-by-hop SSRF validation and collect up to 3 audio segments."""
+        import time
+
+        lines = [ln.strip() for ln in str(playlist_text or "").splitlines() if ln.strip()]
+        if not lines:
+            return b"", 0
+
+        # Check for master playlist (`#EXT-X-STREAM-INF` or `#EXT-X-MEDIA:...URI=`)
+        if depth < 2 and (
+            any(ln.startswith("#EXT-X-STREAM-INF") for ln in lines)
+            or (
+                any(ln.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in ln and 'URI="' in ln for ln in lines)
+                and not any(ln.startswith("#EXTINF") for ln in lines)
+            )
+        ):
+            child_uri = ""
+            # Prefer explicit AUDIO rendition if present, else first variant URI after #EXT-X-STREAM-INF
+            for ln in lines:
+                if ln.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in ln:
+                    m_u = re.search(r'URI="([^"]+)"', ln)
+                    if m_u:
+                        child_uri = m_u.group(1).strip()
+                        break
+            if not child_uri:
+                expect_uri = False
+                for ln in lines:
+                    if ln.startswith("#EXT-X-STREAM-INF"):
+                        expect_uri = True
+                        continue
+                    if expect_uri and not ln.startswith("#"):
+                        child_uri = ln
+                        break
+            if not child_uri:
+                for ln in lines:
+                    if not ln.startswith("#") and ".m3u8" in ln.lower():
+                        child_uri = ln
+                        break
+            if child_uri:
+                next_pl_url = self._validate_url(urljoin(playlist_url, child_uri))
+                sub_url = next_pl_url
+                redirects = 0
+                sub_text = ""
+                while True:
+                    async with client.stream("GET", sub_url, headers=dict(headers)) as r_sub:
+                        loc = r_sub.headers.get("location", "").strip()
+                        if r_sub.status_code in _REDIRECT_STATUS_CODES and loc:
+                            if redirects >= self.max_redirects:
+                                raise ExternalFetchError(f"Exceeded max_redirects for HLS playlist {next_pl_url}")
+                            sub_url = self._validate_url(urljoin(sub_url, loc))
+                            redirects += 1
+                            continue
+                        if r_sub.status_code >= 400:
+                            return b"", 0
+                        sub_buf = bytearray()
+                        async for ch in r_sub.aiter_bytes():
+                            sub_buf.extend(ch)
+                            if len(sub_buf) >= 262144:
+                                break
+                        sub_text = sub_buf.decode("utf-8", errors="replace")
+                        break
+                if sub_text.lstrip().startswith("#EXTM3U"):
+                    return await self._sample_hls_playlist_audio(
+                        client,
+                        playlist_url=sub_url,
+                        playlist_text=sub_text,
+                        headers=headers,
+                        max_bytes=max_bytes,
+                        wall_cap=wall_cap,
+                        t_start=t_start,
+                        depth=depth + 1,
+                    )
+
+        # Media playlist: collect optional EXT-X-MAP init segment + media segments
+        init_uri: str | None = None
+        seg_uris: list[str] = []
+        for ln in lines:
+            if ln.startswith("#EXT-X-MAP:") and 'URI="' in ln:
+                m_map = re.search(r'URI="([^"]+)"', ln)
+                if m_map:
+                    init_uri = m_map.group(1).strip()
+            elif not ln.startswith("#"):
+                seg_uris.append(ln)
+        if not seg_uris:
+            return b"", 0
+
+        chosen_segs = seg_uris[-3:] if len(seg_uris) > 3 else seg_uris[:3]
+        to_fetch: list[str] = ([init_uri] if init_uri else []) + chosen_segs
+        combined = bytearray()
+        segs_ok = 0
+        for rel_u in to_fetch:
+            if len(combined) >= max_bytes or (time.monotonic() - t_start) >= wall_cap:
+                break
+            seg_url = self._validate_url(urljoin(playlist_url, rel_u))
+            cur_seg_url = seg_url
+            redirects = 0
+            while True:
+                async with client.stream("GET", cur_seg_url, headers=dict(headers)) as r_seg:
+                    loc = r_seg.headers.get("location", "").strip()
+                    if r_seg.status_code in _REDIRECT_STATUS_CODES and loc:
+                        if redirects >= self.max_redirects:
+                            raise ExternalFetchError(f"Exceeded max_redirects for HLS segment {seg_url}")
+                        cur_seg_url = self._validate_url(urljoin(cur_seg_url, loc))
+                        redirects += 1
+                        continue
+                    if 200 <= r_seg.status_code < 400:
+                        got_any = False
+                        async for ch in r_seg.aiter_bytes():
+                            rem = max_bytes - len(combined)
+                            if rem <= 0:
+                                break
+                            combined.extend(ch[:rem] if len(ch) > rem else ch)
+                            got_any = True
+                            if (time.monotonic() - t_start) >= wall_cap:
+                                break
+                        if got_any:
+                            segs_ok += 1
+                    break
+        return bytes(combined), segs_ok
 
     async def fetch_image_bytes(
         self,
