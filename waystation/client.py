@@ -57,6 +57,7 @@ from waystation.auth import (
     HDR_COST_USD,
     HDR_ORGAN_COST_USD,
     HDR_ORGAN_INPUT_TOKENS,
+    HDR_ORGAN_OUTPUT_TOKENS,
     HDR_ORGAN_SUBSIDIZED,
     HDR_UPSTREAM_COST_USD,
     sign_waystation_request_headers,
@@ -721,48 +722,82 @@ class WaystationPaymentClient:
         clean_ep = endpoint if endpoint.startswith("/") else f"/{endpoint}"
         topup_outcome = await self.ensure_prepaid_balance(force_on_402=False)
 
-        resp = await self._signed_request_with_retry(method="POST", path=clean_ep, json_payload=json_payload)
-        if resp.status_code == 402:
-            self.known_balance_nano_usd = 0
-            try:
-                challenge_obj = resp.json()
-            except Exception:
-                challenge_obj = None
-            topup_outcome = await self.ensure_prepaid_balance(
-                force_on_402=True,
-                challenge_402=challenge_obj if isinstance(challenge_obj, dict) else None,
-            )
+        # Retry unbilled HTTP 200 responses with empty `choices` (transient upstream gateway glitch)
+        # without appending a bogus 0-token receipt to `waystation_receipts.jsonl`.
+        max_empty_retries = (
+            max(0, int(self.max_transient_retries))
+            if clean_ep in ("/v1/chat/completions", "/v1/completions")
+            else 0
+        )
+        data: Any = None
+        cost_nano: int = 0
+        for empty_attempt in range(max_empty_retries + 1):
             resp = await self._signed_request_with_retry(method="POST", path=clean_ep, json_payload=json_payload)
+            if resp.status_code == 402:
+                self.known_balance_nano_usd = 0
+                try:
+                    challenge_obj = resp.json()
+                except Exception:
+                    challenge_obj = None
+                topup_outcome = await self.ensure_prepaid_balance(
+                    force_on_402=True,
+                    challenge_402=challenge_obj if isinstance(challenge_obj, dict) else None,
+                )
+                resp = await self._signed_request_with_retry(method="POST", path=clean_ep, json_payload=json_payload)
 
-        if resp.status_code >= 400:
-            err_text = resp.text[:1000]
-            try:
-                err_json = resp.json()
-            except Exception:
-                err_json = None
-            if isinstance(err_json, dict) and err_json.get("error") == "waystation_model_substitution_detected":
-                raise X402ModelSubstitutionError(str(err_json.get("message") or err_text))
-            raise WaystationHTTPStatusError(
-                f"Waystation {clean_ep} HTTP {resp.status_code}: {err_text[:500]}",
-                status_code=resp.status_code,
-                billed=False,
-                response_text=err_text,
-            )
+            if resp.status_code >= 400:
+                err_text = resp.text[:1000]
+                try:
+                    err_json = resp.json()
+                except Exception:
+                    err_json = None
+                if isinstance(err_json, dict) and err_json.get("error") == "waystation_model_substitution_detected":
+                    raise X402ModelSubstitutionError(str(err_json.get("message") or err_text))
+                raise WaystationHTTPStatusError(
+                    f"Waystation {clean_ep} HTTP {resp.status_code}: {err_text[:500]}",
+                    status_code=resp.status_code,
+                    billed=False,
+                    response_text=err_text,
+                )
 
-        data = resp.json()
-        if not isinstance(data, dict):
-            raise WaystationClientError(f"Waystation {clean_ep} returned non-object JSON payload")
+            data = resp.json()
+            if not isinstance(data, dict):
+                raise WaystationClientError(f"Waystation {clean_ep} returned non-object JSON payload")
 
-        resp_model = str(data.get("model") or "")
-        assert_no_silent_model_substitution(requested_model, resp_model)
+            resp_model = str(data.get("model") or "")
+            assert_no_silent_model_substitution(requested_model, resp_model)
 
-        cost_nano = self._parse_cost_nano_from_headers(resp.headers)
-        if cost_nano is None:
-            usage_obj = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-            if usage_obj.get("cost") is not None:
-                cost_nano = usd_to_nano_usd(usage_obj["cost"])
+            parsed_cost_nano = self._parse_cost_nano_from_headers(resp.headers)
+            if parsed_cost_nano is None:
+                usage_obj = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                if usage_obj.get("cost") is not None:
+                    cost_nano = usd_to_nano_usd(usage_obj["cost"])
+                else:
+                    cost_nano = 0
             else:
-                cost_nano = 0
+                cost_nano = parsed_cost_nano
+
+            choices_val = data.get("choices")
+            has_choices = isinstance(choices_val, list) and len(choices_val) > 0
+            if (
+                resp.status_code == 200
+                and clean_ep in ("/v1/chat/completions", "/v1/completions")
+                and not has_choices
+                and cost_nano == 0
+                and empty_attempt < max_empty_retries
+            ):
+                delay_s = 0.0 if self._transport is not None else min(12.0, 1.5 * (2 ** empty_attempt))
+                logger.warning(
+                    "Waystation %s returned unbilled HTTP 200 with empty choices (attempt %d/%d); retrying in %.1fs",
+                    clean_ep,
+                    empty_attempt + 1,
+                    max_empty_retries + 1,
+                    delay_s,
+                )
+                if delay_s > 0.0:
+                    await asyncio.sleep(delay_s)
+                continue
+            break
 
         bal_nano = int(self.known_balance_nano_usd if self.known_balance_nano_usd is not None else 0)
         cost_usd = nano_usd_to_usd_float(cost_nano)
@@ -919,6 +954,109 @@ class WaystationPaymentClient:
                     or resp.headers.get(HDR_ORGAN_SUBSIDIZED, "").lower() == "true"
                 ),
                 "organ_input_tokens": organ_in_tok,
+                "organ_cost_usd": round(organ_cost_usd, 9),
+                "cost_usd": round(nano_usd_to_usd_float(cost_nano), 9),
+                "cost_nano_usd": int(cost_nano),
+                "balance_usd": round(nano_usd_to_usd_float(bal_nano), 9),
+                "balance_nano_usd": bal_nano,
+            }
+        )
+        return data
+
+    async def post_sensory_audio(
+        self,
+        *,
+        messages: Sequence[Mapping[str, Any]],
+        model: str | None = None,
+        temperature: float = 0.2,
+        max_tokens: int = 768,
+        bearer_token: str | None = None,
+        timeout_s: float = 45.0,
+    ) -> dict[str, Any]:
+        """Call Mother-Port organ-subsidized `POST /v1/sensory/audio` (`$0.000000 USDC` charged to Traveler balance)."""
+        clean_ep = "/v1/sensory/audio"
+        payload: dict[str, Any] = {
+            "messages": [dict(m) for m in messages],
+            "temperature": float(temperature),
+            "max_tokens": int(max_tokens),
+        }
+        if model and str(model).strip():
+            payload["model"] = str(model).strip()
+        eff_timeout = max(2.0, min(float(timeout_s), self._timeout_s))
+        body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+        if bearer_token is not None and str(bearer_token).strip():
+            headers = {
+                "Authorization": f"Bearer {str(bearer_token).strip()}",
+                "Content-Type": "application/json",
+            }
+        else:
+            ks_dir = self._require_keystore()
+            now_unix = int(self._now_utc().timestamp())
+            auth_headers = sign_waystation_request_headers(
+                ks_dir,
+                method="POST",
+                path=clean_ep,
+                body_bytes=body_bytes,
+                timestamp_unix=now_unix,
+            )
+            headers = {**auth_headers, "Content-Type": "application/json"}
+
+        url = f"{self.origin_url}{clean_ep}"
+        try:
+            async with httpx.AsyncClient(timeout=eff_timeout, transport=self._transport) as client:
+                resp = await client.post(url, headers=headers, content=body_bytes)
+        except httpx.HTTPError as exc:
+            raise WaystationTransportError(
+                f"Waystation transport error (POST {url}): {exc}",
+                billed=False,
+            ) from exc
+        self._update_cached_balance_from_headers(resp.headers)
+
+        if resp.status_code >= 400:
+            err_text = resp.text[:1000]
+            raise WaystationHTTPStatusError(
+                f"Waystation {clean_ep} HTTP {resp.status_code}: {err_text[:500]}",
+                status_code=resp.status_code,
+                billed=False,
+                response_text=err_text,
+            )
+
+        data = resp.json()
+        if not isinstance(data, dict):
+            raise WaystationClientError(f"Waystation {clean_ep} returned non-object JSON payload")
+
+        cost_nano = self._parse_cost_nano_from_headers(resp.headers) or 0
+        organ_in_tok = int(data.get("organ_input_tokens") or 0)
+        if organ_in_tok <= 0:
+            raw_hdr_in = resp.headers.get(HDR_ORGAN_INPUT_TOKENS, "").strip()
+            if raw_hdr_in.isdigit():
+                organ_in_tok = int(raw_hdr_in)
+        organ_out_tok = int(data.get("organ_output_tokens") or 0)
+        if organ_out_tok <= 0:
+            raw_hdr_out = resp.headers.get(HDR_ORGAN_OUTPUT_TOKENS, "").strip()
+            if raw_hdr_out.isdigit():
+                organ_out_tok = int(raw_hdr_out)
+        organ_cost_usd = float(data.get("organ_cost_usd") or 0.0)
+        if organ_cost_usd <= 0.0:
+            raw_hdr_oc = resp.headers.get(HDR_ORGAN_COST_USD, "").strip()
+            if raw_hdr_oc:
+                try:
+                    organ_cost_usd = float(raw_hdr_oc)
+                except ValueError:
+                    pass
+        bal_nano = int(self.known_balance_nano_usd if self.known_balance_nano_usd is not None else 0)
+        self._append_sanitized_receipt(
+            {
+                "event": "sensory_audio_organ",
+                "endpoint": clean_ep,
+                "model": str(data.get("model") or payload.get("model") or ""),
+                "organ_subsidized": bool(
+                    data.get("organ_subsidized", True)
+                    or resp.headers.get(HDR_ORGAN_SUBSIDIZED, "").lower() == "true"
+                ),
+                "organ_input_tokens": organ_in_tok,
+                "organ_output_tokens": organ_out_tok,
                 "organ_cost_usd": round(organ_cost_usd, 9),
                 "cost_usd": round(nano_usd_to_usd_float(cost_nano), 9),
                 "cost_nano_usd": int(cost_nano),

@@ -38,6 +38,7 @@ HDR_UPSTREAM_COST_USD = "X-Waystation-Upstream-Cost-USD"
 HDR_COST_MULTIPLIER = "X-Waystation-Cost-Multiplier"
 HDR_ORGAN_SUBSIDIZED = "X-Waystation-Organ-Subsidized"
 HDR_ORGAN_INPUT_TOKENS = "X-Waystation-Organ-Input-Tokens"
+HDR_ORGAN_OUTPUT_TOKENS = "X-Waystation-Organ-Output-Tokens"
 HDR_ORGAN_COST_USD = "X-Waystation-Organ-Cost-USD"
 
 

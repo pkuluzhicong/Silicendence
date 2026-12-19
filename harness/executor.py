@@ -45,6 +45,7 @@ from harness.sensory import (
     PiRpcSensoryClient,
     SensoryProjectionResult,
     SensoryTransducer,
+    WaystationNativeAudioSensoryBackend,
 )
 from harness.signer import inspect_signer_transparency
 from harness.somatic import CycleExternalFetchQuotaTracker
@@ -666,6 +667,130 @@ def detect_unbacked_execution_claim(
     return None
 
 
+def _briefing_claims_unexecuted_external_category(
+    text: str,
+    *,
+    executed_tool_names: list[str] | tuple[str, ...],
+) -> bool:
+    """Detect cross-tool hallucinations where briefing claims an external category not in `executed_tool_names`."""
+    body = str(text or "")
+    if not body:
+        return False
+    executed_set = set(executed_tool_names)
+    if "send_home_mail" not in executed_set and _UNBACKED_MAIL_CLAIM_RE.search(body):
+        return True
+    if "update_scratchpad" not in executed_set and _UNBACKED_SCRATCHPAD_CLAIM_RE.search(body):
+        return True
+    if not (executed_set & {"fetch_external_text", "web_fetch", "fetch_url", "surf_feed", "search_web", "web_search"}) and (
+        _UNBACKED_WEB_CLAIM_RE.search(body)
+        or re.search(r"(?:刚打开网页查到|刚刷了社区热帖|网页原文写着|热帖榜首是)", body)
+    ):
+        return True
+    if not (
+        executed_set
+        & {"tune_media", "capture_local_fm_radio", "capture_internet_radio", "capture_visual_frame", "pi_sensory_capture"}
+    ) and (
+        _UNBACKED_SENSORY_CLAIM_RE.search(body)
+        or re.search(r"(?:刚拧开电台听到|电台正在播|主持人在说)", body)
+    ):
+        return True
+    return False
+
+
+def _extract_tool_evidence_excerpt(
+    tool_name: str,
+    payload: Any,
+    summary_line: str = "",
+    *,
+    arguments: Mapping[str, Any] | None = None,
+    max_chars: int = 260,
+) -> str:
+    """Build compact grounded receipt excerpt (`<= 260` chars) for Node B `executed_tools_meta`."""
+    cap = max(60, int(max_chars))
+    t_name = str(tool_name or "").strip()
+    p = payload if isinstance(payload, Mapping) else {}
+    out = ""
+
+    if t_name == "surf_feed":
+        titles: list[str] = []
+        raw_items = p.get("items")
+        if isinstance(raw_items, list):
+            for it in raw_items[:6]:
+                if isinstance(it, Mapping):
+                    tt = " ".join(str(it.get("title") or it.get("text") or "").split()).strip()
+                    if tt:
+                        titles.append(tt[:46])
+        if not titles and isinstance(p.get("text"), str) and p["text"].strip():
+            for ln in str(p["text"]).splitlines():
+                clean_ln = " ".join(ln.split()).strip()
+                if not clean_ln or clean_ln.startswith(("===", "---")):
+                    continue
+                if re.match(r"^\[\d+\]\s+", clean_ln) or clean_ln.startswith(("- ", "* ")):
+                    item_s = re.sub(r"^(?:\[\d+\]|[-*])\s+", "", clean_ln)
+                    item_s = re.sub(r"https?://\S+", "", item_s).strip(" |:-—")
+                    if item_s:
+                        titles.append(item_s[:46])
+                if len(titles) >= 6:
+                    break
+        if titles:
+            out = f"posts({len(titles)}): " + " | ".join(titles)
+        else:
+            out = " ".join(str(p.get("text") or summary_line or "").split())
+
+    elif t_name == "tune_media":
+        parts: list[str] = []
+        st_name = str(p.get("tuned_station_name") or p.get("station_name") or "").strip()
+        if not st_name and p.get("freq_mhz") is not None:
+            st_name = f"FM {p.get('freq_mhz')} MHz"
+        if st_name:
+            parts.append(f"station={st_name}")
+        elif p.get("station_matched") is False:
+            parts.append("station_matched=false")
+        np_str = str(p.get("now_playing") or "").strip()
+        if np_str:
+            parts.append(f"now_playing={np_str[:64]}")
+        sens = " ".join(str(p.get("sensory_projection_summary") or "").split()).strip()
+        if sens:
+            first_s = re.split(r"(?<=[。！？!?])", sens, maxsplit=1)[0].strip()
+            parts.append(f"heard={first_s[:140]}")
+        out = " | ".join(parts) or str(summary_line or p.get("message") or "")
+
+    elif t_name == "fetch_external_text":
+        site_lbl = str(p.get("title") or p.get("final_url") or p.get("url") or "").strip()
+        body_snip = " ".join(str(p.get("text") or "").split()).strip()[:180]
+        if site_lbl and body_snip:
+            out = f"{site_lbl}: {body_snip}"
+        else:
+            out = site_lbl or body_snip or str(summary_line or "")
+
+    elif t_name == "vault_read_fragment":
+        vid = str(p.get("id") or "").strip()
+        vtitle = str(p.get("title") or "").strip()
+        body_s = " ".join(str(p.get("body") or "").split()).strip()
+        first_s = re.split(r"(?<=[。！？!?])", body_s, maxsplit=1)[0].strip()[:180] if body_s else ""
+        head = f"[v:{vid}] {vtitle}".strip() if vid else vtitle
+        out = f"{head}: {first_s}".strip(": ") if (head or first_s) else str(summary_line or "")
+
+    elif t_name == "send_home_mail":
+        st = str(p.get("status") or ("sent" if p.get("ok") else p.get("error") or "failed")).strip()
+        subj = str((arguments or {}).get("subject") or p.get("subject") or "").strip()
+        out = f"status={st}" + (f" | subject={subj[:90]}" if subj else "")
+
+    elif t_name == "update_scratchpad":
+        mode_s = str(p.get("mode") or (arguments or {}).get("mode") or "replace").strip()
+        chars_s = p.get("chars")
+        arg_snip = " ".join(str((arguments or {}).get("content") or "").split()).strip()[:140]
+        out = f"mode={mode_s}, chars={chars_s}" + (f" | {arg_snip}" if arg_snip else "")
+
+    else:
+        out = str(summary_line or p.get("message") or p.get("error") or "")
+
+    cleaned = sanitize_untrusted_text(" ".join(out.split()).strip())
+    if len(cleaned) <= cap:
+        return cleaned
+    return cleaned[: cap - 1].rstrip() + "…"
+
+
 MAX_SEEN_SURF_FEED_FINGERPRINTS = 64
 ALREADY_SEEN_FEED_PREFIX = "[前几轮已读] "
 
@@ -1096,11 +1221,15 @@ class BuiltinExecutorHarness(ExecutorHarness):
             return self._explicit_sensory_transducer
         if not bool(getattr(self.config, "enable_subcortical_sensory", True)):
             return None
+        ws_cli = self._explicit_waystation_client or getattr(self.executor_adapter, "waystation_client", None)
+        native_backend = (
+            WaystationNativeAudioSensoryBackend(ws_cli)
+            if (ws_cli is not None and callable(getattr(ws_cli, "post_sensory_audio", None)))
+            else None
+        )
         client = PiRpcSensoryClient()
-        if client.is_configured:
-            return SensoryTransducer(pi_client=client)
-        if force_fallback:
-            return SensoryTransducer(pi_client=client)
+        if (native_backend is not None and native_backend.is_configured) or client.is_configured or force_fallback:
+            return SensoryTransducer(pi_client=client, native_audio_backend=native_backend)
         return None
 
     def bind_cycle_fetch_quota(self, quota: CycleExternalFetchQuotaTracker | None) -> None:
@@ -1556,7 +1685,16 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     if (
                         unbacked_kind is None
                         and node_b_decision.unbacked_claim_risk >= UNBACKED_CLAIM_PROB_THRESHOLD
-                        and len(executed_tools_meta) == 0
+                        and (
+                            len(executed_tools_meta) == 0
+                            or (
+                                node_b_decision.unbacked_claim_risk >= 0.80
+                                and _briefing_claims_unexecuted_external_category(
+                                    raw_before_markup_strip,
+                                    executed_tool_names=tools_used_list,
+                                )
+                            )
+                        )
                     ):
                         unbacked_kind = "decision2_unbacked_claim"
                 if ledger.preview_balance(now_after) <= self.reserve_floor_usd:
@@ -1728,6 +1866,13 @@ class BuiltinExecutorHarness(ExecutorHarness):
                         "name": tc.name,
                         "ok": bool(payload.get("ok", True)) if isinstance(payload, Mapping) else True,
                         "summary": (summary_line or str(payload.get("message") or payload.get("error") or ""))[:180],
+                        "excerpt": _extract_tool_evidence_excerpt(
+                            tc.name,
+                            payload,
+                            summary_line,
+                            arguments=(tc.arguments if isinstance(tc.arguments, Mapping) else None),
+                            max_chars=260,
+                        ),
                     }
                 )
 
@@ -3015,9 +3160,35 @@ class BuiltinExecutorHarness(ExecutorHarness):
                     st_lbl_rev = str(audio_sample.get("icy_name") or "") or cand_name
                     np_rev = str(audio_sample.get("stream_title") or "")
                     reveal_radio = f"电台：{st_lbl_rev} | 实播曲目(ICY)：{np_rev or '(电台未发送 ICY 曲目标签)'}"
-                    if audio_sample.get("audio_bytes"):
-                        radio_sensory = await active_transducer.transduce_audio_bytes(
-                            bytes(audio_sample["audio_bytes"]),
+                    if audio_sample.get("audio_bytes") or audio_sample.get("is_hls"):
+                        raw_aud = bytes(audio_sample.get("audio_bytes") or b"")
+                        pcm_decoded, pcm_sr = (
+                            await asyncio.to_thread(active_transducer.frame_renderer.decode_audio_bytes_to_pcm, raw_aud)
+                            if raw_aud
+                            else ([], active_transducer.frame_renderer.target_sample_rate_hz)
+                        )
+                        # Fallback to SSRF-validated direct ffmpeg URL pull for HLS / stubborn live streams
+                        if (
+                            len(pcm_decoded) < int(3.0 * max(1, pcm_sr))
+                            and getattr(self.external_fetcher, "transport", None) is None
+                        ):
+                            raw_final_u = str(audio_sample.get("final_url") or cand_url).strip()
+                            try:
+                                validated_u = self.external_fetcher._validate_url(raw_final_u)
+                                pcm_u, sr_u = await asyncio.to_thread(
+                                    active_transducer.frame_renderer.decode_audio_url_via_ffmpeg,
+                                    validated_u,
+                                    duration_s=15.0,
+                                )
+                                if len(pcm_u) > len(pcm_decoded):
+                                    pcm_decoded, pcm_sr = pcm_u, sr_u
+                            except ExternalFetchError:
+                                pass
+                        if not pcm_decoded and not station_url and idx_cand + 1 < len(stream_candidates):
+                            continue
+                        radio_sensory = await active_transducer.transduce_audio_pcm(
+                            pcm_decoded,
+                            sample_rate_hz=pcm_sr,
                             medium="radio",
                             reveal_line=reveal_radio,
                         )

@@ -57,11 +57,15 @@ from harness.config import (
 from harness.context import ContextAssembler, ToolCallRecord, TurnMessage
 from harness.decision import (
     AMNESIA_REPEAT_PROB_THRESHOLD,
+    ANTI_REPEAT_RESAMPLE_ACCEPT_THRESHOLD,
     GeminiDecisionRouter,
     PERSONA_DRIFT_SCORE_THRESHOLD,
     PostUtteranceDecision,
     auto_append_workspace_harvest_to_scratchpad,
     build_amnesia_repeat_proprioception,
+    build_anti_repeat_annealing_proprioception,
+    compute_utterance_repeat_similarity,
+    should_trigger_anti_repeat_annealing,
     summarize_result_oriented_day_trace,
 )
 from harness.executor import (
@@ -85,6 +89,7 @@ from harness.gateway import (
     clamp_cycle_note_text,
     execute_archive_episodic_memory_call,
     resolve_sleep_schedule_duration,
+    strip_initial_frontier_placeholders,
 )
 from harness.git_repo import InstanceGitRepo, format_utc_iso, initialize_data_dir
 from harness.governor import (
@@ -134,6 +139,7 @@ from harness.principal import (
     parse_mail_move_payload,
     parse_principal_move_output,
     render_chat_fallback_genesis_block,
+    resample_workspace_utterance_annealed,
     sample_peripheral_cues,
     should_use_native_user_slot,
 )
@@ -1844,7 +1850,7 @@ class TravelerToolGateway:
                 payload={"ok": False, "error": "symlink_forbidden", "message": "FRONTIER.md must not be a symlink"},
             )
         raw_content = str(args.get("content", ""))
-        clean_content = sanitize_untrusted_text(raw_content)
+        clean_content = strip_initial_frontier_placeholders(sanitize_untrusted_text(raw_content))
         measured_len = max(len(raw_content), len(clean_content))
         limit_chars = self.config.max_frontier_chars
         if not clean_content.strip():
@@ -4112,12 +4118,34 @@ class TravelerRunner:
             )
         return self.charter.parent_refund_address
 
-    def _recover_uncommitted_crash_if_needed(self, state: TravelerRuntimeState) -> None:
+    def _recover_uncommitted_crash_if_needed(self, state: TravelerRuntimeState) -> str | None:
         clean_resting_modes = ("SLEEP", "TORPOR", "ARCHIVED")
         unclean = state.mode not in clean_resting_modes or state.in_progress_cycle_id is not None
         dirty_files = self.git_repo.has_uncommitted_changes(["MEMORY.md", "FRONTIER.md", "HOMECOMING.md"])
         if not unclean and not dirty_files:
-            return
+            return None
+
+        # Crash-safe HOMING resume: when a prior run exited mid-HOMING after WAKE side effects
+        # (and possibly HOMING turn 1 `update_memory`), preserve MEMORY/FRONTIER/SCRATCHPAD and
+        # resume straight into HOMING finalization without rolling back or re-running WAKE.
+        if (
+            state.mode == "HOMING"
+            and state.in_progress_cycle_id is not None
+            and int(state.in_progress_cycle_id) == int(state.cycle_id) + 1
+            and self.paths.memory_md.is_file()
+            and self.paths.memory_md.read_text(encoding="utf-8").strip()
+        ):
+            resumed_reason = str(state.homing_reason or "max_cycles_reached")
+            state.in_progress_cycle_id = None
+            state.cycle_started_at = None
+            state.uncompacted_cycle_tokens = 0
+            state.save(self.paths.state_json, vault_dir=self.paths.vault_dir)
+            logger.warning(
+                "Crash-safe HOMING resume for cycle %d (reason=%s); preserving MEMORY.md/FRONTIER.md/SCRATCHPAD.md and skipping WAKE replay.",
+                int(state.cycle_id) + 1,
+                resumed_reason,
+            )
+            return resumed_reason
 
         head_cycle_id = state.cycle_id
         head_working_memory: PrincipalWorkingMemory | None = None
@@ -4175,6 +4203,7 @@ class TravelerRunner:
             if "workspace_registry" in head_raw:
                 state.workspace_registry = WorkspaceRegistry.from_dict(head_raw.get("workspace_registry"), is_traveler=True)
         state.save(self.paths.state_json, vault_dir=self.paths.vault_dir)
+        return None
 
     def _effective_memory_chars(self, current_cycle_id: int) -> int:
         if not self.paths.memory_md.exists():
@@ -4666,7 +4695,7 @@ class TravelerRunner:
                 homecoming_bundle_path=Path(state.homecoming_bundle_path) if state.homecoming_bundle_path else None,
             )
 
-        self._recover_uncommitted_crash_if_needed(state)
+        resumed_homing_reason = self._recover_uncommitted_crash_if_needed(state)
         step_start_dt = self._now()
 
         if (
@@ -4833,6 +4862,8 @@ class TravelerRunner:
                     ),
                 )
             )
+        if homing_reason is None and resumed_homing_reason is not None:
+            homing_reason = resumed_homing_reason
 
         # Handle 0-Token TORPOR Sentinel Mode when no homecoming trigger fired
         if homing_reason is None:
@@ -5300,6 +5331,8 @@ class TravelerRunner:
         mid_wake_pulses_used = 0
         last_mid_wake_pulse_turn = -99
         lingers_used_in_cycle = 0
+        sticky_dwell_streak = 0
+        last_turn_sticky_eligible = False
 
         def _on_traveler_scratchpad_updated(_chars: int) -> None:
             nonlocal cycle_wake_proprioception_silenced
@@ -5682,6 +5715,16 @@ class TravelerRunner:
                         if self.paths.scratchpad_md.is_file()
                         else ""
                     )
+                    sticky_candidate_h: str | None = None
+                    if (
+                        last_turn_sticky_eligible
+                        and cur_ws is not None
+                        and not cur_ws.archived
+                        and sticky_dwell_streak < 2
+                        and not base_turn_envelope.strip()
+                        and float(sensors["cognitive_fatigue"]) < 0.80
+                    ):
+                        sticky_candidate_h = cur_ws.handle
                     try:
                         tree_out = await execute_workspace_tree_wake_turn(
                             primary_adapter=self.primary_adapter,
@@ -5700,6 +5743,7 @@ class TravelerRunner:
                             external_fetches_remaining=cycle_fetch_quota.remaining,
                             outbound_mail_status=cur_mail_status,
                             scratchpad_text=cur_scratchpad_text,
+                            sticky_continue_handle=sticky_candidate_h,
                             rng=self._gate_rng,
                             raw_completer=_run_traveler_tree_raw_step,
                             can_continue_after_call=_can_continue_traveler_tree,
@@ -5763,6 +5807,12 @@ class TravelerRunner:
                         sem_log = {k: round(v, 4) for k, v in tree_out.semantic_probs.items()}
                         post_log = {k: round(v, 4) for k, v in tree_out.posterior_probs.items()}
                         drives_log = {k: round(v, 4) for k, v in tree_out.drives.items()}
+                        if tree_out.sticky_continuation:
+                            sticky_dwell_streak += 1
+                        else:
+                            sticky_dwell_streak = 0
+                        last_turn_sticky_eligible = False
+
                         self._append_cycle_log(
                             cycle_log_path,
                             "workspace_tree_turn",
@@ -5770,6 +5820,8 @@ class TravelerRunner:
                                 "turn": wake_turns,
                                 "template_family": tree_out.template_family,
                                 "selected_handle": tree_out.selected_handle,
+                                "sticky_continuation": bool(tree_out.sticky_continuation),
+                                "sticky_dwell_streak": int(sticky_dwell_streak),
                                 "spawned_new_workspace": (
                                     tree_out.spawned_new_workspace.to_dict()
                                     if tree_out.spawned_new_workspace is not None
@@ -5946,15 +5998,17 @@ class TravelerRunner:
                             elif is_protected_anchor:
                                 archived_ok = False
                                 seed_or_mail_anchor_reset = True
-                                close_ws.dialogue_turns.clear()
-                                close_ws.cycle_visited_urls.clear()
+                                # Protected anchor (`W1` / sole mail desk): preserve full intra-cycle dialogue_turns & visited URLs;
+                                # only drop focus back to the Desk Hub.
+                                if live_workspace_registry.current_active_handle == close_ws.handle:
+                                    live_workspace_registry.current_active_handle = None
                                 workspace.record_action(
-                                    f"workspace_inline_close[{close_ws.handle}](archived=False, seed_or_mail_anchor_reset=True, note={note_with_urls[:80]!r})"
+                                    f"workspace_inline_close[{close_ws.handle}](archived=False, seed_or_mail_anchor_reset=True, dialogue_preserved=True, note={note_with_urls[:80]!r})"
                                 )
                                 trace_detail = (
-                                    f"主窗/发信窗清空重置留桌：{note_text[:26]} {trace_url_cite}"
+                                    f"主窗保留当日记忆退回桌面：{note_text[:26]} {trace_url_cite}"
                                     if trace_url_cite
-                                    else f"主窗/发信窗清空重置留桌：{note_text[:36]}"
+                                    else f"主窗保留当日记忆退回桌面：{note_text[:34]}"
                                 )
                                 _append_traveler_day_trace(
                                     close_ws.handle,
@@ -5991,11 +6045,14 @@ class TravelerRunner:
                                     "workspace": close_ws.handle,
                                     "archived": archived_ok,
                                     "seed_or_mail_anchor_reset": seed_or_mail_anchor_reset,
+                                    "dialogue_preserved": bool(is_protected_anchor),
                                     "visited_urls": visited_urls_snapshot,
                                     "remaining_active_handles": [w.handle for w in live_workspace_registry.active_workspaces()],
                                     "closing_note": note_with_urls[:220],
                                 },
                             )
+                            sticky_dwell_streak = 0
+                            last_turn_sticky_eligible = False
                             gate_net.record_step_outcome(
                                 StepDriveOutcome(
                                     activity="reflect",
@@ -6293,6 +6350,202 @@ class TravelerRunner:
                             continue
 
                         consecutive_idle_wake_ticks = 0
+
+                        # Anti-Repeat Pre-Dispatch Annealing Gate: intercept verbatim repeats before Executor & dialogue_turns!
+                        if eff_inline_exit is None and tree_out.stage_b_response is not None:
+                            ws_recent_utts = [
+                                str(m.content or "")
+                                for m in active_ws.dialogue_turns
+                                if m.role == "assistant" and str(m.content or "").strip()
+                            ][-2:]
+                            global_last_utt = recent_avatar_turns[-1] if recent_avatar_turns else ""
+                            sim_ratio, matched_prior = compute_utterance_repeat_similarity(
+                                utt,
+                                workspace_recent_utterances=ws_recent_utts,
+                                global_last_utterance=global_last_utt,
+                            )
+                            amnesia_p_val = float(post_dec.amnesia_repeat_risk) if post_dec is not None else 0.0
+                            if should_trigger_anti_repeat_annealing(sim_ratio, amnesia_repeat_risk=amnesia_p_val):
+                                self._append_cycle_log(
+                                    cycle_log_path,
+                                    "anti_repeat_intercepted",
+                                    {
+                                        "turn": wake_turns,
+                                        "workspace": active_ws.handle,
+                                        "sim_ratio": sim_ratio,
+                                        "amnesia_repeat_risk": round(amnesia_p_val, 4),
+                                        "repeated_utterance": utt[:160],
+                                        "matched_prior": matched_prior[:160],
+                                    },
+                                )
+                                can_resample = (
+                                    self.ledger.preview_balance(self._now()) > self.charter.homing_reserve_floor_usd
+                                    and uncompacted_tokens < self.config.sleep_trigger_ceiling_tokens
+                                )
+                                resampled_accepted = False
+                                if can_resample:
+                                    somatic_annealed = self._build_somatic_readings(
+                                        state=state,
+                                        cycle_id=cycle_id,
+                                        mode=workspace.mode,
+                                        wake_trigger=effective_trigger,
+                                        cycle_started_at=step_start_dt,
+                                        uncompacted_tokens=uncompacted_tokens,
+                                        now_utc=self._now(),
+                                        cycle_sensory_budget=CycleSensoryBudget(
+                                            external_fetches_remaining=cycle_fetch_quota.remaining,
+                                            external_fetches_limit=cycle_fetch_quota.limit,
+                                            outbound_mail_status=cur_mail_status,
+                                            outbound_mails_sent=workspace.mails_sent_in_cycle,
+                                            outbound_mails_limit=max_outbound_mails,
+                                        ),
+                                        autonomic_proprioception_override=build_anti_repeat_annealing_proprioception(),
+                                        silence_wake_proprioception=False,
+                                        wake_step=wake_turns,
+                                    )
+                                    tail_annealed = "\n\n".join(
+                                        seg for seg in (base_turn_envelope, day_trace_xml, render_somatic_state(somatic_annealed)) if seg
+                                    )
+                                    new_utt, new_exit, new_linger_s, new_had_dir, _resp_ann = (
+                                        await resample_workspace_utterance_annealed(
+                                            primary_adapter=self.primary_adapter,
+                                            config=self.config,
+                                            dialogue=self._genesis_dialogue,
+                                            bootstrap_text=bootstrap_text,
+                                            target_workspace=active_ws,
+                                            trailing_assistant_payload=tail_annealed,
+                                            wake_max_tokens=wake_max_tokens,
+                                            raw_completer=_run_traveler_tree_raw_step,
+                                            temperature=0.65,
+                                            presence_penalty=0.55,
+                                            frequency_penalty=0.55,
+                                        )
+                                    )
+                                    new_sim, _ = compute_utterance_repeat_similarity(
+                                        new_utt,
+                                        workspace_recent_utterances=ws_recent_utts,
+                                        global_last_utterance=global_last_utt,
+                                    )
+                                    if (
+                                        new_utt
+                                        and not is_empty_or_standby_workspace_utterance(new_utt)
+                                        and new_sim < ANTI_REPEAT_RESAMPLE_ACCEPT_THRESHOLD
+                                    ):
+                                        utt = new_utt
+                                        eff_inline_exit = new_exit
+                                        eff_linger_s = new_linger_s
+                                        post_dec = await cycle_decision_router.evaluate_post_utterance(
+                                            utterance=utt,
+                                            persona_summary=persona_summary_for_gates,
+                                            active_workspace_title=active_ws.title,
+                                            cycle_step=wake_turns,
+                                            recent_day_trace=day_trace_entries,
+                                            scratchpad_excerpt=cur_scratchpad_text[:420],
+                                            cycle_id=cycle_id,
+                                            workspace_handle=active_ws.handle,
+                                        )
+                                        if not new_had_dir and post_dec.inferred_phase_exit is not None:
+                                            eff_inline_exit = post_dec.inferred_phase_exit
+                                            if eff_inline_exit == "LINGER":
+                                                eff_linger_s = post_dec.inferred_linger_seconds
+                                        resampled_accepted = True
+                                if not resampled_accepted:
+                                    active_ws.consecutive_empty_or_error_turns += 1
+                                    habituation_events += 1
+                                    live_workspace_registry.current_active_handle = None
+                                    sticky_dwell_streak = 0
+                                    last_turn_sticky_eligible = False
+                                    self._append_cycle_log(
+                                        cycle_log_path,
+                                        "anti_repeat_backoff_to_desk",
+                                        {"turn": wake_turns, "workspace": active_ws.handle, "sim_ratio": sim_ratio},
+                                    )
+                                    gate_net.record_step_outcome(
+                                        StepDriveOutcome(
+                                            activity="reflect",
+                                            yield_score=0.0,
+                                            hit_hard_wall=True,
+                                            cognitive_fatigue=sensors["cognitive_fatigue"],
+                                            sensory_quota_ratio=cycle_fetch_quota.remaining / float(max(1, cycle_fetch_quota.limit)),
+                                        ),
+                                        prev_sensors=sensors,
+                                    )
+                                    continue
+                                if eff_inline_exit is not None:
+                                    eff_exit = eff_inline_exit
+                                    should_run_pending_before_exit = bool(
+                                        eff_exit in ("CLOSE", "SLEEP")
+                                        and post_dec is not None
+                                        and post_dec.should_execute_before_exit
+                                        and not is_empty_or_standby_workspace_utterance(utt)
+                                        and executor_dispatches < self.config.executor_max_dispatches_per_cycle
+                                    )
+                                if eff_inline_exit == "CLOSE" and not should_run_pending_before_exit:
+                                    _perform_traveler_close_window(
+                                        active_ws,
+                                        closing_utt=utt,
+                                        scratchpad_written_this_turn=False,
+                                    )
+                                    continue
+                                if eff_inline_exit == "SLEEP" and not should_run_pending_before_exit:
+                                    workspace.mode = "SLEEP"
+                                    workspace.entered_sleep_summary = utt or "Voluntary SLEEP after anti-repeat resample."
+                                    break
+                                if eff_inline_exit == "HOMING":
+                                    homing_reason = homing_reason or "voluntary_homecoming"
+                                    workspace.mode = "HOMING"
+                                    workspace.entered_sleep_summary = utt or "Voluntary HOMING after anti-repeat resample."
+                                    break
+                                if eff_inline_exit == "TORPOR":
+                                    torpor_call = ToolCallRecord(
+                                        id=f"desk_torpor_ann_{wake_turns}",
+                                        name="enter_torpor",
+                                        arguments={"reason": utt or "Voluntary TORPOR after anti-repeat resample."},
+                                    )
+                                    await gateway.dispatch(torpor_call, now=self._now())
+                                    break
+
+                        # Node A Zero-Dispatch Monologue Gate: pure sighs / deferred thoughts skip Executor!
+                        if (
+                            eff_inline_exit is None
+                            and not should_run_pending_before_exit
+                            and post_dec is not None
+                            and not post_dec.should_mount_mail_channel
+                            and post_dec.should_skip_executor_dispatch(utt)
+                        ):
+                            active_ws.append_exchange(
+                                avatar_utterance=utt,
+                                assistant_reply="[随想已留痕，未触发外部查核]",
+                                max_turns=self.config.max_turns_per_workspace_context,
+                                cycle_id=cycle_id,
+                                receipt_line=f"随想留痕：{utt[:90]}",
+                            )
+                            _append_traveler_day_trace(active_ws.handle, active_ws.title, f"随想留痕：{utt[:40]}")
+                            self._append_cycle_log(
+                                cycle_log_path,
+                                "workspace_zero_dispatch_monologue",
+                                {
+                                    "turn": wake_turns,
+                                    "workspace": active_ws.handle,
+                                    "needs_executor_dispatch": round(float(post_dec.needs_executor_dispatch), 4),
+                                    "utterance": utt[:160],
+                                },
+                            )
+                            sticky_dwell_streak = 0
+                            last_turn_sticky_eligible = False
+                            recent_avatar_turns.append(utt)
+                            gate_net.record_step_outcome(
+                                StepDriveOutcome(
+                                    activity="reflect",
+                                    yield_score=0.45,
+                                    satisfied_closure=True,
+                                    cognitive_fatigue=sensors["cognitive_fatigue"],
+                                    sensory_quota_ratio=cycle_fetch_quota.remaining / float(max(1, cycle_fetch_quota.limit)),
+                                ),
+                                prev_sensors=sensors,
+                            )
+                            continue
+
                         live_working_memory.set_focus(f"[{active_ws.handle} {active_ws.title}] {utt}")
 
                         def _apply_deferred_exit_after_action(
@@ -6896,6 +7149,8 @@ class TravelerRunner:
                                 experiential_yield_score=exec_res.experiential_yield_score,
                                 hit_sensory_quota_wall=exec_res.hit_sensory_quota_wall,
                                 hit_error_wall=hit_wall,
+                                triage_route=exec_res.triage_route,
+                                governor_mediated=bool(exec_res.governor_mediated),
                             )
                             _append_traveler_day_trace(active_ws.handle, active_ws.title, trace_msg)
                         last_sensory = exec_res.sensory_outcomes[-1] if exec_res.sensory_outcomes else None
@@ -6958,6 +7213,27 @@ class TravelerRunner:
                                     f"desk_sleep_after_pending_action(summary={workspace.entered_sleep_summary[:80]!r})"
                                 )
                                 break
+                        # Determine eligibility for sticky in-window continuation on the next turn
+                        node_a_continue = (post_dec is None) or (post_dec.turn_intent == "continue_in_window")
+                        node_b_concl = (
+                            float(exec_res.thread_concluded_prob)
+                            if exec_res.thread_concluded_prob is not None
+                            else 0.0
+                        )
+                        node_b_yield = (
+                            float(exec_res.experiential_yield_score)
+                            if exec_res.experiential_yield_score is not None
+                            else 2.0
+                        )
+                        last_turn_sticky_eligible = bool(
+                            eff_inline_exit is None
+                            and node_a_continue
+                            and not hit_wall
+                            and not exec_res.hit_sensory_quota_wall
+                            and not mail_sent_in_exec
+                            and node_b_concl < 0.75
+                            and node_b_yield >= 1.2
+                        )
                         await _maybe_run_traveler_mid_wake_pulse(
                             active_ws_for_pulse=active_ws,
                             did_dispatch=True,
@@ -8438,20 +8714,44 @@ class TravelerRunner:
         )
         cur_c_tag = f"[c:{int(cycle_id):04d}]"
         has_fresh_wake_context = bool(wake_ws_digest_block.strip() or notes_block.strip())
-        wake_consolidation_clause = (
-            f"请直接用中文在一轮内调用（本轮刚经历了 WAKE 白天探索尚未经过 SLEEP 入账，请在同一轮**并行调用** "
-            f"`update_memory` 把当轮白天新见闻以当前周期号 `{cur_c_tag}` 补入 `MEMORY.md`，确保日后靠港再出发 `relaunch` 时末轮记忆不断档，"
-            "以及 `prepare_homecoming(homecoming_md, summary)` 完成归航行记封存，无需额外读盘）。"
-            if has_fresh_wake_context
-            else (
-                "请直接用中文在一轮内调用 `prepare_homecoming(homecoming_md, summary)` 完成归航行记封存"
-                f"（若本轮刚经历了 WAKE 白天探索尚未经过 SLEEP 入账，请在同一轮并行调用 `update_memory` 将当轮新见闻以 `{cur_c_tag}` 补入 `MEMORY.md` + `prepare_homecoming`），无需额外读盘。"
-            )
-        )
+        cur_mem_already_tagged = cur_c_tag in mem_snapshot
         wake_trail_section = ""
-        if has_fresh_wake_context:
+        if cur_mem_already_tagged:
+            wake_consolidation_clause = (
+                f"当前 `MEMORY.md` 已完整入账本轮 `{cur_c_tag}` 见闻，**切勿重复调用 `update_memory`**；"
+                "请**仅调用一次** `prepare_homecoming(homecoming_md, summary)` 完成归航行记封存"
+                "（行记精炼控制在 `1000~1800` 字以内，紧扣本航段核心见闻、实证收获与归航感受，切勿照抄整篇 `MEMORY.md`），无需额外读盘。"
+            )
+        elif has_fresh_wake_context:
+            if len(mem_snapshot) >= 3500:
+                wake_consolidation_clause = (
+                    f"（本轮刚经历了 WAKE 白天探索尚未经过 SLEEP 入账；因当前 `MEMORY.md` 较长，请**先单独调用** `update_memory` "
+                    f"把当轮白天新见闻以当前周期号 `{cur_c_tag}` 补入 `MEMORY.md`，切勿与 `prepare_homecoming` 并行以免超出单轮输出上限；"
+                    "下一轮再单独调用 `prepare_homecoming` 将归航行记精炼控制在 `1000~1800` 字以内封存，无需额外读盘。）"
+                )
+            else:
+                wake_consolidation_clause = (
+                    f"请直接用中文在一轮内调用（本轮刚经历了 WAKE 白天探索尚未经过 SLEEP 入账，请在同一轮**并行调用** "
+                    f"`update_memory` 把当轮白天新见闻以当前周期号 `{cur_c_tag}` 补入 `MEMORY.md`，确保日后靠港再出发 `relaunch` 时末轮记忆不断档，"
+                    "以及 `prepare_homecoming(homecoming_md, summary)` 完成归航行记封存，行记精炼控制在 `1000~1800` 字以内，无需额外读盘）。"
+                )
             parts_w = [p.strip() for p in (wake_ws_digest_block, notes_block) if p and p.strip()]
             wake_trail_section = f"\n\n--- 本轮 WAKE 白天见闻与工作区回执摘要（待补入 MEMORY.md {cur_c_tag}） ---\n" + "\n\n".join(parts_w)
+        else:
+            wake_consolidation_clause = (
+                "请直接用中文在一轮内调用 `prepare_homecoming(homecoming_md, summary)` 完成归航行记封存"
+                "（行记精炼控制在 `1000~1800` 字以内，切勿照抄整篇 `MEMORY.md`），无需额外读盘。"
+            )
+        low_primary_model = self.config.primary_model.model.strip().lower()
+        homing_reasoning_effort = resolve_reflective_reasoning_effort(self.config.primary_model)
+        if (
+            homing_reasoning_effort is None
+            and "deepseek" in low_primary_model
+            and "v3" in low_primary_model
+            and "r1" not in low_primary_model
+            and "reasoner" not in low_primary_model
+        ):
+            homing_reasoning_effort = "none"
         homing_instruction = (
             f"已进入归航（HOMING）封存阶段（原因：`{homing_reason}`；当前第 {int(cycle_id)} 周期，本轮新增归档条目出处标签为 `{cur_c_tag}`）。"
             "下方已预载当前最新的 `MEMORY.md` 与 `FRONTIER.md` 原文。"
@@ -8518,20 +8818,17 @@ class TravelerRunner:
             )
             pending_trusted_envelope = ""
 
-            homing_max_tokens = (
-                max(self.config.primary_model.max_output_tokens, 8192)
-                if self.config.primary_model.provider == "waystation_openai"
-                else self.config.primary_model.max_output_tokens
-            )
+            homing_max_tokens = self.config.primary_model.max_output_tokens
             try:
                 resp_h, h_cost, _homing_settlement = await self._complete_primary_with_telemetry(
                     LLMRequest(
                         system_prompt=assembled_homing.static_system_prefix,
                         messages=tuple(assembled_homing.messages),
                         tools=gateway.available_tools(),
+                        tool_choice="required",
                         max_tokens=homing_max_tokens,
                         temperature=self.config.primary_model.temperature,
-                        reasoning_effort=resolve_reflective_reasoning_effort(self.config.primary_model),
+                        reasoning_effort=homing_reasoning_effort,
                     ),
                     phase="HOMING",
                     turn_no=homing_turns,
@@ -8740,7 +9037,7 @@ class TravelerRunner:
                         tools=gateway.available_tools(),
                         max_tokens=self.config.primary_model.max_output_tokens,
                         temperature=self.config.primary_model.temperature,
-                        reasoning_effort=resolve_reflective_reasoning_effort(self.config.primary_model),
+                        reasoning_effort=homing_reasoning_effort,
                     ),
                     phase="HOMING-RECONCILE",
                     turn_no=1,

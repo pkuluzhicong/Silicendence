@@ -252,6 +252,21 @@ def scrub_wire_value(obj: Any, *, _depth: int = 0) -> Any:
                 mime_type=str(obj.get("mimeType") or obj.get("mime_type") or default_mime),
             )
         if (
+            str(obj.get("type") or "").strip().lower() == "input_audio"
+            and isinstance(obj.get("input_audio"), Mapping)
+            and isinstance(obj["input_audio"].get("data"), str)
+            and len(obj["input_audio"].get("data", "")) >= 16
+        ):
+            fmt = str(obj["input_audio"].get("format") or "wav").strip().lower() or "wav"
+            mime = f"audio/{'mpeg' if fmt == 'mp3' else fmt}"
+            return {
+                "type": "input_audio",
+                "input_audio": {
+                    "data": summarize_audio_ref(str(obj["input_audio"]["data"]), mime_type=mime),
+                    "format": fmt,
+                },
+            }
+        if (
             str(obj.get("type") or "").strip().lower() == "image_url"
             and isinstance(obj.get("image_url"), Mapping)
             and isinstance(obj["image_url"].get("url"), str)
@@ -2572,6 +2587,84 @@ def _render_prefix_tree_delta_components(
         if cid in by_cycle:
             by_cycle[cid].append(rec)
 
+    # Detect lossless cross-leg upgraded static anchors across `selected_cycles` (export-time only; raw logs untouched).
+    selected_call_recs: list[Mapping[str, Any]] = [
+        r
+        for c in selected_cycles
+        for r in by_cycle.get(int(c), [])
+        if str(r.get("kind") or "") != "cycle_shared_prefix"
+    ]
+
+    leg_g0_entry: dict[str, Any] | None = None
+    leg_folded_raw_map: dict[int, tuple[str, str]] = {}
+    drifted_raw_recs = [
+        r
+        for r in selected_call_recs
+        if str(r.get("kind") or "") == "principal_wake_raw"
+        and r.get("delta_branch") is None
+        and isinstance(r.get("g0_ref"), Mapping)
+        and not bool(r["g0_ref"].get("verified_identical", True))
+    ]
+    if len(drifted_raw_recs) >= 2:
+        split_candidates: list[tuple[int, str, str, str]] = []
+        all_ok = True
+        common_g0: str | None = None
+        for r in drifted_raw_recs:
+            prompt_str = str(r.get("prompt") or "")
+            exp_psha = str(r.get("prompt_sha256") or "")
+            if exp_psha and _sha256_utf8(prompt_str) != exp_psha:
+                all_ok = False
+                break
+            tiers = split_native_prompt_prefix_tiers(prompt_str)
+            if tiers is None:
+                all_ok = False
+                break
+            g0_cur, p_cur, delta_cur = tiers
+            if (g0_cur + p_cur + delta_cur) != prompt_str:
+                all_ok = False
+                break
+            if common_g0 is None:
+                common_g0 = g0_cur
+            elif g0_cur != common_g0:
+                all_ok = False
+                break
+            split_candidates.append((id(r), g0_cur, p_cur, delta_cur))
+        if all_ok and common_g0 is not None:
+            leg_g0_entry = {
+                "id": "G0_LEG",
+                "sha256": _sha256_utf8(common_g0),
+                "bytes": _byte_len_utf8(common_g0),
+                "content": common_g0,
+            }
+            for obj_id, _g0_cur, p_cur, delta_cur in split_candidates:
+                leg_folded_raw_map[obj_id] = (p_cur, delta_cur)
+
+    leg_sys_anchors: dict[str, dict[str, Any]] = {}
+    leg_folded_sys_ids: set[int] = set()
+    for orig_id, rec_kind in (("G0_CHAT_SYS", "principal_chat"), ("G0_MIRROR_SYS", "cross_model_mirror")):
+        drifted_sys_recs = [
+            r
+            for r in selected_call_recs
+            if str(r.get("kind") or "") == rec_kind
+            and isinstance(r.get("system_ref"), Mapping)
+            and not bool(r["system_ref"].get("verified_identical", True))
+            and r.get("system_prompt") is not None
+        ]
+        if drifted_sys_recs:
+            sys_vals = {str(r.get("system_prompt") or "") for r in drifted_sys_recs}
+            if len(sys_vals) == 1:
+                common_sys = next(iter(sys_vals))
+                leg_id = f"{orig_id}_LEG"
+                leg_sys_anchors[rec_kind] = {
+                    "id": leg_id,
+                    "orig_id": orig_id,
+                    "sha256": _sha256_utf8(common_sys),
+                    "bytes": _byte_len_utf8(common_sys),
+                    "content": common_sys,
+                }
+                for r in drifted_sys_recs:
+                    leg_folded_sys_ids.add(id(r))
+
     tier0_lines: list[str] = []
 
     # ------------------------------------------------------------------
@@ -2580,7 +2673,9 @@ def _render_prefix_tree_delta_components(
     pi_anchor_ids = sorted(k for k in anchors if k.startswith("G0_PI_"))
     if (
         "G0" in anchors
+        or leg_g0_entry is not None
         or any(k in anchors for k in ("G0_CHAT_SYS", "G0_EXEC_SYS", "G0_MIRROR_SYS"))
+        or bool(leg_sys_anchors)
         or bool(pi_anchor_ids)
     ):
         tier0_lines.append("## Tier 0 · 航段静态创世锚 `G_0`（全卷仅完整输出 1 次，后续逐轮 SHA-256 字节级校验引用）")
@@ -2593,6 +2688,26 @@ def _render_prefix_tree_delta_components(
             tier0_lines.append(f"- **Anchor ID**: `G0` | **Bytes (UTF-8)**: `{g0['bytes']}` | **SHA-256**: `{g0['sha256']}`")
             tier0_lines.append(_code_fence(str(g0["content"]), "text"))
             tier0_lines.append("")
+        if leg_g0_entry is not None:
+            tier0_lines.append(
+                "### `G0_LEG` — 本航段导出窗口内统一的原生槽位创世静态前缀（导出期无损折叠，全卷仅完整输出 1 次）"
+            )
+            tier0_lines.append(
+                f"- **Anchor ID**: `G0_LEG` | **Bytes (UTF-8)**: `{leg_g0_entry['bytes']}` | "
+                f"**SHA-256**: `{leg_g0_entry['sha256']}` | **Folded Calls**: `{len(leg_folded_raw_map)}`"
+            )
+            if "G0" in anchors:
+                g0_diff = _compact_unified_diff(
+                    str(anchors["G0"]["content"]),
+                    str(leg_g0_entry["content"]),
+                    fromfile="G0_baseline",
+                    tofile="G0_LEG",
+                )
+                tier0_lines.append("**相对基线 `G0` 的一次性紧凑差异 `diff`**：")
+                tier0_lines.append(_code_fence(g0_diff or "(0 行差异)", "diff"))
+                tier0_lines.append("")
+            tier0_lines.append(_code_fence(str(leg_g0_entry["content"]), "text"))
+            tier0_lines.append("")
         for aux_id, aux_title in (
             ("G0_EXEC_SYS", "下室执行层静态 System 契约（`EXECUTOR_SYSTEM_PROMPT`）"),
             ("G0_CHAT_SYS", "`SLEEP` / `HOMING` 阶段静态 System 前缀"),
@@ -2604,6 +2719,26 @@ def _render_prefix_tree_delta_components(
                 tier0_lines.append(f"### `{aux_id}` — {aux_title}")
                 tier0_lines.append(f"- **Anchor ID**: `{aux_id}` | **Bytes (UTF-8)**: `{aux['bytes']}` | **SHA-256**: `{aux['sha256']}`")
                 tier0_lines.append(_code_fence(str(aux["content"]), "text"))
+                tier0_lines.append("")
+            for _rk, leg_s in leg_sys_anchors.items():
+                if leg_s["orig_id"] != aux_id:
+                    continue
+                lid = str(leg_s["id"])
+                tier0_lines.append(f"### `{lid}` — 本航段统一升级后的 {aux_title}（导出期无损折叠，全卷仅完整输出 1 次）")
+                tier0_lines.append(
+                    f"- **Anchor ID**: `{lid}` | **Bytes (UTF-8)**: `{leg_s['bytes']}` | **SHA-256**: `{leg_s['sha256']}`"
+                )
+                if aux_id in anchors:
+                    s_diff = _compact_unified_diff(
+                        str(anchors[aux_id]["content"]),
+                        str(leg_s["content"]),
+                        fromfile=f"{aux_id}_baseline",
+                        tofile=lid,
+                    )
+                    tier0_lines.append(f"**相对基线 `{aux_id}` 的一次性紧凑差异 `diff`**：")
+                    tier0_lines.append(_code_fence(s_diff or "(0 行差异)", "diff"))
+                    tier0_lines.append("")
+                tier0_lines.append(_code_fence(str(leg_s["content"]), "text"))
                 tier0_lines.append("")
         for pi_aid in pi_anchor_ids:
             p_aux = anchors[pi_aid]
@@ -2716,6 +2851,9 @@ def _render_prefix_tree_delta_components(
 
         idx = 0
         wire_seq = 0
+        active_leg_p_cycle: str | None = None
+        active_leg_p_meta: tuple[str, str, int] | None = None
+        leg_p_seq = 0
         while idx < len(call_recs):
             if idx in consumed_pi_indices:
                 idx += 1
@@ -2847,6 +2985,66 @@ def _render_prefix_tree_delta_components(
             model = str(rec.get("model") or "")
 
             if kind == "principal_wake_raw":
+                folded_raw = leg_folded_raw_map.get(id(rec))
+                if folded_raw is not None and leg_g0_entry is not None:
+                    p_cur, _delta_cur = folded_raw
+                    if p_cur != active_leg_p_cycle:
+                        leg_p_seq += 1
+                        p_label = f"P_cycle[{cid}]" if leg_p_seq == 1 else f"P_cycle[{cid}]#{leg_p_seq}"
+                        p_sha = _sha256_utf8(p_cur)
+                        p_bytes = _byte_len_utf8(p_cur)
+                        if leg_p_seq == 1:
+                            lines.append(
+                                f"### Tier 1 · Cycle {cid} 初醒共享前缀 `{p_label}`（导出期无损折叠，本周期仅完整输出 1 次）"
+                            )
+                        else:
+                            lines.append(
+                                f"### Tier 1 · Cycle {cid} 初醒共享前缀 `{p_label}`（尝试 #{leg_p_seq}，导出期无损折叠）"
+                            )
+                        lines.append(
+                            f"- **Prefix ID**: `{p_label}` | **Bytes (UTF-8)**: `{p_bytes}` | **SHA-256**: `{p_sha}`"
+                        )
+                        lines.append(
+                            "- **前置静态锚校验**: "
+                            + format_prefix_ref_tag(
+                                "G0_LEG",
+                                sha256=str(leg_g0_entry["sha256"]),
+                                byte_len=int(leg_g0_entry["bytes"]),
+                                verified_identical=True,
+                            )
+                        )
+                        lines.append("")
+                        if leg_p_seq == 1:
+                            boot_txt_leg = extract_bootstrap_text_from_p_cycle(p_cur)
+                            cur_mem_leg, cur_front_leg = extract_memory_and_frontier_from_bootstrap(boot_txt_leg)
+                            if prev_mem_text is not None or prev_front_text is not None:
+                                mem_diff = _compact_unified_diff(
+                                    prev_mem_text or "",
+                                    cur_mem_leg,
+                                    fromfile=f"MEMORY.md@{prev_cycle_label or 'prev'}",
+                                    tofile=f"MEMORY.md@cycle-{cid:04d}-start",
+                                )
+                                front_diff = _compact_unified_diff(
+                                    prev_front_text or "",
+                                    cur_front_leg,
+                                    fromfile=f"FRONTIER.md@{prev_cycle_label or 'prev'}",
+                                    tofile=f"FRONTIER.md@cycle-{cid:04d}-start",
+                                )
+                                combined_diff = "\n".join(d for d in (mem_diff, front_diff) if d.strip())
+                                lines.append(
+                                    f"**本周期初 `MEMORY.md` & `FRONTIER.md` 相对 `{prev_cycle_label}` 紧凑变更 `diff`**："
+                                )
+                                lines.append(_code_fence(combined_diff or "(相对上一周期初 0 行变更)", "diff"))
+                                lines.append("")
+                            prev_mem_text = cur_mem_leg
+                            prev_front_text = cur_front_leg
+                            prev_cycle_label = f"cycle-{cid:04d}-start"
+                        lines.append(f"**`{p_label}`（`a_wake` 完整原文）**：")
+                        lines.append(_code_fence(p_cur, "text"))
+                        lines.append("")
+                        active_leg_p_cycle = p_cur
+                        active_leg_p_meta = (p_label, p_sha, p_bytes)
+
                 turn = rec.get("turn")
                 step = rec.get("step")
                 ws = rec.get("workspace") or ""
@@ -2856,29 +3054,48 @@ def _render_prefix_tree_delta_components(
                     f"(turn={turn}, step=`{step}`{ws_tag}, model=`{model}`, ts=`{ts}`)"
                 )
                 lines.append("")
-                ref_tags: list[str] = []
-                g0_r = rec.get("g0_ref")
-                pc_r = rec.get("p_cycle_ref")
-                if isinstance(g0_r, Mapping):
-                    ref_tags.append(
-                        format_prefix_ref_tag(
-                            str(g0_r.get("id") or "G0"),
-                            sha256=str(g0_r.get("sha256") or ""),
-                            byte_len=int(g0_r.get("bytes", 0)),
-                            verified_identical=bool(g0_r.get("verified_identical", True)),
+                if folded_raw is not None and leg_g0_entry is not None and active_leg_p_meta is not None:
+                    p_label, p_sha, p_bytes = active_leg_p_meta
+                    lines.append(
+                        "- **前缀树锚点校验**: "
+                        + format_prefix_ref_tag(
+                            "G0_LEG",
+                            sha256=str(leg_g0_entry["sha256"]),
+                            byte_len=int(leg_g0_entry["bytes"]),
+                            verified_identical=True,
+                        )
+                        + " + "
+                        + format_prefix_ref_tag(
+                            p_label,
+                            sha256=p_sha,
+                            byte_len=p_bytes,
+                            verified_identical=True,
                         )
                     )
-                if isinstance(pc_r, Mapping):
-                    ref_tags.append(
-                        format_prefix_ref_tag(
-                            str(pc_r.get("id") or f"P_cycle[{cid}]"),
-                            sha256=str(pc_r.get("sha256") or ""),
-                            byte_len=int(pc_r.get("bytes", 0)),
-                            verified_identical=bool(pc_r.get("verified_identical", True)),
+                else:
+                    ref_tags: list[str] = []
+                    g0_r = rec.get("g0_ref")
+                    pc_r = rec.get("p_cycle_ref")
+                    if isinstance(g0_r, Mapping):
+                        ref_tags.append(
+                            format_prefix_ref_tag(
+                                str(g0_r.get("id") or "G0"),
+                                sha256=str(g0_r.get("sha256") or ""),
+                                byte_len=int(g0_r.get("bytes", 0)),
+                                verified_identical=bool(g0_r.get("verified_identical", True)),
+                            )
                         )
-                    )
-                if ref_tags:
-                    lines.append("- **前缀树锚点校验**: " + " + ".join(ref_tags))
+                    if isinstance(pc_r, Mapping):
+                        ref_tags.append(
+                            format_prefix_ref_tag(
+                                str(pc_r.get("id") or f"P_cycle[{cid}]"),
+                                sha256=str(pc_r.get("sha256") or ""),
+                                byte_len=int(pc_r.get("bytes", 0)),
+                                verified_identical=bool(pc_r.get("verified_identical", True)),
+                            )
+                        )
+                    if ref_tags:
+                        lines.append("- **前缀树锚点校验**: " + " + ".join(ref_tags))
                 lines.append(
                     f"- **完整 Wire Prompt 指纹**: `bytes={rec.get('prompt_bytes')}` | `sha256={rec.get('prompt_sha256')}`"
                 )
@@ -2892,12 +3109,15 @@ def _render_prefix_tree_delta_components(
                 )
                 lines.append("")
 
-                if rec.get("drift_diff"):
+                if folded_raw is None and rec.get("drift_diff"):
                     lines.append("**⚠️ 检出前缀字节漂移 Diff**：")
                     lines.append(_code_fence(str(rec["drift_diff"]), "diff"))
                     lines.append("")
 
-                if rec.get("delta_branch") is not None:
+                if folded_raw is not None:
+                    lines.append(f"**分支增量 `Δ_branch`（精确切片 `prompt[shared_prefix_len:]`）**：")
+                    lines.append(_code_fence(folded_raw[1], "text"))
+                elif rec.get("delta_branch") is not None:
                     lines.append(f"**分支增量 `Δ_branch`（精确切片 `prompt[shared_prefix_len:]`）**：")
                     lines.append(_code_fence(str(rec.get("delta_branch") or ""), "text"))
                 else:
@@ -2928,7 +3148,18 @@ def _render_prefix_tree_delta_components(
                     f"(phase=`{phase}`, turn={turn}, model=`{model}`, ts=`{ts}`)"
                 )
                 lines.append("")
-                if isinstance(rec.get("system_ref"), Mapping):
+                if id(rec) in leg_folded_sys_ids and "principal_chat" in leg_sys_anchors:
+                    ls = leg_sys_anchors["principal_chat"]
+                    lines.append(
+                        "- **System Prefix**: "
+                        + format_prefix_ref_tag(
+                            str(ls["id"]),
+                            sha256=str(ls["sha256"]),
+                            byte_len=int(ls["bytes"]),
+                            verified_identical=True,
+                        )
+                    )
+                elif isinstance(rec.get("system_ref"), Mapping):
                     sr = rec["system_ref"]
                     lines.append(
                         "- **System Prefix**: "
@@ -3049,7 +3280,18 @@ def _render_prefix_tree_delta_components(
                     f"(phase=`{phase}`, model=`{model}`, flags=`{rec.get('flags')}`, ts=`{ts}`)"
                 )
                 lines.append("")
-                if isinstance(rec.get("system_ref"), Mapping):
+                if id(rec) in leg_folded_sys_ids and "cross_model_mirror" in leg_sys_anchors:
+                    ls = leg_sys_anchors["cross_model_mirror"]
+                    lines.append(
+                        "- **冷镜 System Prefix**: "
+                        + format_prefix_ref_tag(
+                            str(ls["id"]),
+                            sha256=str(ls["sha256"]),
+                            byte_len=int(ls["bytes"]),
+                            verified_identical=True,
+                        )
+                    )
+                elif isinstance(rec.get("system_ref"), Mapping):
                     sr = rec["system_ref"]
                     lines.append(
                         "- **冷镜 System Prefix**: "

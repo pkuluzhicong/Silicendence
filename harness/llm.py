@@ -115,6 +115,11 @@ def _mentions_presence_penalty_param(error_text: str) -> bool:
     return "presence_penalty" in lower or "presence penalty" in lower
 
 
+def _mentions_frequency_penalty_param(error_text: str) -> bool:
+    lower = (error_text or "").lower()
+    return "frequency_penalty" in lower or "frequency penalty" in lower
+
+
 def _mentions_reasoning_param(error_text: str) -> bool:
     lower = (error_text or "").lower()
     return "reasoning" in lower or "reasoning_effort" in lower
@@ -287,6 +292,7 @@ class RawCompletionRequest:
     stop: tuple[str, ...] = ()
     logprobs: int | None = None
     presence_penalty: float = 0.0
+    frequency_penalty: float = 0.0
     reasoning_effort: str | None = None
     image_data_uris: tuple[str, ...] = ()
 
@@ -378,6 +384,7 @@ class OpenAICompatibleAdapter(LLMAdapter):
         self._raw_completion_unsupported: bool = False
         self._unsupported_raw_logprobs: bool = False
         self._unsupported_raw_presence_penalty: bool = False
+        self._unsupported_raw_frequency_penalty: bool = False
 
     def _resolve_api_key(self) -> str:
         if self._explicit_api_key:
@@ -586,6 +593,8 @@ class OpenAICompatibleAdapter(LLMAdapter):
             payload["logprobs"] = int(request.logprobs)
         if request.presence_penalty != 0.0 and not self._unsupported_raw_presence_penalty:
             payload["presence_penalty"] = float(request.presence_penalty)
+        if request.frequency_penalty != 0.0 and not self._unsupported_raw_frequency_penalty:
+            payload["frequency_penalty"] = float(request.frequency_penalty)
         if request.reasoning_effort and not self._reasoning_unsupported:
             wire_reasoning = build_wire_reasoning_object(self.spec, request.reasoning_effort)
             if wire_reasoning is not None:
@@ -613,6 +622,13 @@ class OpenAICompatibleAdapter(LLMAdapter):
             and _mentions_presence_penalty_param(error_text)
         ):
             self._unsupported_raw_presence_penalty = True
+            degraded = True
+        if (
+            "frequency_penalty" in sent_payload
+            and not self._unsupported_raw_frequency_penalty
+            and _mentions_frequency_penalty_param(error_text)
+        ):
+            self._unsupported_raw_frequency_penalty = True
             degraded = True
         if (
             "reasoning" in sent_payload

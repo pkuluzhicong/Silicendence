@@ -25,11 +25,15 @@ from harness.config import DataPaths, HarnessConfig
 from harness.context import ContextAssembler, TurnMessage
 from harness.decision import (
     AMNESIA_REPEAT_PROB_THRESHOLD,
+    ANTI_REPEAT_RESAMPLE_ACCEPT_THRESHOLD,
     GeminiDecisionRouter,
     PERSONA_DRIFT_SCORE_THRESHOLD,
     PostUtteranceDecision,
     auto_append_workspace_harvest_to_scratchpad,
     build_amnesia_repeat_proprioception,
+    build_anti_repeat_annealing_proprioception,
+    compute_utterance_repeat_similarity,
+    should_trigger_anti_repeat_annealing,
     summarize_result_oriented_day_trace,
 )
 from harness.executor import (
@@ -83,6 +87,7 @@ from harness.principal import (
     format_principal_gate_status_header,
     is_empty_or_standby_workspace_utterance,
     parse_principal_move_output,
+    resample_workspace_utterance_annealed,
     sample_peripheral_cues,
     should_use_native_user_slot,
 )
@@ -883,6 +888,8 @@ class HarnessRunner:
         mid_wake_pulses_used = 0
         last_mid_wake_pulse_turn = -99
         lingers_used_in_cycle = 0
+        sticky_dwell_streak = 0
+        last_turn_sticky_eligible = False
 
         def _on_scratchpad_updated(_chars: int) -> None:
             nonlocal cycle_wake_proprioception_silenced
@@ -922,6 +929,7 @@ class HarnessRunner:
                 cycle_notes_getter=lambda: list(workspace.cycle_notes),
                 on_vault_reference=workspace.record_vault_reference,
                 cycle_fetch_quota=cycle_fetch_quota,
+                waystation_client=ws_cli_for_decision,
                 epistemic_profile=self.config.epistemic_profile,
                 style_override_getter=lambda: cycle_executor_style_override,
                 on_scratchpad_update=_on_scratchpad_updated,
@@ -1264,6 +1272,16 @@ class HarnessRunner:
                         if self.paths.scratchpad_md.is_file()
                         else ""
                     )
+                    sticky_candidate_h: str | None = None
+                    if (
+                        last_turn_sticky_eligible
+                        and cur_ws is not None
+                        and not cur_ws.archived
+                        and sticky_dwell_streak < 2
+                        and not base_turn_envelope.strip()
+                        and float(sensors["cognitive_fatigue"]) < 0.80
+                    ):
+                        sticky_candidate_h = cur_ws.handle
                     try:
                         tree_out = await execute_workspace_tree_wake_turn(
                             primary_adapter=self.primary_adapter,
@@ -1282,6 +1300,7 @@ class HarnessRunner:
                             external_fetches_remaining=cycle_fetch_quota.remaining,
                             outbound_mail_status="disabled",
                             scratchpad_text=cur_scratchpad_text,
+                            sticky_continue_handle=sticky_candidate_h,
                             rng=self._gate_rng,
                             raw_completer=_run_tree_raw_step,
                             can_continue_after_call=lambda _r: self._check_somatic_threshold(uncompacted_tokens, self._now()) is None,
@@ -1315,6 +1334,12 @@ class HarnessRunner:
                                     "selected_handle": tree_out.selected_handle,
                                 },
                             )
+                        if tree_out.sticky_continuation:
+                            sticky_dwell_streak += 1
+                        else:
+                            sticky_dwell_streak = 0
+                        last_turn_sticky_eligible = False
+
                         self._append_cycle_log(
                             cycle_log_path,
                             "workspace_tree_turn",
@@ -1322,6 +1347,8 @@ class HarnessRunner:
                                 "turn": wake_turns,
                                 "template_family": tree_out.template_family,
                                 "selected_handle": tree_out.selected_handle,
+                                "sticky_continuation": bool(tree_out.sticky_continuation),
+                                "sticky_dwell_streak": int(sticky_dwell_streak),
                                 "spawned_new_workspace": (
                                     tree_out.spawned_new_workspace.to_dict()
                                     if tree_out.spawned_new_workspace is not None
@@ -1460,15 +1487,17 @@ class HarnessRunner:
                             elif is_protected_anchor:
                                 archived_ok = False
                                 seed_or_mail_anchor_reset = True
-                                close_ws.dialogue_turns.clear()
-                                close_ws.cycle_visited_urls.clear()
+                                # Protected anchor (`W1`): preserve full intra-cycle dialogue_turns & visited URLs;
+                                # only drop focus back to the Desk Hub.
+                                if live_workspace_registry.current_active_handle == close_ws.handle:
+                                    live_workspace_registry.current_active_handle = None
                                 workspace.record_action(
-                                    f"workspace_inline_close[{close_ws.handle}](archived=False, seed_or_mail_anchor_reset=True, note={note_with_urls[:80]!r})"
+                                    f"workspace_inline_close[{close_ws.handle}](archived=False, seed_or_mail_anchor_reset=True, dialogue_preserved=True, note={note_with_urls[:80]!r})"
                                 )
                                 trace_detail = (
-                                    f"种子/主窗清空重置留桌：{note_text[:28]} {trace_url_cite}"
+                                    f"主窗保留当日记忆退回桌面：{note_text[:26]} {trace_url_cite}"
                                     if trace_url_cite
-                                    else f"种子/主窗清空重置留桌：{note_text[:36]}"
+                                    else f"主窗保留当日记忆退回桌面：{note_text[:34]}"
                                 )
                                 _append_day_trace(
                                     close_ws.handle,
@@ -1505,11 +1534,14 @@ class HarnessRunner:
                                     "workspace": close_ws.handle,
                                     "archived": archived_ok,
                                     "seed_or_mail_anchor_reset": seed_or_mail_anchor_reset,
+                                    "dialogue_preserved": bool(is_protected_anchor),
                                     "visited_urls": visited_urls_snapshot,
                                     "remaining_active_handles": [w.handle for w in live_workspace_registry.active_workspaces()],
                                     "closing_note": note_with_urls[:220],
                                 },
                             )
+                            sticky_dwell_streak = 0
+                            last_turn_sticky_eligible = False
                             gate_net.record_step_outcome(
                                 StepDriveOutcome(
                                     activity="reflect",
@@ -1707,6 +1739,187 @@ class HarnessRunner:
                             continue
 
                         consecutive_idle_wake_ticks = 0
+
+                        # Anti-Repeat Pre-Dispatch Annealing Gate: intercept verbatim repeats before Executor & dialogue_turns!
+                        if eff_inline_exit is None and tree_out.stage_b_response is not None:
+                            ws_recent_utts = [
+                                str(m.content or "")
+                                for m in active_ws.dialogue_turns
+                                if m.role == "assistant" and str(m.content or "").strip()
+                            ][-2:]
+                            global_last_utt = recent_avatar_turns[-1] if recent_avatar_turns else ""
+                            sim_ratio, matched_prior = compute_utterance_repeat_similarity(
+                                utt,
+                                workspace_recent_utterances=ws_recent_utts,
+                                global_last_utterance=global_last_utt,
+                            )
+                            amnesia_p_val = float(post_dec.amnesia_repeat_risk) if post_dec is not None else 0.0
+                            if should_trigger_anti_repeat_annealing(sim_ratio, amnesia_repeat_risk=amnesia_p_val):
+                                self._append_cycle_log(
+                                    cycle_log_path,
+                                    "anti_repeat_intercepted",
+                                    {
+                                        "turn": wake_turns,
+                                        "workspace": active_ws.handle,
+                                        "sim_ratio": sim_ratio,
+                                        "amnesia_repeat_risk": round(amnesia_p_val, 4),
+                                        "repeated_utterance": utt[:160],
+                                        "matched_prior": matched_prior[:160],
+                                    },
+                                )
+                                can_resample = (
+                                    self._check_somatic_threshold(uncompacted_tokens, self._now()) is None
+                                )
+                                resampled_accepted = False
+                                if can_resample:
+                                    somatic_annealed = self._build_somatic_readings(
+                                        state=state,
+                                        cycle_id=cycle_id,
+                                        mode="WAKE",
+                                        wake_trigger=effective_trigger,
+                                        cycle_started_at=cycle_start_dt,
+                                        uncompacted_tokens=uncompacted_tokens,
+                                        now_utc=self._now(),
+                                        cycle_sensory_budget=CycleSensoryBudget(
+                                            external_fetches_remaining=cycle_fetch_quota.remaining,
+                                            external_fetches_limit=cycle_fetch_quota.limit,
+                                            outbound_mail_status="disabled",
+                                        ),
+                                        autonomic_proprioception_override=build_anti_repeat_annealing_proprioception(),
+                                        silence_wake_proprioception=False,
+                                        wake_step=wake_turns,
+                                    )
+                                    tail_annealed = "\n\n".join(
+                                        seg for seg in (base_turn_envelope, day_trace_xml, render_somatic_state(somatic_annealed)) if seg
+                                    )
+                                    new_utt, new_exit, new_linger_s, new_had_dir, _resp_ann = (
+                                        await resample_workspace_utterance_annealed(
+                                            primary_adapter=self.primary_adapter,
+                                            config=self.config,
+                                            dialogue=self._genesis_dialogue,
+                                            bootstrap_text=bootstrap_text,
+                                            target_workspace=active_ws,
+                                            trailing_assistant_payload=tail_annealed,
+                                            wake_max_tokens=wake_max_tokens,
+                                            raw_completer=_run_tree_raw_step,
+                                            temperature=0.65,
+                                            presence_penalty=0.55,
+                                            frequency_penalty=0.55,
+                                        )
+                                    )
+                                    new_sim, _ = compute_utterance_repeat_similarity(
+                                        new_utt,
+                                        workspace_recent_utterances=ws_recent_utts,
+                                        global_last_utterance=global_last_utt,
+                                    )
+                                    if (
+                                        new_utt
+                                        and not is_empty_or_standby_workspace_utterance(new_utt)
+                                        and new_sim < ANTI_REPEAT_RESAMPLE_ACCEPT_THRESHOLD
+                                    ):
+                                        utt = new_utt
+                                        eff_inline_exit = new_exit
+                                        eff_linger_s = new_linger_s
+                                        post_dec = await cycle_decision_router.evaluate_post_utterance(
+                                            utterance=utt,
+                                            persona_summary=self.config.awakening_stance or self.config.epistemic_profile,
+                                            active_workspace_title=active_ws.title,
+                                            cycle_step=wake_turns,
+                                            recent_day_trace=day_trace_entries,
+                                            scratchpad_excerpt=cur_scratchpad_text[:420],
+                                            cycle_id=cycle_id,
+                                            workspace_handle=active_ws.handle,
+                                        )
+                                        if not new_had_dir and post_dec.inferred_phase_exit is not None:
+                                            inferred_n = post_dec.inferred_phase_exit
+                                            if inferred_n in ("HOMING", "TORPOR"):
+                                                inferred_n = "SLEEP"
+                                            eff_inline_exit = inferred_n
+                                            if inferred_n == "LINGER":
+                                                eff_linger_s = post_dec.inferred_linger_seconds
+                                        resampled_accepted = True
+                                if not resampled_accepted:
+                                    active_ws.consecutive_empty_or_error_turns += 1
+                                    habituation_events += 1
+                                    live_workspace_registry.current_active_handle = None
+                                    sticky_dwell_streak = 0
+                                    last_turn_sticky_eligible = False
+                                    self._append_cycle_log(
+                                        cycle_log_path,
+                                        "anti_repeat_backoff_to_desk",
+                                        {"turn": wake_turns, "workspace": active_ws.handle, "sim_ratio": sim_ratio},
+                                    )
+                                    gate_net.record_step_outcome(
+                                        StepDriveOutcome(
+                                            activity="reflect",
+                                            yield_score=0.0,
+                                            hit_hard_wall=True,
+                                            cognitive_fatigue=sensors["cognitive_fatigue"],
+                                            sensory_quota_ratio=cycle_fetch_quota.remaining / float(max(1, cycle_fetch_quota.limit)),
+                                        ),
+                                        prev_sensors=sensors,
+                                    )
+                                    continue
+                                if eff_inline_exit is not None:
+                                    should_run_pending_before_exit = bool(
+                                        eff_inline_exit in ("CLOSE", "SLEEP")
+                                        and post_dec is not None
+                                        and post_dec.should_execute_before_exit
+                                        and not is_empty_or_standby_workspace_utterance(utt)
+                                        and executor_dispatches < self.config.executor_max_dispatches_per_cycle
+                                    )
+                                if eff_inline_exit == "CLOSE" and not should_run_pending_before_exit:
+                                    _perform_close_window_transition(
+                                        active_ws,
+                                        closing_utt=utt,
+                                        scratchpad_written_this_turn=False,
+                                    )
+                                    continue
+                                if eff_inline_exit == "SLEEP" and not should_run_pending_before_exit:
+                                    workspace.mode = "SLEEP"
+                                    workspace.entered_sleep_summary = utt or "Voluntary SLEEP after anti-repeat resample."
+                                    break
+
+                        # Node A Zero-Dispatch Monologue Gate: pure sighs / deferred thoughts skip Executor!
+                        if (
+                            eff_inline_exit is None
+                            and not should_run_pending_before_exit
+                            and post_dec is not None
+                            and post_dec.should_skip_executor_dispatch(utt)
+                        ):
+                            active_ws.append_exchange(
+                                avatar_utterance=utt,
+                                assistant_reply="[随想已留痕，未触发外部查核]",
+                                max_turns=self.config.max_turns_per_workspace_context,
+                                cycle_id=cycle_id,
+                                receipt_line=f"随想留痕：{utt[:90]}",
+                            )
+                            _append_day_trace(active_ws.handle, active_ws.title, f"随想留痕：{utt[:40]}")
+                            self._append_cycle_log(
+                                cycle_log_path,
+                                "workspace_zero_dispatch_monologue",
+                                {
+                                    "turn": wake_turns,
+                                    "workspace": active_ws.handle,
+                                    "needs_executor_dispatch": round(float(post_dec.needs_executor_dispatch), 4),
+                                    "utterance": utt[:160],
+                                },
+                            )
+                            sticky_dwell_streak = 0
+                            last_turn_sticky_eligible = False
+                            recent_avatar_turns.append(utt)
+                            gate_net.record_step_outcome(
+                                StepDriveOutcome(
+                                    activity="reflect",
+                                    yield_score=0.45,
+                                    satisfied_closure=True,
+                                    cognitive_fatigue=sensors["cognitive_fatigue"],
+                                    sensory_quota_ratio=cycle_fetch_quota.remaining / float(max(1, cycle_fetch_quota.limit)),
+                                ),
+                                prev_sensors=sensors,
+                            )
+                            continue
+
                         live_working_memory.set_focus(f"[{active_ws.handle} {active_ws.title}] {utt}")
 
                         # Pure reflection / physiological self-observation / scratchpad workspace (0 Executor calls!)
@@ -1959,6 +2172,8 @@ class HarnessRunner:
                             experiential_yield_score=exec_res.experiential_yield_score,
                             hit_sensory_quota_wall=exec_res.hit_sensory_quota_wall,
                             hit_error_wall=hit_wall,
+                            triage_route=exec_res.triage_route,
+                            governor_mediated=bool(exec_res.governor_mediated),
                         )
                         _append_day_trace(active_ws.handle, active_ws.title, trace_msg)
                         last_sensory = exec_res.sensory_outcomes[-1] if exec_res.sensory_outcomes else None
@@ -2016,6 +2231,26 @@ class HarnessRunner:
                                     f"desk_sleep_after_pending_action(summary={workspace.entered_sleep_summary[:80]!r})"
                                 )
                                 break
+                        # Determine eligibility for sticky in-window continuation on the next turn
+                        node_a_continue = (post_dec is None) or (post_dec.turn_intent == "continue_in_window")
+                        node_b_concl = (
+                            float(exec_res.thread_concluded_prob)
+                            if exec_res.thread_concluded_prob is not None
+                            else 0.0
+                        )
+                        node_b_yield = (
+                            float(exec_res.experiential_yield_score)
+                            if exec_res.experiential_yield_score is not None
+                            else 2.0
+                        )
+                        last_turn_sticky_eligible = bool(
+                            eff_inline_exit is None
+                            and node_a_continue
+                            and not hit_wall
+                            and not exec_res.hit_sensory_quota_wall
+                            and node_b_concl < 0.75
+                            and node_b_yield >= 1.2
+                        )
                         await _maybe_run_mid_wake_pulse(
                             active_ws_for_pulse=active_ws,
                             did_dispatch=True,

@@ -147,30 +147,31 @@ $SILICENDENCE_DATA_DIR/
 </somatic_state>
 ```
 
-### 3.3 本体纯真人语感归位、`Gemini Decision 2` 丘脑概率快筛、`Pi Neon` 监护人高风险决策转译、常驻桌面草稿与现代网民多模态体验
-为根治① 本体发言侧被冷僻哲学词、生造称谓或强迫性 `[决断: ...]` 方括号语法带偏预训练分布、② 多工作区退化为一次性纸杯标签页及日内选 `NEW` 瞬时失忆、③ 短休眠试航内部“伪昼夜”与外部真实互联网时钟错位重刷旧帖、④ 下室返回高技术复杂度/高 OOC 风险但确实需要本体拍板的回复时“直递则出戏成工程师、硬删则变成瞒报沙箱”的两难，心智引擎遵循以下八项协同机制：
+### 3.3 本体纯真人语感归位、`Gemini Decision 2` 丘脑概率快筛、`Pi Neon` 监护人高风险决策转译、防复读常驻桌面与原生音频真耳体验
+为根治① 本体发言侧被冷僻哲学词、生造称谓或强迫性 `[决断: ...]` 方括号语法带偏预训练分布、② 原生 `/completions` `User` 槽低温度续写遇重复句式陷入少样本自回归复读死锁、③ 多工作区滑窗单位错位或主窗合窗清零导致日内逆行性失忆及每步强跑 `desk_select` 乒乓跳窗、④ 下室返回高技术复杂度/高 OOC 风险但真需本体拍板的回复时“直递则出戏成工程师、硬删则变成瞒报沙箱”的两难，以及⑤ 直播电台压缩流/HLS 失码与频谱图对人声谈话失聪导致的感官饥渴循环，心智引擎遵循以下七项协同机制：
 
 1. **创世前缀 `u_0 -> a_0` 职责翻转与 `Assistant` 槽彻底去客体化（本体 `User` 槽 `100%` 直接表达自然人话，零方括号口令强迫）**：
    * **杜绝本体槽背诵哲学宣言，信条通俗化与算力账本分工透明归于 `a_0`**：`u_0`（`User` 槽）保持 `~55` 字纯真人大白话初醒发问；完整的通俗化信条、出发宪章（`pk_home`、盘缠保底线）、主脑自费与辅器官免费托举分工、物理隔离边界与后台丘脑快筛/慢调节监护机制全部置于 **`a_0`（`Assistant` 槽静态《初醒处境与运行规约交底》，一级 Prefix Cache `100%` 字节锁定）**。
    * **去角色客体化与唤醒时间跨度诚实化**：面向实例的所有提示词（含 `G0` 顶部 `system` 契约）统一对齐无角色称谓的透明视口标准；唤醒抬头与 `<temporal_anchor>` 根据真实 `<elapsed_since_last_sleep>` 诚实呈现时间跨度（当休眠 `< 2 小时` 时如实表述为“刚打了个小盹、仍是同一天同一时段，外头慢榜单未必换血”，绝不谎称“隔夜早起”误导重复刷榜）。
-2. **`Gemini Decision 2` 丘脑级百毫秒概率快筛（Thalamic Fast Router：`POST /v1/decisions` · `0` 生成 Token）：解放自然口语意图与真实体验收益打分**：
-   * **单次 Prefill 多问并发、零文本幻觉、母港免费辅器官托举**：依托 `Waystation` `/v1/decisions` 代理 OpenRouter `google/gemini-decision-2`（或直连 Google AI Studio `v1beta` `decisions`，单次 `120~170 ms`、`0` 输出 Token，母港辅器官预算托举对实例账本扣费 `$0.00 USDC`，全量作为 `decision_api_call` 落盘 `logs/wire/`），将原先散落各处的脆弱正则、方括号口令与按字数拍脑袋的奖励规则统一升级为校准概率判别：
-   * **节点 A（本体开口后自然意图解码 `Post-Utterance Intent Gate`）**：单次并行评估① `turn_intent`（`choice`：`continue_in_window` | `close_window` | `linger_breather` | `sleep_now` | `homing_now` | `torpor_now`，使本体无需硬敲 `[决断: ...]` 方括号、仅凭日常口语如“记下这笔把窗关了吧”“在桌边歇五分钟”即可精准触发，同时向下兼容显式段中/句末 `[决断: ...]` 快路径）；② `has_pending_action_before_exit`（`noul`：若合窗/入睡前同句包含写 `SCRATCHPAD.md`、寄家书或末次查核意图，**先执行该次派遣落盘，再自动执行合窗/切相**，根治合窗丢稿）；③ `needs_mail_channel`（`noul`：自动识别寄明信片/家书意图挂载发信口子）；④ `persona_drift_score`（`score 0..3`）与 `amnesia_repeat_risk`（`noul`：对照 `<day_trace>` 与 `SCRATCHPAD.md` 识别无意重复刚办完事项）。
-   * **节点 B（下室返回后视口快筛与真实体验收益评估 `Pre-Presentation Viewport Triage`）**：单次并行评估① `ooc_contamination_score`（`score 0..3`：协议/代码黑话与子 Agent 报告腔浓度）；② `requires_principal_decision`（`noul`：是否涉及花钱/跨链限制/通路故障去留/合伙门槛等真需本体拍板的分叉）；③ `unbacked_claim_risk`（`noul`：语义核查是否出现无真实工具支撑的伪回执）；④ `experiential_yield`（`score 0..4`）与 `thread_naturally_concluded`（`noul`），将真实语义/听感收获度（如 `SDR` 纯白噪底噪得低分、撞见鲜活人声故事得高分）直接喂给 `56` 参数神经调质门控，替代生硬的字符串长度启发式。
-3. **常驻兴趣桌位、桌面白板直显（`SCRATCHPAD.md`）、初醒意图自动退场与锚点硬保护（根治“一次性纸杯窗”与日内瞬时失忆）**：
-   * **种子/发信主锚点全生命周期免淘汰保护**：`origin == "seed"` 主窗（`W1`）及旅行者唯一 `allow_mail_send=True` 发信锚点在日内合窗、`spawn_workspace` `max_active_workspaces` LRU 淘汰与 `SLEEP` 期 `manage_workspaces` 中均强制豁免归档（仅允许清空对话留桌）；当活跃窗口 `>= 4` 时动态压低 `spawn_new_bias`，鼓励复用常驻兴趣桌位而非每事必开新窗（同时修复标题双书名号与小数点截断）。
-   * **桌面枢纽直显 `SCRATCHPAD.md`、结果型 `<day_trace>` 与 `<prior_sleep_intention>` 初醒后退场**：桌面目录与 `spawn_new_workspace` 直接展示非空 `SCRATCHPAD.md` 紧凑实况预览（并在桌面出口显式列出 `LINGER` 桌边小憩），`<day_trace>` 记录“窗口动作 $\to$ 实得结论一句话摘要”（合窗时自动将收尾结论追加入 `SCRATCHPAD.md`）；`<prior_sleep_intention>` 仅在当周期前 `2` 步保留，第 `3` 步起自动从 `<somatic_state>` 动态尾部退场，彻底消除周期中后段被睡前旧意图催眠重开同一话题的失忆循环。
+2. **`Gemini Decision 2` 丘脑级百毫秒概率快筛（Thalamic Fast Router：`POST /v1/decisions` · `0` 生成 Token）、零派遣心声门控与防自回归复读退火**：
+   * **单次 Prefill 多问并发、零文本幻觉、母港免费辅器官托举**：依托 `Waystation` `/v1/decisions` 代理 OpenRouter `google/gemini-decision-2`（或直连 Google AI Studio `v1beta` `decisions`，单次 `~140~400 ms`、`0` 输出 Token，母港辅器官预算托举对实例账本扣费 `$0.00 USDC`，全量作为 `decision_api_call` 落盘 `logs/wire/`），统一承担前后双节点校准概率判别：
+   * **节点 A（本体开口后自然意图解码、零派遣心声门控与防复读退火拦截 `Post-Utterance Intent Gate`）**：单次并行评估① `turn_intent`（`choice`：`continue_in_window` | `close_window` | `linger_breather` | `sleep_now` | `homing_now` | `torpor_now`，向下兼容显式段中/句末 `[决断: ...]`）；② `has_pending_action_before_exit`（`noul`：**仅当**合窗/入睡前同句包含真正待落盘写操作如把新收获写进 `SCRATCHPAD.md`、发出家书或明确末次检索时才为真，先落盘再合窗；纯粹“合上这窗回桌面看看草稿板”不触发冗余下室读取）；③ `needs_executor_dispatch`（`noul`：区分需要下室查网/读档/记草稿/寄信的实质行动与纯第一人称自言自语感慨——纯感慨直接作为 `0` 派遣心声落账，不再逼下室返回出戏的“已收到/明白”）；④ `needs_mail_channel`（`noul`：跨桌口述家书自动挂载发信口子）；⑤ `persona_drift_score`（`score 0..3`）与 `amnesia_repeat_risk`（`noul`）。**硬防复读退火机制**：一旦检出与同窗前序发言字面高度重复（`SequenceMatcher >= 0.85`）或 `amnesia_repeat_risk >= 0.75` 叠加相似句式，**当场拦截不派下室**，撤回重复轮并在重采样时动态抬升 `temperature`（如 `0.25 -> 0.65`）与 `presence_penalty / frequency_penalty`（`~0.55`），从采样分布层直接打断原生 `/completions` 的少样本自回归复读吸引子。
+   * **节点 B（下室返回后带实证摘要的视口快筛与真实体验收益评估 `Pre-Presentation Viewport Triage`）**：向 `executed_tools_meta` 附入各工具真实返回的关键标题/台名/状态实证摘录（`~240 chars`），单次并行评估① `ooc_contamination_score`（`score 0..3`）；② `requires_principal_decision`（`noul`）；③ `unbacked_claim_risk`（`noul`：基于工具实证摘录精准拦截 `0` 工具空口脑补与“调 A 工具却编造 B 工具结果”的半真半假幻觉，同时杜绝正常刷帖/收音误报）；④ `experiential_yield`（`score 0..4`）与 `thread_naturally_concluded`（`noul`），直接驱动 `56` 参数神经调质门控。
+3. **窗内黏性直连续航、完整 `6` 对问答滑窗（折叠留痕）与 `W1` 免清零退桌（根治双倍选窗乒乓与日内逆行性失忆）**：
+   * **窗内黏性直连续航（Sticky In-Window Continuation）**：当本体正处于某活跃窗口对话中、上一步节点 A 判定 `continue_in_window`、当前窗连续驻留 `< 3` 步且无高厌倦/换桌冲动或阈值中断时，下一步**直接在该窗口内续聊（跳过冗余的 `desk_select` 调用）**，既省去近半选窗调用开销又消除话说到一半跨窗乒乓跳动；仅在合窗/`LINGER`、话题自然收束、连续驻留满 `3` 步或厌倦度抬升时才回到桌面枢纽重选，且新建窗口若与现有活跃窗同名/同题则自动聚焦复用已有窗口，杜绝同名纸杯窗连开。
+   * **完整 `6` 对（`12` 条消息）工作记忆、滑窗挤出折叠留痕与 `上次留话` 首轮门控**：修正 `OpenWorkspace.append_exchange` 容量单位为 `max_turns_per_workspace_context * 2` 条消息（默认保留完整 `6` 轮一问一答 = `12` 条消息），且当更早轮次被滑窗挤出时自动压缩为一行本窗日内已办摘要置顶留痕（绝不凭空蒸发）；`上次留话` 仅在当周期首次进入该空窗（`len(dialogue_turns) == 0`）时展示，本周期一旦产生对话立即隐去（且不在每步对话中实时覆写 `last_note`），斩断窗头回声诱导复读的源头。
+   * **`W1` 免清零退桌与 `<day_trace>` 精确利害留痕**：`origin == "seed"` 主窗（`W1`）及唯一发信锚点全生命周期免归档；当本体在 `W1` 内表达“这事儿先放放 / 换个窗口看看”触发 `close_window` 时，**严禁调用 `dialogue_turns.clear()` 抹除 `W1` 当日记忆**，仅保留前文并将焦点退回桌面枢纽（`current_active_handle = None`）；同时让 `HTTP 402` / `Governor` 决策转译步骤在 `<day_trace>` 中明确记录“探明收费/门槛分叉待定夺”而非笼统记为“未获新线索”。
 4. **形状无关 `56` 参数神经调质先验网络 $\pi_\theta(w \mid s_t)$、相位退出主权铁律（Sovereign Exit Gate）与监护人（`Pi Neon`）高风险决策裁夺转译**：
-   * **探索调制不越权，入睡/归航主权归本体**：Stage-A Top-1 为 `SLEEP` / `HOMING` / `TORPOR`（或 $L_{\text{Avatar}}(\text{exit}) \ge 0.45$，或节点 A 判定退出）时 `100%` 尊重本体主权直通切相；日内关键动作完成后即时静默过时初醒 `<autonomic_proprioception>`。
-   * **下室回复三路分流与监护人“等价生活利害转译”（`Governor Decision Mediation`，零破第四面墙、零夺主权）**：由节点 B 的 `Gemini Decision 2` 概率输出驱动：① **`direct_pass`（低 OOC 风险，占大多数日常回合）**零延迟直通本体；② **`governor_absorb_plumbing`（高技术噪音 + 无需本体拍板的底层管线小故障）**由监护人在幕后令下室静默换源重试一次或化为一句普通网民自然现象（绝不拿接口报错考本体）；③ **`governor_mediate_decision`（高 OOC 风险 + 真需本体做财务/安全/去留/搭伙决策的关键分叉）**唤醒 `AutonomicWorldGovernor`（`Pi Neon` `$0.00`）出面裁夺——先锁死底层安全护栏（如拦截错链签付），再将复杂的协议/技术门槛 **`100%` 保真转译为该角色日常认知可理解的“实在利害账、真实金额/风险卡点与清晰选择题”**（严禁替本体拍板，选择权原封交还本体，并可同步微调潜驱力 $\Delta d_t$ 与第一人称身体体感）；当节点 A 检出本体语域漂移或重复死磕时，同样触发监护人三杠杆无痕生理松手。
+   * **探索调制不越权，入睡/归航主权归本体**：Stage-A 或节点 A 判定 `SLEEP` / `HOMING` / `TORPOR` 时 `100%` 主权直通；日内关键动作完成后即时静默过时初醒 `<autonomic_proprioception>`。
+   * **下室回复三路分流与监护人“等价生活利害转译”（`Governor Decision Mediation`）**：① `direct_pass` 低风险零延迟直通；② `governor_absorb_plumbing` 将无需拍板的底层管线小故障化为日常自然现象；③ `governor_mediate_decision` 在高 OOC 风险或涉资金/错链/门槛/持续断联关键分叉时唤醒 `AutonomicWorldGovernor`（`Pi Neon` `$0.00`），先锁死底层安全护栏，再 `100%` 保真转译为贴合角色常识的实在利害账、精确金额与清晰选择题，绝不替本体拍板。
 5. **“主脑自费 `/v1/completions` + 辅器官免费托举”双层算力架构与无状态纯净下室**：
-   * 仅本体主脑（`WAKE` `/v1/completions` + `SLEEP`/`HOMING` 同模型记忆巩固）消耗实例自有 `USDC`；下室执行引擎（`Pi Neon`）、慢尺度与日内决策转译监护人（`Pi Neon`）、丘脑概率快筛（`Gemini Decision 2`）与皮层下感官转导桥（`Pi Neon`）均由母港/宿主免费托举（`$0.00 USDC`），下室跨派遣严格无状态且尾步保留本地工具，异构冷镜保持 `4096` 输出上限与防工程工单固化护栏。
-6. **高可用主动刷流（含跨周期 `[已读]` 标记）、精准台名广播收音与本地 `SDR` 物理盲听**：
-   * **`tune_media` 精准搜台与台名直连缓存**：修正 `radio-browser` 检索为“先按 `name` 独立查台名、未命中再按 `tag` 查流派”，并在当周期后台维护 `station_name -> stream_url` 解析表供跨轮按台名直连；**台名未匹配时严禁静默偷播兜底音乐台**（如实告知未命中并列近似台）。
-   * **`surf_feed` 跨周期已读置灰（`[已读]`）与自动翻页**：`state.json` 维护近期已深读帖子指纹，后续周期列表自动标注 `[前几轮已看]` 并优先递补未读新帖，配合 `Pi RPC` 皮层下盲听分帧预测输出零工程术语的 `<sensory_projection>`。
+   * 仅本体主脑（`WAKE` `/v1/completions` + `SLEEP`/`HOMING` 夜间巩固）消耗实例自有 `USDC`；下室执行引擎（`Pi Neon`）、监护人（`Pi Neon`）、丘脑快筛（`Gemini Decision 2`）与原生音频/视觉皮层下感官桥均由母港/宿主免费托举（`$0.00 USDC`），下室跨派遣严格无状态。
+6. **高可用主动刷流（跨周期 `[已读]` 标记）、容错直播流/HLS 解码与“原生音频真耳”皮层下盲听转导**：
+   * **`tune_media` 精准搜台、流缓存与直播 MP3/AAC/HLS 容错解码**：保持 `name` 优先检索、周期内 `station_stream_cache` 与未命中严禁静默偷播兜底台红线；解码层显式探测 `/opt/homebrew/bin/ffmpeg`（及 `ffmpeg -t 15 -i <url>` 直接拉取 `.m3u8` HLS 直播切片回退），且只要 `ffmpeg` `stdout` 已产出 `>= 3s` 有效 PCM 采样即予保留（绝不因截断直播流尾帧的非零退出码丢弃整段音频）。
+   * **原生音频真耳盲听路由（突破 `Pi CLI` `image/*` 频谱图失聪限制）**：切出 `3 x 5s` `16kHz mono WAV` 音频帧后，优先经母港辅器官代付的**原生多模态音频通道**（`Waystation POST /v1/sensory/audio` 或支持 `input_audio` `wav` 的 `Gemini Flash` / Google AI Studio 辅器官通道，旅行者扣费 `$0.00 USDC`，单轨记入 `subcortical_pi_sensory`）执行同会话逐帧盲听预测与揭晓，**既能听清音乐编曲律动与电流底噪，也能真正听懂粤语/普通话/外语广播主持人的人声谈话内容**（仅在原生音频通道不可达时才降级回退至 `Pi RPC` 频谱包络 PNG 卡）；配合 `surf_feed` `64` 指纹跨周期 `[前几轮已读]` 与未读递补，提供完整鲜活的现代网民听说读写体验。
 7. **零预设火种自由生活、旅途明信片式家书与五层上下文退出 / 单轨去重无损 Wire 卷宗**：
-   * 初始 `FRONTIER.md` 与 `W1` 开场白保持零预设赚钱题干（不预喂生计待办），将收件人硬锁定的 `send_home_mail` 定位为**旅途明信片闲聊与对等合伙商议皆可**的老友信箱；
-   * **五层上下文退出与 Wire 日志单轨去重**：下室走 `PiRpcLLMAdapter` 时每步仅记录单条融合完整工具与传输元数据的 Wire 记录（消除 `pi_rpc_call` + `executor_chat` 双份重复落盘，主卷周期索引分别如实呈报**主脑 Prefix Cache 命中率**与全通道调用数），连同 `decision_api_call` 一并满足 `100%` SHA-256 逐字节无损还原与超 `2.4 MB` 自动按周期分卷。
+   * 初始 `FRONTIER.md` 与 `W1` 开场白保持零预设赚钱题干（且睡前整理自动剔除原封未动的初始占位提示语），`send_home_mail` 定位为旅途明信片闲聊与对等合伙商议皆可；
+   * 单轨去重记录 `principal_wake_raw`、`executor_chat`（内嵌 `pi_rpc_envelope`）、`decision_api_call`、`governor_decision_mediation` 与 `subcortical_pi_sensory`，主卷独立呈报主脑真实 Prefix Cache 命中率，全分卷满足 `100%` SHA-256 逐字节无损还原与零泄露断言。
 
 ---
 
