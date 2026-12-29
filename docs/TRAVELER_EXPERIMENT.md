@@ -108,8 +108,10 @@
 ### 4.1 免 CAPTCHA 的旅行者自主邮箱驱动
 严禁实例尝试绕过或破解公共免费网页邮箱（Gmail/Outlook 等）的人机验证（CAPTCHA）去强行注册账号，亦避免在封禁 `TCP 25` 端口的云主机上裸发无认证邮件。邮件模块（`traveler/mail.py`）采用可插拔三驱动设计：
 1. **API 原生 Agent 邮局驱动（推荐）**：持受限子域/配额 API 令牌（如 `AgentMail` API 或绑定自有子域的 `Resend` 收发 API），旅行者初醒后可自主调用 REST API 创建/绑定专属真实收发信箱（自带完整 SPF/DKIM），直接与亲代指定的任意明文邮箱双向收发邮件；
-2. **标准 `SMTP-587 (STARTTLS) + IMAP4_SSL` 驱动**：适配自建 VPS 域名子账号；
+2. **标准 `SMTP-587 (STARTTLS) + IMAP4_SSL` 驱动**：仅建议用于**托管外部邮局**子账号（原自建 VPS `Postfix`/`Dovecot` 已因源站 IP 暴露与公网 `587` 撞库风险停机下线）；
 3. **本地 `Maildir` 文件信箱驱动**：供离线确定性端到端测试与本地演练使用。
+
+> **迁移备忘（2026-12-29）**：自建 VPS `Postfix`/`Dovecot` 已停用并关闭对应公网端口；后续待本地工作站（如 `Mac Studio`）就位后，按 [`docs/HOSTED_MAIL_MIGRATION.md`](HOSTED_MAIL_MIGRATION.md) 在 `AgentMail`、`Resend` 双向、托管 `SMTP/IMAP` 或 `Cloudflare Email Routing + Resend` 中择一接入并完成回归校验。
 
 ### 4.2 “闲聊纯明文，换址验虎符”与下室收件人硬锁发信工具（防邮件伪造劫持与防对外滥发）
 * **日常沟通与碳硅合伙商议**：亲代可直接用日常邮箱以纯自然语言回信交流（包括回应旅行者的旅途见闻、解答好奇或探讨碳硅互补生计合作），正文经 `sanitize_untrusted_text` 净化后作为普通书信送入旅行者次轮唤醒上下文；在开启 `allow_mail_send=True` 的对话工作区内（含 `[桌面选窗: NEW]` 非括号 `mail=yes` 或自然中文“带发信权限 / 收官家书”意图自动挂载），除支持显式信头直通路由外，下室原生配备**收件人硬锁定**的 `send_home_mail(subject, body)` 工具（收件人强制锁定为当前经 `pk_home` 验签的 `parent_contact_email`，禁止对外网任意第三方发送邮件，并支持可配单周期发信上限 `max_outbound_mails_per_cycle`，默认 `1`，长清醒可设为 `2`）；若下室在无真实 `tool_calls` 时输出伪造 `<｜DSML｜...>` / `<tool_call>` 标签字面量，执行层自动硬剥离并附加确定性未执行核验提示，确保本体对真实邮局投递回执始终拥有 100% 诚实的反馈。
